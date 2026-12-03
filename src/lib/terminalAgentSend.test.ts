@@ -14,7 +14,7 @@ function fixture(expected = target) {
   const lock = { sending: false };
   const detect = vi.fn(async () => { events.push("check"); return expected.agentId as string | null; });
   const write = vi.fn(async (_sessionId: string, data: string) => { events.push(data === "\r" ? "Enter" : "paste"); });
-  const context = { lock, current: () => current, pendingInput: () => pendingInput, composerBusy: () => composerBusy, detect, write };
+  const context = { lock, current: () => current, hasPendingInput: () => pendingInput.length > 0, composerBusy: () => composerBusy, detect, write };
   return { events, context, lock, detect, write,
     setCurrent: (value: SourceControlAgentTarget | null) => { current = value; },
     setPending: (value: string) => { pendingInput = value; },

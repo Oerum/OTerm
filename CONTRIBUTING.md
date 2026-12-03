@@ -9,7 +9,7 @@ Thank you for your interest in contributing to OTerm! This document outlines the
 To compile the native Whisper and Tauri modules from source, your machine needs:
 
 ### 📋 Dependencies
-- **Node.js** `>= 22`
+- **Node.js** `^24.15.0 || >=26.0.0`
 - **Rust Toolchain** (stable) with `rustfmt` and `clippy` components.
 - **CMake** & a **C++ Toolchain** (e.g., Build Tools for Visual Studio on Windows, Xcode on macOS).
 - **GPU / Native Build SDKs**:

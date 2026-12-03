@@ -1,5 +1,6 @@
 import type {
   FeatureSidebarEntry,
+  GroupAttentionSummary,
   ShellProfile,
   TerminalSidebarEntry,
   TerminalSidebarSection,
@@ -10,7 +11,9 @@ import type {
 } from "../types/terminal";
 import { isTerminalTab } from "../types/terminal";
 import { getCliAgentDefinition, type CliAgentId } from "./terminalAgentMode";
-import { sortGroups, tabsInGroup, ungroupedTabs } from "./terminalGroups";
+import { sortGroups } from "./terminalGroups";
+import { collectUnambiguousGroupIds, resolveTabGroupScope } from "./terminalGroupScope";
+import { summarizeGroupAttention } from "./sessionRadar";
 
 export const ENTRY_COLORS = [
   { id: "none" as const, hex: "#5c5c5c", label: "None" },
@@ -118,6 +121,8 @@ function buildPaneEntry(
     hasUnseenNotification: pane.hasUnseenNotification,
     agentStatus: pane.agentStatus,
     agentStatusSeen: pane.agentStatusSeen,
+    agentStatusReason: pane.agentStatusReason ?? null,
+    agentStatusConfirmedCompletion: Boolean(pane.agentStatusConfirmedCompletion),
     canMoveUp: tabIndex > 0,
     canMoveDown: tabIndex < terminalTabCount - 1,
     entriesBelowCount: terminalTabCount - tabIndex - 1,
@@ -125,6 +130,7 @@ function buildPaneEntry(
     terminalTabIndex: tabIndex,
     isFirstPaneOfTab: paneIndex === 0,
     groupId: tab.groupId,
+    groupScope: tab.groupScope,
   };
 }
 
@@ -134,13 +140,16 @@ export function buildTerminalEntries(
   activeTabId: string | null,
   activePaneId: string | null,
   gitByPane: Map<string, PaneGitInfo>,
+  groups?: readonly Pick<TerminalTabGroup, "id">[],
 ): TerminalSidebarEntry[] {
   const labels = Object.fromEntries(shells.map((shell) => [shell.id, shell.label]));
   const terminalTabs = tabs.filter(isTerminalTab);
+  const validIds = groups ? collectUnambiguousGroupIds(groups).validIds : null;
 
-  return terminalTabs.flatMap((tab, tabIndex) =>
-    tab.panes.map((pane, paneIndex) =>
-      buildPaneEntry(
+  return terminalTabs.flatMap((tab, tabIndex) => {
+    const resolved = validIds ? resolveTabGroupScope(tab, validIds) : null;
+    return tab.panes.map((pane, paneIndex) => {
+      const entry = buildPaneEntry(
         tab,
         pane,
         paneIndex,
@@ -150,29 +159,27 @@ export function buildTerminalEntries(
         activeTabId,
         activePaneId,
         gitByPane.get(pane.id),
-      ),
-    ),
-  );
+      );
+      if (!resolved) return entry;
+      return {
+        ...entry,
+        groupId: resolved.kind === "group" ? resolved.groupId : null,
+        groupScope: resolved.kind,
+      };
+    });
+  });
 }
 
 function pushTabEntries(
-  tabList: WorkspaceTab[],
-  entries: TerminalSidebarEntry[],
-  entriesByTabId: Map<string, TerminalSidebarEntry>,
+  tabList: WorkspaceTerminalTab[],
+  entriesByTabId: Map<string, TerminalSidebarEntry[]>,
   sections: TerminalSidebarSection[],
 ) {
   for (const tab of tabList) {
-    if (!isTerminalTab(tab)) continue;
-    const firstPane = tab.panes[0];
-    if (!firstPane) continue;
-    const entry =
-      entriesByTabId.get(tab.id) ??
-      entries.find((item) => item.tabId === tab.id && item.paneId === firstPane.id);
-    if (!entry) continue;
-    sections.push({ kind: "entry", entry });
-    for (const pane of tab.panes.slice(1)) {
-      const splitEntry = entries.find((item) => item.tabId === tab.id && item.paneId === pane.id);
-      if (splitEntry) sections.push({ kind: "entry", entry: splitEntry });
+    const tabEntries = entriesByTabId.get(tab.id);
+    if (!tabEntries) continue;
+    for (const entry of tabEntries) {
+      sections.push({ kind: "entry", entry });
     }
   }
 }
@@ -186,32 +193,96 @@ export function buildTerminalSidebarSections(
   activePaneId: string | null,
   gitByPane: Map<string, PaneGitInfo>,
 ): TerminalSidebarSection[] {
-  const entries = buildTerminalEntries(tabs, shells, activeTabId, activePaneId, gitByPane);
-  const entriesByTabId = new Map(entries.map((entry) => [entry.tabId, entry]));
+  const { validIds } = collectUnambiguousGroupIds(groups);
+  const validGroups = sortGroups(groups.filter((group) => validIds.has(group.id)));
+  const collapsedSet = new Set(collapsedGroupIds);
+  const labels = Object.fromEntries(shells.map((shell) => [shell.id, shell.label]));
   const terminalTabs = tabs.filter(isTerminalTab);
+
+  const tabsByGroupId = new Map<string, WorkspaceTerminalTab[]>();
+  const looseTabs: WorkspaceTerminalTab[] = [];
+  const unresolvedTabs: WorkspaceTerminalTab[] = [];
+  const entriesByTabId = new Map<string, TerminalSidebarEntry[]>();
+
+  for (let tabIndex = 0; tabIndex < terminalTabs.length; tabIndex += 1) {
+    const tab = terminalTabs[tabIndex]!;
+    const resolved = resolveTabGroupScope(tab, validIds);
+    const resolvedGroupId = resolved.kind === "group" ? resolved.groupId : null;
+
+    if (resolved.kind === "group") {
+      let bucket = tabsByGroupId.get(resolved.groupId);
+      if (!bucket) {
+        bucket = [];
+        tabsByGroupId.set(resolved.groupId, bucket);
+      }
+      bucket.push(tab);
+    } else if (resolved.kind === "ungrouped") {
+      looseTabs.push(tab);
+    } else {
+      unresolvedTabs.push(tab);
+    }
+
+    entriesByTabId.set(
+      tab.id,
+      tab.panes.map((pane, paneIndex) => ({
+        ...buildPaneEntry(
+          tab,
+          pane,
+          paneIndex,
+          tabIndex,
+          terminalTabs.length,
+          labels,
+          activeTabId,
+          activePaneId,
+          gitByPane.get(pane.id),
+        ),
+        groupId: resolvedGroupId,
+        groupScope: resolved.kind,
+      })),
+    );
+  }
+
   const sections: TerminalSidebarSection[] = [];
 
-  for (const group of sortGroups(groups)) {
-    const groupTabs = tabsInGroup(terminalTabs, group.id);
+  for (const group of validGroups) {
+    const groupTabs = tabsByGroupId.get(group.id) ?? [];
+    const groupAttention = summarizeGroupAttention(
+      groupTabs.flatMap((tab) =>
+        tab.panes.map((pane) => ({
+          activeAgentId: pane.activeAgentId,
+          agentStatus: pane.agentStatus,
+          agentStatusSeen: pane.agentStatusSeen,
+          agentStatusConfirmedCompletion: pane.agentStatusConfirmedCompletion,
+          hasUnseenNotification: pane.hasUnseenNotification,
+          isActive: tab.id === activeTabId && pane.id === activePaneId,
+        })),
+      ),
+    );
+    const collapsed = collapsedSet.has(group.id);
     sections.push({
       kind: "group-header",
       groupId: group.id,
       name: group.name,
       tabCount: groupTabs.length,
-      collapsed: collapsedGroupIds.includes(group.id),
+      collapsed,
       color: group.color || "none",
+      ...(groupAttention.level !== "none" ? { attention: groupAttention } : {}),
     });
-    if (!collapsedGroupIds.includes(group.id)) {
-      pushTabEntries(groupTabs, entries, entriesByTabId, sections);
+    if (!collapsed) {
+      pushTabEntries(groupTabs, entriesByTabId, sections);
     }
   }
 
-  const looseTabs = ungroupedTabs(terminalTabs);
   if (looseTabs.length > 0) {
-    if (groups.length > 0) {
+    if (validGroups.length > 0 || unresolvedTabs.length > 0) {
       sections.push({ kind: "ungrouped-header", tabCount: looseTabs.length });
     }
-    pushTabEntries(looseTabs, entries, entriesByTabId, sections);
+    pushTabEntries(looseTabs, entriesByTabId, sections);
+  }
+
+  if (unresolvedTabs.length > 0) {
+    sections.push({ kind: "isolated-header", tabCount: unresolvedTabs.length });
+    pushTabEntries(unresolvedTabs, entriesByTabId, sections);
   }
 
   return sections;
@@ -225,12 +296,19 @@ export type TerminalSidebarCategory =
       tabCount: number;
       collapsed: boolean;
       color: TerminalEntryColor;
+      attention?: GroupAttentionSummary;
       entries: TerminalSidebarEntry[];
     }
   | {
       kind: "ungrouped";
       showHeader: boolean;
       tabCount?: number;
+      entries: TerminalSidebarEntry[];
+    }
+  | {
+      kind: "isolated";
+      showHeader: true;
+      tabCount: number;
       entries: TerminalSidebarEntry[];
     };
 
@@ -250,12 +328,21 @@ export function groupTerminalSidebarSections(
         tabCount: section.tabCount,
         collapsed: section.collapsed,
         color: section.color,
+        ...(section.attention ? { attention: section.attention } : {}),
         entries: [],
       };
     } else if (section.kind === "ungrouped-header") {
       if (current) categories.push(current);
       current = {
         kind: "ungrouped",
+        showHeader: true,
+        tabCount: section.tabCount,
+        entries: [],
+      };
+    } else if (section.kind === "isolated-header") {
+      if (current) categories.push(current);
+      current = {
+        kind: "isolated",
         showHeader: true,
         tabCount: section.tabCount,
         entries: [],

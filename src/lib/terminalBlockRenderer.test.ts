@@ -1,6 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { TerminalBlockRenderer } from "./terminalBlockRenderer";
+import { getBlockPaintReader, TerminalBlockRenderer } from "./terminalBlockRenderer";
 import { blockLineSpan, expandBlockEndLine, finishTerminalBlock, resolveBlockExitCode } from "./terminalBlocks";
 import { createTerminalBlock } from "./terminalBlocks";
 import type { TerminalTheme } from "../types/terminalTheme";
@@ -87,6 +87,38 @@ const MOCK_THEME = {
     meta: "#888",
   },
 } as unknown as TerminalTheme;
+
+describe("pending block paint bounds", () => {
+  it("uses only following-row wrap metadata at an empty prompt on the viewport boundary", () => {
+    let nextWrapped = false;
+    const outsideText = vi.fn(() => { throw new Error("Off-viewport text was read"); });
+    const event = () => ({ dispose() {} });
+    const terminal = {
+      rows: 7,
+      buffer: { active: {
+        baseY: 15, cursorY: 6, length: 28, type: "normal",
+        getLine: (line: number) => line === 21
+          ? { isWrapped: false, translateToString: () => "fixture@localhost:/fixture$ " }
+          : line === 22 ? { get isWrapped() { return nextWrapped; }, translateToString: outsideText } : undefined,
+      } },
+      parser: { registerOscHandler: event }, onWriteParsed: event, onScroll: event, onResize: event,
+    } as unknown as Terminal;
+    const renderer = new TerminalBlockRenderer(terminal, MOCK_THEME, { shellId: "bash" });
+    vi.stubGlobal("window", { clearTimeout });
+    renderer.register();
+    try {
+      const paint = getBlockPaintReader(terminal)!;
+      expect(paint(15, 22)).toEqual([]);
+      nextWrapped = true;
+      expect(paint(15, 22)).toMatchObject([{ start: 21, end: 22, topBleed: true, kind: "active" }]);
+      expect(outsideText).not.toHaveBeenCalled();
+    } finally {
+      renderer.dispose();
+      vi.unstubAllGlobals();
+    }
+    expect(getBlockPaintReader(terminal)).toBeUndefined();
+  });
+});
 
 const PROMPT = "PS C:\\Users\\Filip\\Desktop\\CleanQuote> ";
 const ERROR_LINES = [

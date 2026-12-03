@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
+import {
+  encodeGroupSectionTarget,
+  GROUP_SECTION_UNGROUPED_TOKEN,
+} from "../composables/useTerminalTabDragReorder";
 import { shouldOpenMenuUpward } from "../lib/menuOpenUpward";
 import { entryAccentColor } from "../lib/sidebarEntries";
-import type { TerminalEntryColor } from "../types/terminal";
+import {
+  agentStatusBadgeClass,
+  type AgentDisplayStatus,
+} from "../lib/agentStatus";
+import type { GroupAttentionSummary, TerminalEntryColor } from "../types/terminal";
+import AgentStatusGlyph from "./AgentStatusGlyph.vue";
 import MoreMenuDotsIcon from "./MoreMenuDotsIcon.vue";
 import TerminalGroupMenu from "./TerminalGroupMenu.vue";
 
@@ -12,11 +21,67 @@ const props = defineProps<{
   tabCount: number;
   collapsed: boolean;
   color: TerminalEntryColor;
+  attention?: GroupAttentionSummary;
   dropTarget?: boolean;
   renaming?: boolean;
   menuOpen?: boolean;
   isDraggingAny?: boolean;
 }>();
+
+const collapsedUrgentBadges = computed<
+  Array<{ status: "needs_approval" | "blocked" | "needs_input"; count: number; label: string }>
+>(() => {
+  if (!props.collapsed || !props.attention || props.attention.urgentCount <= 0) return [];
+  const badges: Array<{
+    status: "needs_approval" | "blocked" | "needs_input";
+    count: number;
+    label: string;
+  }> = [];
+  if (props.attention.needsApprovalCount > 0) {
+    badges.push({
+      status: "needs_approval",
+      count: props.attention.needsApprovalCount,
+      label: `${props.attention.needsApprovalCount} needs approval`,
+    });
+  }
+  if (props.attention.blockedCount > 0) {
+    badges.push({
+      status: "blocked",
+      count: props.attention.blockedCount,
+      label: `${props.attention.blockedCount} blocked`,
+    });
+  }
+  if (props.attention.needsInputCount > 0) {
+    badges.push({
+      status: "needs_input",
+      count: props.attention.needsInputCount,
+      label: `${props.attention.needsInputCount} needs input`,
+    });
+  }
+  return badges;
+});
+
+const collapsedAttentionStatus = computed<AgentDisplayStatus | null>(() => {
+  if (!props.collapsed || !props.attention || collapsedUrgentBadges.value.length > 0) return null;
+  const level = props.attention.level;
+  if (level === "done" || level === "working") {
+    return level;
+  }
+  return null;
+});
+
+const collapsedAttentionCount = computed(() => {
+  if (!props.attention) return 0;
+  const level = props.attention.level;
+  if (level === "done") return props.attention.doneCount;
+  if (level === "unseen") return props.attention.unseenCount;
+  if (level === "working") return props.attention.workingCount;
+  return 0;
+});
+
+const showCollapsedUnseen = computed(
+  () => Boolean(props.collapsed && props.attention?.level === "unseen"),
+);
 
 const emit = defineEmits<{
   toggleCollapse: [];
@@ -29,6 +94,12 @@ const emit = defineEmits<{
 }>();
 
 const renameValue = defineModel<string>("renameValue", { default: "" });
+
+const groupSectionToken = computed(() =>
+  props.groupId !== null
+    ? encodeGroupSectionTarget({ kind: "group", groupId: props.groupId })
+    : GROUP_SECTION_UNGROUPED_TOKEN,
+);
 
 const openUpward = ref(false);
 const dotMenuRef = ref<HTMLElement | null>(null);
@@ -83,8 +154,8 @@ watch(
         : 'hover:bg-white/[0.03] hover:text-[var(--oterm-text)]',
       menuOpen ? 'bg-white/[0.03]' : '',
     ]"
-    :data-terminal-group-drop="groupId ?? 'ungrouped'"
-    :data-group-id="groupId ?? 'ungrouped'"
+    :data-terminal-group-drop="groupSectionToken"
+    :data-group-id="groupSectionToken"
     @click="onRowClick"
     @dblclick="onRenameAction"
     @contextmenu.prevent.stop="onContextMenu"
@@ -167,6 +238,47 @@ watch(
         :class="{ 'text-[var(--oterm-text)]': !collapsed }"
       >
         {{ name }}
+      </span>
+
+      <!-- Collapsed-group attention indicator (separate from group category color) -->
+      <span
+        v-if="collapsedUrgentBadges.length > 0"
+        class="inline-flex shrink-0 items-center gap-1"
+        :title="attention?.label ?? undefined"
+        :aria-label="attention?.label ?? undefined"
+        role="status"
+      >
+        <span
+          v-for="badge in collapsedUrgentBadges"
+          :key="badge.status"
+          class="inline-flex h-4 shrink-0 items-center gap-1 rounded-full border px-1.5 text-[9px] font-semibold leading-none"
+          :class="agentStatusBadgeClass(badge.status)"
+          :title="badge.label"
+        >
+          <AgentStatusGlyph :status="badge.status" :size="9" />
+          <span class="font-mono">{{ badge.count }}</span>
+        </span>
+      </span>
+      <span
+        v-else-if="collapsedAttentionStatus"
+        class="inline-flex h-4 shrink-0 items-center gap-1 rounded-full border px-1.5 text-[9px] font-semibold leading-none"
+        :class="agentStatusBadgeClass(collapsedAttentionStatus)"
+        :title="attention?.label ?? undefined"
+        :aria-label="attention?.label ?? undefined"
+        role="status"
+      >
+        <AgentStatusGlyph :status="collapsedAttentionStatus" :size="9" />
+        <span v-if="collapsedAttentionCount > 0" class="font-mono">{{ collapsedAttentionCount }}</span>
+      </span>
+      <span
+        v-else-if="showCollapsedUnseen"
+        class="inline-flex h-4 shrink-0 items-center gap-1 rounded-full border border-[var(--oterm-accent)]/30 bg-[var(--oterm-accent)]/10 px-1.5 text-[9px] font-semibold font-mono text-[var(--oterm-accent)] leading-none"
+        :title="attention?.label ?? undefined"
+        :aria-label="attention?.label ?? undefined"
+        role="status"
+      >
+        <span class="h-1.5 w-1.5 rounded-full bg-[var(--oterm-accent)]" aria-hidden="true" />
+        <span>{{ collapsedAttentionCount }}</span>
       </span>
 
       <!-- Count badge -->

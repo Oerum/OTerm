@@ -7,6 +7,7 @@ import type {
   PersistedTerminalWorkspaceV2,
   ShellProfile,
   TerminalEntryColor,
+  TerminalGroupScope,
   TerminalTabGroup,
   WorkspacePane,
   WorkspaceTab,
@@ -14,22 +15,37 @@ import type {
 } from "../types/terminal";
 import { isTerminalTab } from "../types/terminal";
 import { nextGroupOrder, sortGroups } from "../lib/terminalGroups";
+import {
+  collectUnambiguousGroupIds,
+  createUniqueGroupId,
+  resolveTabGroupScope,
+} from "../lib/terminalGroupScope";
 
 let nextId = 1;
 function uid(prefix: string) {
   return `${prefix}-${nextId++}`;
 }
 
-function restoreGroupsFromSnapshot(snapshot: PersistedTerminalWorkspaceV2): TerminalTabGroup[] {
-  return sortGroups(
-    snapshot.groups.map((group) => ({
-      id: group.id,
-      name: group.name,
-      order: group.order,
-      color: group.color || "none",
-      worktreeBasePath: group.worktreeBasePath ?? null,
-    })),
+function restoreGroupsFromSnapshot(snapshot: PersistedTerminalWorkspaceV2): {
+  groups: TerminalTabGroup[];
+  validGroupIds: Set<string>;
+} {
+  const { validIds } = collectUnambiguousGroupIds(snapshot.groups);
+  const reserved = new Set(snapshot.groups.map((group) => group.id));
+  const groups = sortGroups(
+    snapshot.groups.map((group) => {
+      const id = validIds.has(group.id) ? group.id : createUniqueGroupId(reserved);
+      reserved.add(id);
+      return {
+        id,
+        name: group.name,
+        order: group.order,
+        color: group.color || "none",
+        worktreeBasePath: group.worktreeBasePath ?? null,
+      };
+    }),
   );
+  return { groups, validGroupIds: validIds };
 }
 
 function restoreTabsFromSnapshot(
@@ -50,16 +66,25 @@ function restoreTabsFromSnapshot(
       hasUnseenNotification: false,
       agentStatus: "unknown" as const,
       agentStatusSeen: true,
+      agentStatusReason: null,
+      agentStatusConfirmedCompletion: false,
+      agentStatusOccurrenceId: 0,
       sshEndpointId: savedPane.sshEndpointId ?? null,
     }));
-    const groupId =
-      saved.groupId && validGroupIds.has(saved.groupId) ? saved.groupId : null;
+    const resolvedScope = resolveTabGroupScope(
+      {
+        groupId: saved.groupId === undefined ? null : saved.groupId,
+        groupScope: saved.groupScope,
+      },
+      validGroupIds,
+    );
     return {
       kind: "terminal" as const,
       id: uid("tab"),
       title: saved.title,
       color: saved.color,
-      groupId,
+      groupId: resolvedScope.kind === "group" ? resolvedScope.groupId : null,
+      groupScope: resolvedScope.kind,
       split: saved.split,
       panes,
     };
@@ -137,21 +162,32 @@ export function useWorkspace(getDefaultShellId: () => string) {
       hasUnseenNotification: false,
       agentStatus: "unknown",
       agentStatusSeen: true,
+      agentStatusReason: null,
+      agentStatusConfirmedCompletion: false,
+      agentStatusOccurrenceId: 0,
       sshEndpointId: null,
     };
   }
 
-  function createTab(shellId?: string, cwd?: string, groupId: string | null = null) {
+  function createTab(
+    shellId?: string,
+    cwd?: string,
+    groupId: string | null = null,
+    groupScope?: TerminalGroupScope,
+  ) {
     const pane = createPane(
       shellId,
       cwdForNewTerminal(activePane.value?.cwd, cwd),
     );
+    const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+    const resolved = resolveTabGroupScope({ groupId, groupScope }, validIds);
     const tab: WorkspaceTerminalTab = {
       kind: "terminal",
       id: uid("tab"),
       title: "Terminal",
       color: "none",
-      groupId,
+      groupId: resolved.kind === "group" ? resolved.groupId : null,
+      groupScope: resolved.kind,
       panes: [pane],
       split: "none",
     };
@@ -456,10 +492,12 @@ export function useWorkspace(getDefaultShellId: () => string) {
     rememberActiveTerminal(tabId, pane);
   }
 
-  function selectPane(paneId: string) {
+  function selectPane(paneId: string, markSeen = true) {
     activePaneId.value = paneId;
-    setPaneUnseenNotification(paneId, false);
-    markPaneAgentStatusSeen(paneId);
+    if (markSeen) {
+      setPaneUnseenNotification(paneId, false);
+      markPaneAgentStatusSeen(paneId);
+    }
     for (const tab of tabs.value) {
       if (!isTerminalTab(tab)) continue;
       if (tab.panes.some((pane) => pane.id === paneId)) {
@@ -493,10 +531,22 @@ export function useWorkspace(getDefaultShellId: () => string) {
     paneId: string,
     status: AgentSemanticStatus,
     seen?: boolean,
+    details?: {
+      reason?: string | null;
+      confirmedCompletion?: boolean;
+      occurrenceId?: number;
+    },
   ) {
     updateTerminalPane(paneId, (pane) => {
       pane.agentStatus = status;
       if (seen !== undefined) pane.agentStatusSeen = seen;
+      if (details?.reason !== undefined) pane.agentStatusReason = details.reason;
+      if (details?.confirmedCompletion !== undefined) {
+        pane.agentStatusConfirmedCompletion = details.confirmedCompletion;
+      }
+      if (details?.occurrenceId !== undefined) {
+        pane.agentStatusOccurrenceId = details.occurrenceId;
+      }
     });
   }
 
@@ -540,6 +590,9 @@ export function useWorkspace(getDefaultShellId: () => string) {
       pane.hasUnseenNotification = false;
       pane.agentStatus = "unknown";
       pane.agentStatusSeen = true;
+      pane.agentStatusReason = null;
+      pane.agentStatusConfirmedCompletion = false;
+      pane.agentStatusOccurrenceId = 0;
       pane.sshEndpointId = null;
     });
   }
@@ -603,8 +656,14 @@ export function useWorkspace(getDefaultShellId: () => string) {
   }
 
   function createGroup(name = "New group") {
+    const existingIds = new Set<string>(terminalGroups.value.map((group) => group.id));
+    for (const tab of tabs.value) {
+      if (isTerminalTab(tab) && tab.groupId) {
+        existingIds.add(tab.groupId);
+      }
+    }
     const group: TerminalTabGroup = {
-      id: uid("group"),
+      id: createUniqueGroupId(existingIds),
       name: name.trim() || "New group",
       order: nextGroupOrder(terminalGroups.value),
       color: "none",
@@ -638,6 +697,7 @@ export function useWorkspace(getDefaultShellId: () => string) {
     for (const tab of tabs.value) {
       if (isTerminalTab(tab) && tab.groupId === groupId) {
         tab.groupId = null;
+        tab.groupScope = "ungrouped";
       }
     }
   }
@@ -645,8 +705,15 @@ export function useWorkspace(getDefaultShellId: () => string) {
   function setTabGroup(tabId: string, groupId: string | null) {
     const tab = findTerminalTab(tabId);
     if (!tab) return;
-    if (groupId && !terminalGroups.value.some((group) => group.id === groupId)) return;
-    tab.groupId = groupId;
+    if (groupId !== null) {
+      const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+      if (!validIds.has(groupId)) return;
+      tab.groupId = groupId;
+      tab.groupScope = "group";
+      return;
+    }
+    tab.groupId = null;
+    tab.groupScope = "ungrouped";
   }
 
   function toggleGroupCollapsed(groupId: string) {
@@ -664,8 +731,15 @@ export function useWorkspace(getDefaultShellId: () => string) {
   function moveTabToGroup(tabId: string, groupId: string | null, toTerminalIndex?: number) {
     const tab = findTerminalTab(tabId);
     if (!tab) return;
-    if (groupId && !terminalGroups.value.some((group) => group.id === groupId)) return;
-    tab.groupId = groupId;
+    const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+    if (groupId !== null) {
+      if (!validIds.has(groupId)) return;
+      tab.groupId = groupId;
+      tab.groupScope = "group";
+    } else {
+      tab.groupId = null;
+      tab.groupScope = "ungrouped";
+    }
 
     if (toTerminalIndex !== undefined) {
       reorderTerminalTab(tabId, toTerminalIndex);
@@ -676,7 +750,12 @@ export function useWorkspace(getDefaultShellId: () => string) {
     const others = terminalTabs.filter((item) => item.id !== tabId);
     let targetIndex = others.length;
     for (let i = others.length - 1; i >= 0; i--) {
-      if (others[i]!.groupId === groupId) {
+      const otherScope = resolveTabGroupScope(others[i]!, validIds);
+      const matchesTarget =
+        groupId === null
+          ? otherScope.kind === "ungrouped"
+          : otherScope.kind === "group" && otherScope.groupId === groupId;
+      if (matchesTarget) {
         targetIndex = i + 1;
         break;
       }
@@ -762,6 +841,8 @@ export function useWorkspace(getDefaultShellId: () => string) {
     );
     if (activePaneIndex < 0) activePaneIndex = 0;
 
+    const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+
     return {
       version: 2,
       groups: sortGroups(terminalGroups.value).map((group) => ({
@@ -774,18 +855,22 @@ export function useWorkspace(getDefaultShellId: () => string) {
       collapsedGroupIds: [...collapsedGroupIds.value],
       activeTabIndex,
       activePaneIndex,
-      tabs: terminalTabs.map((tab) => ({
-        title: tab.title,
-        color: tab.color,
-        split: tab.split,
-        groupId: tab.groupId,
-        panes: tab.panes.map((pane) => ({
-          shellId: pane.shellId,
-          cwd: pane.cwd,
-          customTitle: pane.customTitle,
-          sshEndpointId: pane.sshEndpointId,
-        })),
-      })),
+      tabs: terminalTabs.map((tab) => {
+        const resolved = resolveTabGroupScope(tab, validIds);
+        return {
+          title: tab.title,
+          color: tab.color,
+          split: tab.split,
+          groupId: resolved.kind === "group" ? resolved.groupId : null,
+          ...(resolved.kind === "unresolved" ? { groupScope: "unresolved" as const } : {}),
+          panes: tab.panes.map((pane) => ({
+            shellId: pane.shellId,
+            cwd: pane.cwd,
+            customTitle: pane.customTitle,
+            sshEndpointId: pane.sshEndpointId,
+          })),
+        };
+      }),
     };
   }
 
@@ -799,10 +884,10 @@ export function useWorkspace(getDefaultShellId: () => string) {
     activeTabId: string;
     activePaneId: string | null;
   } {
-    terminalGroups.value = restoreGroupsFromSnapshot(snapshot);
-    collapsedGroupIds.value = [...snapshot.collapsedGroupIds];
+    const { groups, validGroupIds } = restoreGroupsFromSnapshot(snapshot);
+    terminalGroups.value = groups;
+    collapsedGroupIds.value = snapshot.collapsedGroupIds.filter((id) => validGroupIds.has(id));
 
-    const validGroupIds = new Set(terminalGroups.value.map((group) => group.id));
     const restoredTabs = restoreTabsFromSnapshot(snapshot, validGroupIds, resolveShellId);
     const { activeTab, activePaneId: paneId } = activeFocusFromSnapshot(snapshot, restoredTabs);
     rememberActiveTerminal(activeTab.id, paneId);

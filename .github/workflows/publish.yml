@@ -135,20 +135,20 @@ jobs:
         if: matrix.install_cuda && contains(matrix.platform, 'windows')
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: '13.2.0'
+          cuda: '13.3.1'
           method: network
 
       - name: Install CUDA toolkit (Linux)
         if: matrix.install_cuda && matrix.platform == 'ubuntu-22.04'
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: '13.2.0'
+          cuda: '13.3.1'
           method: network
 
       - name: Export CUDA library path (Linux)
         if: matrix.install_cuda && matrix.platform == 'ubuntu-22.04'
         run: |
-          CUDA_ROOT="${CUDA_PATH:-/usr/local/cuda-13.2}"
+          CUDA_ROOT="${CUDA_PATH:-/usr/local/cuda-13.3}"
           CUDA_LIB="$CUDA_ROOT/targets/x86_64-linux/lib"
           if [ ! -d "$CUDA_LIB" ]; then
             CUDA_LIB="$CUDA_ROOT/lib64"
@@ -206,7 +206,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
 
       - name: Install Rust stable

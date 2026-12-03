@@ -126,7 +126,7 @@ describe("parsePersistedTerminalWorkspace", () => {
     expect(parsed?.tabs[0].title).toBe("Also good");
   });
 
-  it("clears invalid group references on load", () => {
+  it("quarantines dangling group references as unresolved instead of normalizing to public ungrouped", () => {
     const parsed = parsePersistedTerminalWorkspace({
       version: 2,
       groups: [{ id: "g1", name: "Work", order: 0 }],
@@ -144,7 +144,121 @@ describe("parsePersistedTerminalWorkspace", () => {
       ],
     });
     expect(parsed?.tabs[0]?.groupId).toBeNull();
+    expect(parsed?.tabs[0]?.groupScope).toBe("unresolved");
     expect(parsed?.collapsedGroupIds).toEqual(["g1"]);
+  });
+
+  it("quarantines malformed groupId, unknown groupScope, and duplicate persisted group IDs as unresolved", () => {
+    const parsed = parsePersistedTerminalWorkspace({
+      version: 2,
+      groups: [
+        { id: "dup", name: "Alpha", order: 0 },
+        { id: "dup", name: "Beta", order: 1 },
+        { id: "valid", name: "Gamma", order: 2 },
+      ],
+      collapsedGroupIds: ["dup", "valid"],
+      activeTabIndex: 0,
+      activePaneIndex: 0,
+      tabs: [
+        {
+          title: "Collided",
+          color: "none",
+          split: "none",
+          groupId: "dup",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "MalformedEmpty",
+          color: "none",
+          split: "none",
+          groupId: "   ",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "MalformedNumber",
+          color: "none",
+          split: "none",
+          groupId: 123,
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "UnknownScope",
+          color: "none",
+          split: "none",
+          groupId: null,
+          groupScope: "mystery",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "ContradictoryScope",
+          color: "none",
+          split: "none",
+          groupId: "valid",
+          groupScope: "ungrouped",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "ValidGrouped",
+          color: "none",
+          split: "none",
+          groupId: "valid",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "ValidUngrouped",
+          color: "none",
+          split: "none",
+          groupId: null,
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+      ],
+    });
+
+    expect(parsed).not.toBeNull();
+    // Duplicate group IDs are re-keyed to unique non-colliding IDs
+    const groupIds = parsed!.groups.map((g) => g.id);
+    expect(new Set(groupIds).size).toBe(3);
+    expect(groupIds).not.toContain("dup");
+    expect(parsed!.collapsedGroupIds).toEqual(["valid"]);
+
+    // All ambiguous / malformed / contradictory tabs fail closed as unresolved
+    expect(parsed!.tabs[0]).toMatchObject({ title: "Collided", groupId: null, groupScope: "unresolved" });
+    expect(parsed!.tabs[1]).toMatchObject({ title: "MalformedEmpty", groupId: null, groupScope: "unresolved" });
+    expect(parsed!.tabs[2]).toMatchObject({ title: "MalformedNumber", groupId: null, groupScope: "unresolved" });
+    expect(parsed!.tabs[3]).toMatchObject({ title: "UnknownScope", groupId: null, groupScope: "unresolved" });
+    expect(parsed!.tabs[4]).toMatchObject({ title: "ContradictoryScope", groupId: null, groupScope: "unresolved" });
+
+    // Valid older grouped and ungrouped tabs still work normally
+    expect(parsed!.tabs[5]).toMatchObject({ title: "ValidGrouped", groupId: "valid" });
+    expect(parsed!.tabs[5]?.groupScope).toBeUndefined();
+    expect(parsed!.tabs[6]).toMatchObject({ title: "ValidUngrouped", groupId: null });
+    expect(parsed!.tabs[6]?.groupScope).toBeUndefined();
+  });
+
+  it("preserves vertical splits in parsePersistedTerminalWorkspace", () => {
+    const parsed = parsePersistedTerminalWorkspace({
+      version: 2,
+      groups: [{ id: "g1", name: "Work", order: 0 }],
+      collapsedGroupIds: [],
+      activeTabIndex: 0,
+      activePaneIndex: 1,
+      tabs: [
+        {
+          title: "Vertical",
+          color: "blue",
+          split: "vertical",
+          groupId: "g1",
+          panes: [
+            { shellId: "cmd", cwd: "C:\\a", customTitle: null },
+            { shellId: "cmd", cwd: "C:\\b", customTitle: null },
+          ],
+        },
+      ],
+    });
+    expect(parsed?.tabs[0]?.split).toBe("vertical");
+    expect(parsed?.tabs[0]?.groupId).toBe("g1");
+    expect(parsed?.tabs[0]?.panes).toHaveLength(2);
+    expect(parsed?.activePaneIndex).toBe(1);
   });
 });
 
@@ -306,5 +420,149 @@ describe("terminal workspace serialize/hydrate", () => {
     const restored = ws.hydrateTerminalWorkspace(upgraded, (id) => id);
     expect(restored.terminalGroups).toEqual([]);
     expect(restored.tabs).toHaveLength(1);
+  });
+
+  it("preserves unresolved membership across hydrate -> serialize round-trip and avoids group ID collisions", () => {
+    const ws = setupWorkspace();
+    const snapshot = parsePersistedTerminalWorkspace({
+      version: 2,
+      groups: [
+        { id: "group-1", name: "Persisted One", order: 0 },
+        { id: "group-2", name: "Persisted Two", order: 1 },
+      ],
+      collapsedGroupIds: [],
+      activeTabIndex: 0,
+      activePaneIndex: 0,
+      tabs: [
+        {
+          title: "Dangling",
+          color: "none",
+          split: "none",
+          groupId: "group-missing",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "Valid",
+          color: "none",
+          split: "none",
+          groupId: "group-1",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+      ],
+    });
+    expect(snapshot).not.toBeNull();
+
+    const hydrated = ws.hydrateTerminalWorkspace(snapshot!, (id) => id);
+    ws.tabs.value = hydrated.tabs;
+    ws.activeTabId.value = hydrated.activeTabId;
+    ws.activePaneId.value = hydrated.activePaneId;
+    const danglingTab = hydrated.tabs[0];
+    expect(isTerminalTab(danglingTab) && danglingTab.groupScope).toBe("unresolved");
+    expect(isTerminalTab(danglingTab) && danglingTab.groupId).toBeNull();
+
+    // Creating a new group MUST NOT collide with persisted group-1 / group-2 IDs
+    const created = ws.createGroup("Fresh");
+    expect(created.id).not.toBe("group-1");
+    expect(created.id).not.toBe("group-2");
+    expect(new Set(ws.terminalGroups.value.map((g) => g.id)).size).toBe(3);
+
+    // Re-serializing preserves unresolved scope without promoting to public ungrouped
+    const reserialized = ws.serializeTerminalWorkspace();
+    expect(reserialized?.tabs[0]?.groupId).toBeNull();
+    expect(reserialized?.tabs[0]?.groupScope).toBe("unresolved");
+    expect(reserialized?.tabs[1]?.groupId).toBe("group-1");
+  });
+
+  it("round-trips private groups with literal 'ungrouped', 'isolated', and 'null' IDs without colliding with public or unresolved scopes", () => {
+    const ws = setupWorkspace();
+    const snapshot = parsePersistedTerminalWorkspace({
+      version: 2,
+      groups: [
+        { id: "ungrouped", name: "Private Ungrouped", order: 0 },
+        { id: "isolated", name: "Private Isolated", order: 1 },
+        { id: "null", name: "Private Null", order: 2 },
+      ],
+      collapsedGroupIds: ["isolated"],
+      activeTabIndex: 0,
+      activePaneIndex: 0,
+      tabs: [
+        {
+          title: "InPrivateUngrouped",
+          color: "none",
+          split: "none",
+          groupId: "ungrouped",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "InPrivateIsolated",
+          color: "none",
+          split: "none",
+          groupId: "isolated",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "InPrivateNull",
+          color: "none",
+          split: "none",
+          groupId: "null",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "PublicUngrouped",
+          color: "none",
+          split: "none",
+          groupId: null,
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+        {
+          title: "CorruptDangling",
+          color: "none",
+          split: "none",
+          groupId: "missing-group",
+          panes: [{ shellId: "cmd", cwd: "~", customTitle: null }],
+        },
+      ],
+    });
+    expect(snapshot).not.toBeNull();
+
+    const hydrated = ws.hydrateTerminalWorkspace(snapshot!, (id) => id);
+    ws.tabs.value = hydrated.tabs;
+    ws.activeTabId.value = hydrated.activeTabId;
+    ws.activePaneId.value = hydrated.activePaneId;
+
+    const termTabs = hydrated.tabs.filter(isTerminalTab);
+    expect(termTabs.map((t) => [t.title, t.groupId, t.groupScope])).toEqual([
+      ["InPrivateUngrouped", "ungrouped", "group"],
+      ["InPrivateIsolated", "isolated", "group"],
+      ["InPrivateNull", "null", "group"],
+      ["PublicUngrouped", null, "ungrouped"],
+      ["CorruptDangling", null, "unresolved"],
+    ]);
+
+    // Explicit move from private literal "ungrouped" to public Ungrouped (null) and vice versa
+    ws.moveTabToGroup(termTabs[0]!.id, null);
+    expect(termTabs[0]!.groupId).toBeNull();
+    expect(termTabs[0]!.groupScope).toBe("ungrouped");
+    ws.moveTabToGroup(termTabs[3]!.id, "isolated");
+    expect(termTabs[3]!.groupId).toBe("isolated");
+    expect(termTabs[3]!.groupScope).toBe("group");
+
+    // Moving to an unknown group fails closed and leaves existing membership untouched
+    ws.moveTabToGroup(termTabs[1]!.id, "unknown-group");
+    expect(termTabs[1]!.groupId).toBe("isolated");
+    expect(termTabs[1]!.groupScope).toBe("group");
+
+    // Re-serialize preserves all literal private IDs and unresolved scope distinctly
+    const reserialized = ws.serializeTerminalWorkspace();
+    expect(reserialized?.groups.map((g) => g.id)).toEqual(["ungrouped", "isolated", "null"]);
+    expect(reserialized?.collapsedGroupIds).toEqual(["isolated"]);
+    expect(reserialized?.tabs.find((t) => t.title === "InPrivateIsolated")?.groupId).toBe("isolated");
+    expect(reserialized?.tabs.find((t) => t.title === "InPrivateNull")?.groupId).toBe("null");
+    expect(reserialized?.tabs.find((t) => t.title === "PublicUngrouped")?.groupId).toBe("isolated");
+    expect(reserialized?.tabs.find((t) => t.title === "InPrivateUngrouped")?.groupId).toBeNull();
+    expect(reserialized?.tabs.find((t) => t.title === "CorruptDangling")).toMatchObject({
+      groupId: null,
+      groupScope: "unresolved",
+    });
   });
 });

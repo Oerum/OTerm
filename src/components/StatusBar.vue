@@ -6,11 +6,13 @@ import type { ShellProfile, WorkspacePane } from "../types/terminal";
 import { formatPath } from "../lib/formatPath";
 import { formatKeybind, getKeybind } from "../lib/keybindSettings";
 import {
+  agentStatusBadgeClass,
+  agentStatusEffectiveReason,
   agentStatusLabel,
-  agentStatusTextClass,
   displayAgentStatus,
 } from "../lib/agentStatus";
 import AgentFooterBadge from "./AgentFooterBadge.vue";
+import AgentStatusGlyph from "./AgentStatusGlyph.vue";
 import GitDiffBadge from "./GitDiffBadge.vue";
 
 const props = defineProps<{
@@ -60,14 +62,33 @@ const composerTooltip = computed(() => {
 
 const agentDisplayStatus = computed(() => {
   const pane = props.pane;
-  if (!pane || pane.agentStatus === "unknown") return null;
-  if (!pane.activeAgentId && pane.agentStatus !== "idle") return null;
-  return displayAgentStatus(pane.agentStatus, pane.agentStatusSeen);
+  if (!pane) return null;
+  const confirmedDone =
+    pane.agentStatus === "idle" &&
+    !pane.agentStatusSeen &&
+    Boolean(pane.agentStatusConfirmedCompletion);
+  if (!pane.activeAgentId && !confirmedDone) return null;
+  return displayAgentStatus(
+    pane.agentStatus,
+    pane.agentStatusSeen,
+    Boolean(pane.agentStatusConfirmedCompletion),
+  );
 });
 
 const agentStatusText = computed(() =>
   agentDisplayStatus.value ? agentStatusLabel(agentDisplayStatus.value) : "",
 );
+
+const agentStatusTitle = computed(() => {
+  if (!agentDisplayStatus.value) return "";
+  const reason = agentStatusEffectiveReason(
+    agentDisplayStatus.value,
+    props.pane?.agentStatusReason,
+  );
+  return reason && reason !== agentStatusText.value
+    ? `${agentStatusText.value} · ${reason}`
+    : agentStatusText.value;
+});
 </script>
 
 <template>
@@ -79,15 +100,16 @@ const agentStatusText = computed(() =>
       <AgentFooterBadge
         v-if="pane?.activeAgentId"
         :agent-id="pane.activeAgentId"
-        :status="pane.agentStatus"
-        :status-seen="pane.agentStatusSeen"
       />
       <span
         v-if="agentDisplayStatus"
-        class="hidden shrink-0 sm:inline"
-        :class="agentStatusTextClass(agentDisplayStatus)"
+        class="hidden shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none sm:inline-flex"
+        :class="agentStatusBadgeClass(agentDisplayStatus)"
+        :title="agentStatusTitle"
+        :aria-label="agentStatusTitle"
       >
-        {{ agentStatusText }}
+        <AgentStatusGlyph :status="agentDisplayStatus" :size="10" />
+        <span>{{ agentStatusText }}</span>
       </span>
 
       <button

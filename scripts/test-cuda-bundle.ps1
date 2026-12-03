@@ -1,5 +1,5 @@
 # Mirrors the Windows CUDA publish job: stage runtime DLLs, build, verify bundle layout.
-# Requires: CUDA toolkit (CUDA_PATH), Node 24+, Rust, LLVM/libclang.
+# Requires: CUDA toolkit (CUDA_PATH), Node 24.15+ (24.x) or 26+, Rust, LLVM/libclang.
 param(
   [string]$CudaPath = $env:CUDA_PATH,
   [string]$TargetDir = "C:\oterm-t",

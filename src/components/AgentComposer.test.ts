@@ -87,7 +87,7 @@ describe("AgentComposer shared draft lifetime", () => {
     const view = mountComposer();
     const detect = vi.fn().mockResolvedValue(target.agentId).mockImplementationOnce(() => detected.promise);
     const nativeSend = sendTerminalAgentPrompt("Review\nfeedback", target, {
-      lock: draft, current: () => target, pendingInput: () => "", composerBusy: () => false, detect, write,
+      lock: draft, current: () => target, hasPendingInput: () => false, composerBusy: () => false, detect, write,
     });
     try {
       await nextTick();
@@ -125,7 +125,7 @@ describe("AgentComposer shared draft lifetime", () => {
       const snapshot = JSON.stringify(draft);
       await type(view.root, "Replacement message");
       await expect(sendTerminalAgentPrompt("Review feedback", target, {
-        lock: draft, current: () => target, pendingInput: () => "", composerBusy: () => false,
+        lock: draft, current: () => target, hasPendingInput: () => false, composerBusy: () => false,
         detect: async () => target.agentId, write,
       })).rejects.toThrow("Finish sending or dictating");
       expect(JSON.stringify(draft)).toBe(snapshot);
@@ -221,12 +221,51 @@ describe("AgentComposer shared draft lifetime", () => {
     draft.attachments = ["/image.png"];
     const view = mountComposer();
     await sendTerminalAgentPrompt("Review\nfeedback", target, {
-      lock: draft, current: () => target, pendingInput: () => "", composerBusy: () => false,
+      lock: draft, current: () => target, hasPendingInput: () => false, composerBusy: () => false,
       detect: async () => target.agentId, write,
     });
     await reopen(view);
     expect(textarea(view.root).value).toBe("My separate composer draft");
     expect(draft).toEqual({ text: "My separate composer draft", attachments: ["/image.png"], sending: false });
     expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses injected submitHandler, preserves draft on failure for retry, and clears only after success (Clarification #4)", async () => {
+    const submitHandler = vi
+      .fn<(text: string) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("PTY closed"))
+      .mockResolvedValueOnce(undefined);
+    const submitted: string[] = [];
+    const draft = getAgentComposerDraft(target.paneId);
+    draft.text = "claude --model sonnet";
+
+    const root = testNode("root");
+    const app = testRenderer.createApp(
+      defineComponent(() => () =>
+        h(Composer, {
+          paneId: target.paneId,
+          sessionId: target.sessionId,
+          agentId: null,
+          cwd: target.cwd,
+          submitHandler,
+          onSubmitted: (text: string) => submitted.push(text),
+        }),
+      ),
+    );
+    app.provide(ssrContextKey, { modules: new Set() });
+    mounted.push(app);
+    app.mount(root);
+
+    // Failed write preserves draft and does not emit submitted
+    await fire(button(root, "Send"), "click");
+    expect(submitHandler).toHaveBeenCalledWith("claude --model sonnet");
+    expect(draft.text).toBe("claude --model sonnet");
+    expect(submitted).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("PTY closed", "error");
+
+    // Retry succeeds, clears draft, and emits submitted
+    await fire(button(root, "Send"), "click");
+    expect(draft.text).toBe("");
+    expect(submitted).toEqual(["claude --model sonnet"]);
   });
 });

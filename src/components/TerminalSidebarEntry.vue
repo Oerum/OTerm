@@ -5,9 +5,15 @@ import { isTerminalRowDragBlocked } from "../composables/useTerminalTabDragReord
 import { shouldOpenMenuUpward } from "../lib/menuOpenUpward";
 import { entryAccentColor, isDefaultTabTitle } from "../lib/sidebarEntries";
 import { buildSessionRadar } from "../lib/sessionRadar";
+import {
+  agentStatusBadgeClass,
+  agentStatusLabel,
+  agentStatusTextClass,
+} from "../lib/agentStatus";
 import { getCliAgentDefinition } from "../lib/terminalAgentMode";
 import type { TerminalMenuActionId, TerminalSidebarEntry, TerminalTabGroup } from "../types/terminal";
 import AgentFooterBadge from "./AgentFooterBadge.vue";
+import AgentStatusGlyph from "./AgentStatusGlyph.vue";
 import GitDiffBadge from "./GitDiffBadge.vue";
 import MoreMenuDotsIcon from "./MoreMenuDotsIcon.vue";
 import TerminalEntryMenu from "./TerminalEntryMenu.vue";
@@ -20,6 +26,7 @@ const props = defineProps<{
   dropTarget?: boolean;
   dropTargetAfter?: boolean;
   groups?: TerminalTabGroup[];
+  mcpEnabled?: boolean;
   dragStyle?: any;
   isDraggingAny?: boolean;
 }>();
@@ -63,6 +70,8 @@ const radar = computed(() =>
     agentDisplayName: agentDisplayName.value,
     agentStatus: props.entry.agentStatus,
     agentStatusSeen: props.entry.agentStatusSeen,
+    agentStatusConfirmedCompletion: props.entry.agentStatusConfirmedCompletion,
+    agentStatusReason: props.entry.agentStatusReason,
     hasUnseenNotification: props.entry.hasUnseenNotification && !props.entry.isActive,
     activeProcessCmd: props.entry.activeProcessCmd,
     gitIsRepo: props.entry.gitIsRepo,
@@ -73,6 +82,15 @@ const radar = computed(() =>
 );
 
 const showUnseenNotification = computed(() => radar.value.attention === "unseen-output");
+const agentDisplayStatus = computed(() => radar.value.agentDisplayStatus);
+const agentStatusTooltip = computed(() => {
+  const status = agentDisplayStatus.value;
+  if (!status) return "";
+  const label = agentStatusLabel(status);
+  const reason = radar.value.agentStatusReason;
+  return reason && reason !== label ? `${label} · ${reason}` : label;
+});
+const isUnresolvedGroup = computed(() => props.entry.groupScope === "unresolved");
 
 const showGitDiffBadge = computed(() => radar.value.showGitDiff);
 
@@ -81,21 +99,12 @@ const subtitleLine = computed(() => {
   return displayCwdContext.value || null;
 });
 
-const attentionAccent = computed(() => {
-  switch (radar.value.attention) {
-    case "blocked-agent":
-      return "rgb(248 113 113)";
-    case "unseen-output":
-      return "var(--oterm-accent)";
-    case "working-agent":
-      return "rgb(251 191 36)";
-    case "running-process":
-      return "rgb(52 211 153)";
-    case "dirty-git":
-      return "rgb(56 189 248)";
-    default:
-      return null;
+/** Keep category/tab color strictly separate from semantic agent status accents. */
+const tabEdgeAccent = computed(() => {
+  if (props.entry.tabColor !== "none") {
+    return entryAccentColor(props.entry.tabColor);
   }
+  return "rgba(255, 255, 255, 0.45)";
 });
 
 const accentStyle = computed(() => {
@@ -406,16 +415,11 @@ watch(
       @mouseenter="onMouseEnter"
       @mouseleave="onMouseLeave"
     >
-      <!-- Left edge indicator pill (attention overrides tab color when urgent) -->
-      <span 
+      <!-- Left edge indicator pill (dedicated to user tab/category color, separate from agent status) -->
+      <span
         class="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r transition-[height] duration-150"
-        :class="entry.isActive || attentionAccent ? 'h-3/5' : 'h-0 group-hover:h-2/5'"
-        :style="{
-          backgroundColor: attentionAccent
-            ?? (entry.tabColor === 'none'
-              ? 'rgba(255, 255, 255, 0.45)'
-              : entryAccentColor(entry.tabColor))
-        }"
+        :class="entry.isActive || entry.tabColor !== 'none' ? 'h-3/5' : 'h-0 group-hover:h-2/5'"
+        :style="{ backgroundColor: tabEdgeAccent }"
       />
 
       <!-- Icon block -->
@@ -488,12 +492,19 @@ watch(
           @blur="onRenameBlur"
         />
         <template v-else>
-          <div class="flex w-full min-w-0 items-center justify-between gap-2 pr-10">
+          <div class="flex w-full min-w-0 items-center justify-between gap-1.5 pr-10">
             <div
               class="min-w-0 flex-1 flex items-center gap-1.5 font-semibold text-[10.5px] tracking-wide"
               :class="entry.isActive ? 'text-white' : 'text-[var(--oterm-muted)]'"
             >
               <span class="truncate flex-1">{{ displayTitleText }}</span>
+              <span
+                v-if="isUnresolvedGroup"
+                class="shrink-0 rounded border border-amber-400/25 bg-amber-500/10 px-1 py-px text-[8px] font-medium uppercase tracking-wider text-amber-300"
+                title="Previous group unavailable; isolated from agent access"
+              >
+                Isolated
+              </span>
             </div>
             <GitDiffBadge
               v-if="showGitDiffBadge"
@@ -504,11 +515,34 @@ watch(
             />
           </div>
           <div
-            v-if="subtitleLine"
-            class="mt-0.5 w-full min-w-0 truncate font-mono text-[9px]"
+            v-if="subtitleLine || agentDisplayStatus"
+            class="mt-0.5 flex w-full min-w-0 items-center gap-1.5 pr-6 font-mono text-[9px]"
             :class="entry.isActive ? 'text-[var(--oterm-text)] font-medium' : 'text-[var(--oterm-faint)]'"
           >
-            {{ subtitleLine }}
+            <span
+              v-if="agentDisplayStatus"
+              class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-px font-sans text-[8.5px] font-semibold leading-tight"
+              :class="agentStatusBadgeClass(agentDisplayStatus)"
+              :title="agentStatusTooltip"
+              :aria-label="agentStatusTooltip"
+              role="status"
+            >
+              <AgentStatusGlyph :status="agentDisplayStatus" :size="9" />
+              <span>{{ agentStatusLabel(agentDisplayStatus) }}</span>
+            </span>
+            <span
+              v-if="subtitleLine"
+              class="min-w-0 flex-1 truncate"
+              :class="
+                agentDisplayStatus === 'needs_approval' ||
+                agentDisplayStatus === 'blocked' ||
+                agentDisplayStatus === 'needs_input'
+                  ? agentStatusTextClass(agentDisplayStatus)
+                  : ''
+              "
+            >
+              {{ subtitleLine }}
+            </span>
           </div>
         </template>
       </div>
@@ -578,6 +612,7 @@ watch(
                 :open="menuOpen"
                 :open-upward="openUpward"
                 :groups="groups"
+                :mcp-enabled="mcpEnabled"
                 @close="emit('menuToggle', entry.entryId, false)"
                 @action="(id) => emit('action', id)"
                 @color-change="(color) => emit('colorChange', color)"

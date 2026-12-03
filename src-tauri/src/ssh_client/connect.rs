@@ -2,6 +2,7 @@ use russh::client;
 use russh::keys::{
     known_hosts::{check_known_hosts, learn_known_hosts},
     load_secret_key, Error as KeysError, HashAlg, PrivateKeyWithHashAlg, PublicKey,
+    PublicKeyOrCertificate,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,35 +53,39 @@ pub struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
 
-    fn check_server_key(
+    async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
-    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-        let ctx = Arc::clone(&self.ctx);
-        let server_public_key = server_public_key.clone();
-        async move {
-            match check_known_hosts(&ctx.host, ctx.port, &server_public_key) {
-                Ok(true) => Ok(true),
-                Ok(false) => {
-                    if ctx.accept_host_key {
-                        learn_known_hosts(&ctx.host, ctx.port, &server_public_key)?;
-                        Ok(true)
-                    } else {
-                        *ctx.verdict.lock().await =
-                            Some(host_key_error("HOST_KEY_UNKNOWN", &server_public_key, None));
-                        Ok(false)
-                    }
-                }
-                Err(KeysError::KeyChanged { line }) => {
-                    *ctx.verdict.lock().await = Some(host_key_error(
-                        "HOST_KEY_CHANGED",
-                        &server_public_key,
-                        Some(format!("Host key changed (known_hosts line {line})")),
-                    ));
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_public_key
+        else {
+            return Ok(false);
+        };
+        let ctx = &self.ctx;
+        match check_known_hosts(&ctx.host, ctx.port, server_public_key) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                if ctx.accept_host_key {
+                    learn_known_hosts(&ctx.host, ctx.port, server_public_key)?;
+                    Ok(true)
+                } else {
+                    *ctx.verdict.lock().await =
+                        Some(host_key_error("HOST_KEY_UNKNOWN", server_public_key, None));
                     Ok(false)
                 }
-                Err(err) => Err(anyhow::anyhow!("Host key check failed: {err}")),
             }
+            Err(KeysError::KeyChanged { line }) => {
+                *ctx.verdict.lock().await = Some(host_key_error(
+                    "HOST_KEY_CHANGED",
+                    server_public_key,
+                    Some(format!("Host key changed (known_hosts line {line})")),
+                ));
+                Ok(false)
+            }
+            Err(err) => Err(anyhow::anyhow!("Host key check failed: {err}")),
         }
     }
 }

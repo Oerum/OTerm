@@ -285,6 +285,7 @@ pub fn match_agent_from_process(name: &str, cmd: &[String]) -> Option<&'static s
     }
     detect_tokens(&tokens)
 }
+
 pub fn refresh_processes(system: &mut System) {
     system.refresh_specifics(
         RefreshKind::nothing()

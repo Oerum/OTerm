@@ -2,8 +2,21 @@ pub mod commands;
 
 const SERVICE: &str = "oterm-ssh";
 
+#[cfg(not(target_os = "linux"))]
 fn entry(id: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, id).map_err(|err| format!("Keyring unavailable: {err}"))
+}
+
+#[cfg(target_os = "linux")]
+fn entry(id: &str) -> Result<keyring::Entry, String> {
+    // Keyring v3 marked entries in the login collection with target=default.
+    keyring::Entry::store_status()
+        .as_ref()
+        .map_err(|err| format!("Keyring unavailable: {err}"))?;
+    let modifiers = std::collections::HashMap::from([("target", "default")]);
+    let inner = keyring_core::Entry::new_with_modifiers(SERVICE, id, &modifiers)
+        .map_err(|err| format!("Keyring unavailable: {err}"))?;
+    Ok(keyring::Entry { inner })
 }
 
 pub fn set_secret(id: &str, secret: &str) -> Result<(), String> {
@@ -33,4 +46,19 @@ pub fn password_key(endpoint_id: &str) -> String {
 
 pub fn identity_passphrase_key(identity_id: &str) -> String {
     format!("identity:{identity_id}:passphrase")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_previous_credential_identifiers() {
+        assert_eq!(SERVICE, "oterm-ssh");
+        assert_eq!(password_key("fixture"), "host:fixture:password");
+        assert_eq!(
+            identity_passphrase_key("fixture"),
+            "identity:fixture:passphrase"
+        );
+    }
 }

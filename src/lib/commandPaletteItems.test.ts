@@ -92,4 +92,53 @@ describe("buildCommandPaletteItems", () => {
     expect(items.some((i) => i.id === "action:toggle-chat")).toBe(false);
     expect(items.some((i) => (i.action.type as string) === "toggle-chat")).toBe(false);
   });
+
+  it("keeps Isolated, Ungrouped, and literal reserved-ID private groups separate (R1-14, P3)", () => {
+    const items = buildCommandPaletteItems({
+      ...emptyCtx,
+      groups: [
+        { id: "g1", name: "Work", tabCount: 1 },
+        { id: "ungrouped", name: "Literal Ungrouped Group", tabCount: 1 },
+        { id: "isolated", name: "Literal Isolated Group", tabCount: 1 },
+        { id: "null", name: "Literal Null Group", tabCount: 1 },
+      ],
+      hasUngroupedTabs: true,
+      hasIsolatedTabs: true,
+    });
+    const groupItems = items.filter((i) => i.category === "groups");
+    expect(new Set(groupItems.map((i) => i.id)).size).toBe(groupItems.length);
+    expect(items.find((i) => i.id === "group:ungrouped")?.action).toEqual({
+      type: "select-group",
+      groupId: "ungrouped",
+      scope: "group",
+    });
+    expect(items.find((i) => i.id === "group:isolated")?.action).toEqual({
+      type: "select-group",
+      groupId: "isolated",
+      scope: "group",
+    });
+    expect(items.find((i) => i.id === "group:null")?.action).toEqual({
+      type: "select-group",
+      groupId: "null",
+      scope: "group",
+    });
+    expect(items.find((i) => i.id === "scope:ungrouped")?.action).toEqual({
+      type: "select-group",
+      groupId: null,
+      scope: "ungrouped",
+    });
+    expect(items.find((i) => i.id === "scope:isolated")?.action).toEqual({
+      type: "select-group",
+      groupId: null,
+      scope: "isolated",
+    });
+
+    const onlyIsolated = buildCommandPaletteItems({
+      ...emptyCtx,
+      hasUngroupedTabs: false,
+      hasIsolatedTabs: true,
+    });
+    expect(onlyIsolated.some((i) => i.id === "scope:ungrouped")).toBe(false);
+    expect(onlyIsolated.some((i) => i.id === "scope:isolated")).toBe(true);
+  });
 });

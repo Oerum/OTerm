@@ -1,6 +1,6 @@
 use crate::ssh_client::{connect_and_auth, SshHandle};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
+use russh_sftp::protocol::{OpenFlags, SftpString};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,7 +62,8 @@ impl SftpManager {
         let home_path = primary
             .canonicalize(".")
             .await
-            .unwrap_or_else(|_| "/".to_string());
+            .unwrap_or_else(|_| "/".into());
+        let home_path = remote_path_text(home_path)?;
 
         let session_id = Uuid::new_v4().to_string();
         self.sessions.lock().await.insert(
@@ -114,7 +115,7 @@ impl SftpManager {
         let primary = conn.primary.lock().await;
         let remote_path = normalize_remote_path(path);
         if is_dir {
-            remove_dir_recursive(&primary, &remote_path).await
+            remove_dir_recursive(&primary, remote_path).await
         } else {
             primary
                 .remove_file(remote_path)
@@ -134,11 +135,11 @@ impl SftpManager {
         let remote_path = normalize_remote_path(path);
         self.with_transfer_session(&conn, |sftp| async move {
             let meta = sftp
-                .metadata(&remote_path)
+                .metadata(remote_path)
                 .await
                 .map_err(|err| format!("Could not read remote file metadata: {err}"))?;
             ensure_transfer_size(meta.len(), max_transfer_bytes)?;
-            sftp.read(&remote_path)
+            sftp.read(remote_path)
                 .await
                 .map_err(|err| format!("Could not download file: {err}"))
         })
@@ -210,21 +211,21 @@ async fn open_sftp_session(handle: &SshHandle) -> Result<SftpSession, String> {
 async fn list_dir_entries(sftp: &SftpSession, path: &str) -> Result<Vec<SftpEntry>, String> {
     let remote_path = normalize_remote_path(path);
     let rows = sftp
-        .read_dir(&remote_path)
+        .read_dir(remote_path)
         .await
         .map_err(|err| format!("Could not list directory: {err}"))?;
 
     let mut entries = Vec::new();
     for row in rows {
-        let name = row.file_name();
+        let name = remote_entry_name(row.file_name())?;
         if name == "." || name == ".." {
             continue;
         }
         let meta = row.metadata();
         let is_dir = meta.is_dir() || row.file_type().is_dir();
         entries.push(SftpEntry {
-            name: name.clone(),
-            path: row.path(),
+            name,
+            path: remote_path_text(row.path())?,
             is_dir,
             size: meta.len(),
             modified: None,
@@ -235,12 +236,25 @@ async fn list_dir_entries(sftp: &SftpSession, path: &str) -> Result<Vec<SftpEntr
     Ok(entries)
 }
 
-fn normalize_remote_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "." {
-        return ".".to_string();
+fn normalize_remote_path(path: &str) -> &str {
+    if path.is_empty() {
+        "."
+    } else {
+        path
     }
-    trimmed.replace('\\', "/")
+}
+
+fn remote_path_text(path: SftpString) -> Result<String, String> {
+    path.into_string()
+        .map_err(|_| "Remote path is not valid UTF-8".into())
+}
+
+fn remote_entry_name(name: SftpString) -> Result<String, String> {
+    let name = remote_path_text(name)?;
+    if name.is_empty() || name.contains(['/', '\0']) {
+        return Err("Invalid remote directory entry".into());
+    }
+    Ok(name)
 }
 
 fn validate_max_transfer_bytes(max_bytes: u64) -> Result<(), String> {
@@ -266,11 +280,11 @@ async fn remove_dir_recursive(sftp: &SftpSession, path: &str) -> Result<(), Stri
         .await
         .map_err(|err| format!("Could not list directory for removal: {err}"))?;
     for row in rows {
-        let name = row.file_name();
+        let name = remote_entry_name(row.file_name())?;
         if name == "." || name == ".." {
             continue;
         }
-        let child = row.path();
+        let child = remote_path_text(row.path())?;
         let is_dir = row.metadata().is_dir() || row.file_type().is_dir();
         if is_dir {
             Box::pin(remove_dir_recursive(sftp, &child)).await?;
@@ -288,6 +302,19 @@ async fn remove_dir_recursive(sftp: &SftpSession, path: &str) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_preserves_representable_posix_names_and_refuses_aliases() {
+        let name = " résumé\\part ";
+        let path = format!("/home/fixture/{name}");
+        assert_eq!(remote_entry_name(name.into()).unwrap(), name);
+        assert_eq!(remote_path_text(path.as_str().into()).unwrap(), path);
+        assert_eq!(normalize_remote_path(&path), path);
+        assert_eq!(normalize_remote_path(""), ".");
+        assert!(remote_path_text(SftpString::from(vec![b'/', 0xff])).is_err());
+        assert!(remote_entry_name("a/b".into()).is_err());
+        assert!(remote_entry_name("nul\0".into()).is_err());
+    }
 
     #[test]
     fn ensure_transfer_size_rejects_over_limit() {

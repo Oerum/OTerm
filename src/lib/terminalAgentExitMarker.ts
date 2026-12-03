@@ -1,12 +1,15 @@
+import { detectCliAgent, type CliAgentId } from "./terminalAgentMode";
+
 const MARKER_PREFIX = "\x1b]OTermAgentExit;code=";
 const MARKER_SUFFIX = "\x1b\\";
 const AGENT_EXIT_MARKER_PATTERN = new RegExp(
-  `${escapeRegExp(MARKER_PREFIX)}(\\d+)${escapeRegExp(MARKER_SUFFIX)}`,
+  `${escapeRegExp(MARKER_PREFIX)}([^\\x1b]*)${escapeRegExp(MARKER_SUFFIX)}`,
   "g",
 );
 
 export interface ParsedAgentExitMarker {
-  exitCode: number;
+  /** Parsed integer exit code, or null if the shell emitted an empty/non-numeric code (unknown, never 0). */
+  exitCode: number | null;
 }
 
 function escapeRegExp(value: string): string {
@@ -21,7 +24,7 @@ export function buildAgentExitMarkerSuffix(shellId: string): string | null {
   if (!supportsAgentExitMarker(shellId)) return null;
 
   if (shellId === "pwsh" || shellId === "powershell") {
-    return "; Write-Host -NoNewline ([char]27 + ']OTermAgentExit;code=' + $LASTEXITCODE + [char]27 + '\\')";
+    return "; $__oterm_ec = if (-not $?) { if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } } elseif ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }; Write-Host -NoNewline ([char]27 + ']OTermAgentExit;code=' + $__oterm_ec + [char]27 + '\\')";
   }
 
   if (shellId === "fish") {
@@ -35,6 +38,66 @@ export function buildAgentExitMarkerSuffix(shellId: string): string | null {
   return "; printf '\\033]OTermAgentExit;code=%s\\033\\\\' $?";
 }
 
+/**
+ * Plan exit-marker augmentation for a typed Enter keypress using strictly pre-write shell context.
+ */
+export function planTypedEnterExitMarker(input: {
+  data: string;
+  commandLine: string;
+  shellId: string;
+  preWriteAgentId: CliAgentId | null;
+  isSshSession: boolean;
+  cursorAtEol?: boolean;
+}): { payload: string; armedAgentId: CliAgentId | null } {
+  // Only augment a standalone terminating Enter keypress when effective EOL is confirmed.
+  // Combined text+newline chunks or mid-line/navigated/opaque cursors must pass untouched.
+  const isStandaloneEnter =
+    input.data === "\r" || input.data === "\n" || input.data === "\r\n";
+  if (
+    input.preWriteAgentId ||
+    input.isSshSession ||
+    !isStandaloneEnter ||
+    input.cursorAtEol === false
+  ) {
+    return { payload: input.data, armedAgentId: null };
+  }
+  const agentId = detectCliAgent(input.commandLine);
+  const suffix = agentId ? buildAgentExitMarkerSuffix(input.shellId) : null;
+  if (!agentId || !suffix) {
+    return { payload: input.data, armedAgentId: null };
+  }
+  return {
+    payload: `${suffix}${input.data}`,
+    armedAgentId: agentId,
+  };
+}
+
+/**
+ * Plan exit-marker augmentation for a full shell command submitted via GUI launcher,
+ * command history, or shell-mode composer.
+ */
+export function planShellCommandExitMarker(input: {
+  command: string;
+  shellId: string;
+  preWriteAgentId: CliAgentId | null;
+  isSshSession: boolean;
+}): { commandToWrite: string; launchedAgentId: CliAgentId | null; armedExitMarker: boolean } {
+  const trimmed = input.command.trim();
+  if (!trimmed || input.preWriteAgentId || input.isSshSession) {
+    return { commandToWrite: trimmed, launchedAgentId: null, armedExitMarker: false };
+  }
+  const launchedAgentId = detectCliAgent(trimmed);
+  const suffix =
+    launchedAgentId && !trimmed.includes("\n")
+      ? buildAgentExitMarkerSuffix(input.shellId)
+      : null;
+  return {
+    commandToWrite: suffix ? `${trimmed}${suffix}` : trimmed,
+    launchedAgentId,
+    armedExitMarker: Boolean(launchedAgentId && suffix),
+  };
+}
+
 export function formatAgentExitMarker(exitCode: number): string {
   return `${MARKER_PREFIX}${exitCode}${MARKER_SUFFIX}`;
 }
@@ -42,7 +105,9 @@ export function formatAgentExitMarker(exitCode: number): string {
 export function parseAgentExitMarkers(data: string): ParsedAgentExitMarker[] {
   const markers: ParsedAgentExitMarker[] = [];
   for (const match of data.matchAll(AGENT_EXIT_MARKER_PATTERN)) {
-    markers.push({ exitCode: Number.parseInt(match[1] ?? "0", 10) });
+    const raw = (match[1] ?? "").trim();
+    const exitCode = /^-?\d+$/.test(raw) ? Number.parseInt(raw, 10) : null;
+    markers.push({ exitCode });
   }
   AGENT_EXIT_MARKER_PATTERN.lastIndex = 0;
   return markers;

@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import {
-  agentStatusDotClass,
+  agentStatusBadgeClass,
   agentStatusLabel,
+  agentStatusRowSurfaceClass,
   agentStatusTextClass,
 } from "../lib/agentStatus";
 import type { AgentOpsRow } from "../lib/agentOpsBoard";
 import AgentFooterBadge from "./AgentFooterBadge.vue";
+import AgentStatusGlyph from "./AgentStatusGlyph.vue";
 
 defineProps<{
   row: AgentOpsRow;
@@ -22,21 +24,29 @@ const emit = defineEmits<{
     class="flex items-center gap-3 rounded-lg border px-3 py-2"
     :class="
       attention
-        ? 'border-red-400/20 bg-red-500/5'
+        ? agentStatusRowSurfaceClass(row.status)
         : 'border-[var(--oterm-border)] bg-[var(--oterm-panel)]'
     "
   >
     <AgentFooterBadge :agent-id="row.agentId" size="sm" />
     <div class="min-w-0 flex-1">
       <div class="truncate text-xs font-medium text-[var(--oterm-text)]">{{ row.title }}</div>
+      <div
+        v-if="row.needsAttention && row.reason"
+        class="truncate text-[10px]"
+        :class="agentStatusTextClass(row.status)"
+      >
+        {{ row.reason }}
+      </div>
       <div class="truncate font-mono text-[10px] text-[var(--oterm-faint)]">{{ row.cwd }}</div>
     </div>
     <span
-      class="flex items-center gap-1 text-[10px] font-semibold"
-      :class="agentStatusTextClass(row.status)"
+      class="inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+      :class="agentStatusBadgeClass(row.status)"
+      :title="row.reason ? `${agentStatusLabel(row.status)} · ${row.reason}` : agentStatusLabel(row.status)"
     >
-      <span class="h-1.5 w-1.5 rounded-full" :class="agentStatusDotClass(row.status)" />
-      {{ agentStatusLabel(row.status) }}
+      <AgentStatusGlyph :status="row.status" :size="10" />
+      <span>{{ agentStatusLabel(row.status) }}</span>
     </span>
     <button
       type="button"

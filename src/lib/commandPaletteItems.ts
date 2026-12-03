@@ -29,7 +29,7 @@ export type CommandPaletteAction =
   | { type: "new-terminal"; ungrouped?: boolean }
   | { type: "reopen-terminal" }
   | { type: "select-terminal"; tabId: string; paneId: string }
-  | { type: "select-group"; groupId: string | null }
+  | { type: "select-group"; groupId: string | null; scope?: "group" | "ungrouped" | "isolated" }
   | { type: "open-ssh-host"; endpointId: string }
   | {
       type: "open-git";
@@ -72,6 +72,7 @@ export interface CommandPaletteBuildContext {
   }>;
   groups: Array<{ id: string; name: string; tabCount: number }>;
   hasUngroupedTabs: boolean;
+  hasIsolatedTabs?: boolean;
   sshEndpoints: Array<{
     id: string;
     label: string;
@@ -112,7 +113,7 @@ export const SETTINGS_PALETTE_SECTIONS: Array<{
   {
     id: "application",
     label: "About",
-    description: "Version, updates, and app info",
+    description: "Version, updates, Terminal MCP, and app info",
   },
 ];
 
@@ -286,18 +287,29 @@ export function buildCommandPaletteItems(ctx: CommandPaletteBuildContext): Comma
       label: group.name,
       keywords: `group ${group.tabCount} tabs`,
       hint: "Groups",
-      action: { type: "select-group", groupId: group.id },
+      action: { type: "select-group", groupId: group.id, scope: "group" },
     });
   }
 
   if (ctx.hasUngroupedTabs) {
     items.push({
-      id: "group:ungrouped",
+      id: "scope:ungrouped",
       category: "groups",
       label: "Ungrouped",
       keywords: "group no group",
       hint: "Groups",
-      action: { type: "select-group", groupId: null },
+      action: { type: "select-group", groupId: null, scope: "ungrouped" },
+    });
+  }
+
+  if (ctx.hasIsolatedTabs) {
+    items.push({
+      id: "scope:isolated",
+      category: "groups",
+      label: "Isolated",
+      keywords: "group isolated unresolved",
+      hint: "Groups",
+      action: { type: "select-group", groupId: null, scope: "isolated" },
     });
   }
 

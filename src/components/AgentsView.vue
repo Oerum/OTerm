@@ -4,10 +4,14 @@ import {
   CLI_AGENTS,
   supportsUnslothRuntime,
   buildAgentLaunchCommand,
+  needsCodexNoDaemonProbe,
   type CliAgentId,
   type CliAgentDefinition,
   type AgentLaunchRequest,
+  type CodexMcpLaunchSpec,
 } from "../lib/terminalAgentMode";
+import { queryCodexMcpLaunch } from "../lib/terminalMcpApi";
+import { useTerminalMcpSettings } from "../lib/terminalMcpSettings";
 import { buildAgentOpsRows } from "../lib/agentOpsBoard";
 import type { WorkspaceTab } from "../types/terminal";
 import AgentOpsRow from "./AgentOpsRow.vue";
@@ -18,10 +22,12 @@ import { pushAppToast } from "../lib/appToast";
 const props = withDefaults(
   defineProps<{
     tabs: WorkspaceTab[];
+    defaultShellId?: string | null;
     launchPending?: boolean;
     launchError?: string | null;
   }>(),
   {
+    defaultShellId: null,
     launchPending: false,
     launchError: null,
   },
@@ -43,6 +49,9 @@ const isLaunching = computed(() => Boolean(props.launchPending));
 const rows = computed(() => buildAgentOpsRows(props.tabs));
 const attentionRows = computed(() => rows.value.filter((r) => r.needsAttention));
 const otherRows = computed(() => rows.value.filter((r) => !r.needsAttention));
+const attentionHasRed = computed(() =>
+  attentionRows.value.some((r) => r.status === "needs_approval" || r.status === "blocked"),
+);
 
 const filteredAgents = computed(() => {
   const query = searchQuery.value.trim().toLowerCase();
@@ -84,12 +93,40 @@ watch(filteredAgents, (list) => {
   }
 });
 
+const { enabled: terminalMcpEnabled } = useTerminalMcpSettings();
+const canProbeCodex = computed(() => {
+  const agentId = selectedAgent.value?.id;
+  return agentId !== undefined && needsCodexNoDaemonProbe(
+    { agentId, runtime: selectedRuntime.value },
+    terminalMcpEnabled.value,
+  );
+});
+const codexLaunchSpec = ref<CodexMcpLaunchSpec | null>(null);
+
+watch(
+  canProbeCodex,
+  async (eligible, _, onCleanup) => {
+    codexLaunchSpec.value = null;
+    if (!eligible) return;
+
+    let invalidated = false;
+    onCleanup(() => { invalidated = true; });
+    const first = await queryCodexMcpLaunch();
+    if (invalidated) return;
+    const spec = first ?? (await queryCodexMcpLaunch());
+    if (!invalidated) codexLaunchSpec.value = spec;
+  },
+  { immediate: true, flush: "sync" },
+);
+
 const exactLaunchCommand = computed(() => {
   if (!selectedAgent.value) return "";
   try {
     return buildAgentLaunchCommand({
       agentId: selectedAgent.value.id,
       runtime: selectedRuntime.value,
+      codexLaunch: canProbeCodex.value ? codexLaunchSpec.value : null,
+      shellId: props.defaultShellId,
     });
   } catch {
     return (
@@ -436,9 +473,15 @@ onMounted(() => {
         class="flex min-h-0 max-h-40 lg:max-h-none w-full lg:w-80 shrink-0 flex-col overflow-y-auto p-4 bg-[var(--oterm-bg)] space-y-4"
       >
         <div v-if="attentionRows.length">
-          <h2 class="mb-2 text-[10px] font-semibold uppercase tracking-wide text-red-400 flex items-center gap-1.5">
-            <span class="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse" />
-            Needs input ({{ attentionRows.length }})
+          <h2
+            class="mb-2 text-[10px] font-semibold uppercase tracking-wide flex items-center gap-1.5"
+            :class="attentionHasRed ? 'text-red-400' : 'text-violet-400'"
+          >
+            <span
+              class="h-1.5 w-1.5 rounded-full motion-safe:animate-pulse"
+              :class="attentionHasRed ? 'bg-red-400' : 'bg-violet-400'"
+            />
+            Needs attention ({{ attentionRows.length }})
           </h2>
           <ul class="space-y-1.5">
             <AgentOpsRow
