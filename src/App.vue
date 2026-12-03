@@ -119,6 +119,8 @@ const AgentWorktreeLaunchDialog = defineLazyView(
 import {
   buildAgentLaunchCommand,
   getCliAgentDefinition,
+  needsCodexNoDaemonProbe,
+  resolveAgentLaunchCommand,
   type AgentLaunchRequest,
 } from "./lib/terminalAgentMode";
 import { useActiveBranchPr } from "./composables/useActiveBranchPr";
@@ -149,12 +151,36 @@ import {
 } from "./lib/commandPaletteItems";
 import { buildTerminalEntries, shellLabelFor } from "./lib/sidebarEntries";
 import type {
-  AgentSemanticStatus,
   ClosedTerminalSession,
   SaveProfileDraft,
   WorkspacePane,
   WorkspaceTerminalTab,
 } from "./types/terminal";
+import type { AgentStatusUpdate } from "./lib/agentStatus";
+import { parseTerminalAgentProviderEvent } from "./lib/agentTurnTracker";
+import {
+  createNotificationDispatchGuard,
+  isPaneTrulyVisible,
+  type TerminalNotificationPayload,
+} from "./lib/terminalNotification";
+import {
+  collectUnambiguousGroupIds,
+  inheritTabGroupMembership,
+  resolveReopenGroupMembership,
+  resolveTabGroupScope,
+} from "./lib/terminalGroupScope";
+import {
+  isTerminalMcpDesired,
+  registerTerminalMcpSync,
+  reportTerminalMcpOperationalState,
+  useTerminalMcpSettings,
+} from "./lib/terminalMcpSettings";
+import { createTerminalMcpBridge } from "./lib/terminalMcpBridge";
+import { queryCodexMcpLaunch } from "./lib/terminalMcpApi";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isTauri } from "@tauri-apps/api/core";
 import { isTerminalTab } from "./types/terminal";
 import {
   DEFAULT_SHELL_SETTING_KEY,
@@ -260,6 +286,18 @@ const sshConfirmMessage = ref("");
 const sshConfirmLabel = ref("Confirm");
 let sshConfirmResolve: ((value: boolean) => void) | null = null;
 
+const deleteGroupConfirmOpen = ref(false);
+const deleteGroupConfirmGroupId = ref<string | null>(null);
+const deleteGroupConfirmTitle = ref("");
+const deleteGroupConfirmMessage = ref("");
+
+const windowFocused = ref(typeof document !== "undefined" ? document.hasFocus() : true);
+const windowVisible = ref(
+  typeof document !== "undefined" ? document.visibilityState !== "hidden" : true,
+);
+const notificationGuard = createNotificationDispatchGuard();
+const { enabled: terminalMcpEnabled } = useTerminalMcpSettings();
+
 const pushDefaultBranchDialogOpen = ref(false);
 const pushDefaultBranchBranchName = ref("");
 let pushDefaultBranchResolve: ((action: "createBranch" | "pushAnyway" | "cancel") => void) | null = null;
@@ -312,20 +350,23 @@ async function killPaneSession(pane: WorkspacePane) {
 }
 
 async function killAllTerminalSessionsForClose() {
-  const panes = tabs.value.flatMap((tab) =>
-    isTerminalTab(tab) ? tab.panes : [],
-  );
-  await Promise.all(panes.map((pane) => killPaneSession(pane)));
-  await withTimeout(
-    (async () => {
-      try {
-        await Promise.all([killAllTerminals(), sshTerminalKillAll()]);
-      } catch {
-        // Backend may already have torn down sessions.
-      }
-    })(),
-    SESSION_KILL_TIMEOUT_MS,
-  );
+  await mcpBridge.runWithMutationBarrier(async () => {
+    const panes = tabs.value.flatMap((tab) =>
+      isTerminalTab(tab) ? tab.panes : [],
+    );
+    await Promise.all(panes.map((pane) => killPaneSession(pane)));
+    await withTimeout(
+      (async () => {
+        try {
+          await Promise.all([killAllTerminals(), sshTerminalKillAll()]);
+        } catch {
+          // Backend may already have torn down sessions.
+        }
+      })(),
+      SESSION_KILL_TIMEOUT_MS,
+    );
+  });
+  mcpBridge.dispose();
 }
 
 function bindTerminalPaneRef(paneId: string) {
@@ -472,6 +513,7 @@ const {
   setPaneOscTitle,
   setPaneUnseenNotification,
   setPaneAgentStatus,
+  markPaneAgentStatusSeen,
   setTabTitle,
   setTabColor,
   createGroup,
@@ -482,6 +524,7 @@ const {
   toggleGroupCollapsed,
   moveTabToGroup,
   moveTab,
+  reorderTerminalTab,
   serializeTerminalWorkspace,
   hydrateTerminalWorkspace,
 } = useWorkspace(() => defaultShellId.value);
@@ -490,11 +533,66 @@ watch(
   () => tabs.value.flatMap((tab) => isTerminalTab(tab) ? tab.panes.map((pane) => pane.id) : []),
   (paneIds, previous) => {
     const current = new Set(paneIds);
-    for (const paneId of previous) if (!current.has(paneId)) clearAgentComposerDraft(paneId);
+    for (const paneId of previous) {
+      if (!current.has(paneId)) {
+        clearAgentComposerDraft(paneId);
+        notificationGuard.clearPane(paneId);
+      }
+    }
   },
 );
 
 const mountedTerminalTabIds = ref(new Set<string>());
+
+const mcpBridge = createTerminalMcpBridge({
+  isEnabled: () => isTerminalMcpDesired(),
+  getWorkspace: () => ({
+    tabs: tabs.value,
+    groups: terminalGroups.value,
+    shells: shells.value,
+    mountedTabIds: mountedTerminalTabIds.value,
+  }),
+  getMountedPane: (paneId) => {
+    const paneRef = terminalPaneRefs.get(paneId);
+    if (!paneRef) return null;
+    return {
+      getLiveSessionId: () => paneRef.getLiveSessionId(),
+      readViewportScreen: () => paneRef.readMcpViewportScreen(),
+    };
+  },
+  onOperationalStateChange: (state, error) => {
+    reportTerminalMcpOperationalState(state, error);
+  },
+});
+
+registerTerminalMcpSync((enabled) => mcpBridge.syncEnabled(enabled));
+provide("runTerminalMcpMutationBarrier", mcpBridge.runWithMutationBarrier);
+
+const mcpTopologySignature = computed(() => {
+  const groupSig = terminalGroups.value.map((g) => g.id).join(",");
+  const tabSig = tabs.value
+    .filter(isTerminalTab)
+    .map((tab) => {
+      const mounted = mountedTerminalTabIds.value.has(tab.id) ? "1" : "0";
+      const panes = tab.panes
+        .map(
+          (p) =>
+            `${p.id}:${p.sessionId ?? ""}:${p.activeAgentId ?? ""}:${p.sshEndpointId ?? ""}`,
+        )
+        .join(";");
+      return `${tab.id}|${tab.groupId ?? ""}|${tab.groupScope ?? ""}|${mounted}|${panes}`;
+    })
+    .join("||");
+  return `${groupSig}###${tabSig}`;
+});
+
+watch(
+  mcpTopologySignature,
+  () => {
+    mcpBridge.invalidateTopology();
+  },
+  { flush: "sync" },
+);
 
 function ensureTerminalMounted(tabId: string) {
   if (mountedTerminalTabIds.value.has(tabId)) return;
@@ -948,14 +1046,19 @@ const paletteItems = computed(() => {
     cwd: e.cwd,
   }));
 
+  const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
   const groupCounts = new Map<string, number>();
   let hasUngroupedTabs = false;
+  let hasIsolatedTabs = false;
   for (const t of tabs.value) {
     if (isTerminalTab(t)) {
-      if (t.groupId) {
-        groupCounts.set(t.groupId, (groupCounts.get(t.groupId) ?? 0) + 1);
-      } else {
+      const scope = resolveTabGroupScope(t, validIds);
+      if (scope.kind === "group") {
+        groupCounts.set(scope.groupId, (groupCounts.get(scope.groupId) ?? 0) + 1);
+      } else if (scope.kind === "ungrouped") {
         hasUngroupedTabs = true;
+      } else {
+        hasIsolatedTabs = true;
       }
     }
   }
@@ -963,12 +1066,15 @@ const paletteItems = computed(() => {
   const library = loadSshSftpLibrary();
   return buildCommandPaletteItems({
     terminalEntries,
-    groups: terminalGroups.value.map((g) => ({
-      id: g.id,
-      name: g.name,
-      tabCount: groupCounts.get(g.id) ?? 0,
-    })),
+    groups: terminalGroups.value
+      .filter((g) => validIds.has(g.id))
+      .map((g) => ({
+        id: g.id,
+        name: g.name,
+        tabCount: groupCounts.get(g.id) ?? 0,
+      })),
     hasUngroupedTabs,
+    hasIsolatedTabs,
     sshEndpoints: library.endpoints.map((e) => ({
       id: e.id,
       label: endpointDisplayLabel(e),
@@ -1025,7 +1131,7 @@ async function runPaletteItem(item: CommandPaletteItem) {
     case "new-terminal":
       onAddTerminal(
         resolveDefaultShellId(),
-        a.ungrouped ? null : activeTerminalTab.value?.groupId ?? null,
+        a.ungrouped ? null : undefined,
       );
       return;
     case "reopen-terminal":
@@ -1037,11 +1143,17 @@ async function runPaletteItem(item: CommandPaletteItem) {
       selectTerminal(a.tabId, a.paneId);
       return;
     case "select-group": {
+      const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
       const terminalTabs = tabs.value.filter(isTerminalTab);
       const target =
-        a.groupId == null
-          ? terminalTabs.find((t) => !t.groupId)
-          : terminalTabs.find((t) => t.groupId === a.groupId);
+        a.scope === "isolated"
+          ? terminalTabs.find((t) => resolveTabGroupScope(t, validIds).kind === "unresolved")
+          : a.scope === "ungrouped" || a.groupId == null
+            ? terminalTabs.find((t) => resolveTabGroupScope(t, validIds).kind === "ungrouped")
+            : terminalTabs.find((t) => {
+                const scope = resolveTabGroupScope(t, validIds);
+                return scope.kind === "group" && scope.groupId === a.groupId;
+              });
       if (!target) {
         pushAppToast("No terminals in that group.", "info");
         return;
@@ -1070,7 +1182,7 @@ async function runPaletteItem(item: CommandPaletteItem) {
       else if (a.surface === "merge") openMerge();
       return;
     case "launch-agent":
-      launchAgent({ agentId: a.agentId, runtime: "native" });
+      void launchAgent({ agentId: a.agentId, runtime: "native" });
       return;
     case "run-history":
       if (!activePane.value?.sessionId) {
@@ -1188,7 +1300,11 @@ function openWorktreeManager() {
 
 function openWorktreeTerminal(cwd: string) {
   dismissToolWindow();
-  createTab(resolveDefaultShellId(), cwd);
+  const inherited = inheritTabGroupMembership(
+    activeTerminalTab.value,
+    terminalGroups.value,
+  );
+  createTab(resolveDefaultShellId(), cwd, inherited.groupId, inherited.groupScope);
 }
 
 function openIssues() {
@@ -1439,6 +1555,8 @@ function rememberClosedTab(tab: WorkspaceTerminalTab) {
     cwd: pane.cwd,
     title: tab.title,
     color: tab.color,
+    groupId: tab.groupId,
+    groupScope: tab.groupScope ?? (tab.groupId ? "group" : "ungrouped"),
   });
   if (closedSessions.value.length > 10) {
     closedSessions.value.length = 10;
@@ -1446,12 +1564,27 @@ function rememberClosedTab(tab: WorkspaceTerminalTab) {
 }
 
 function reopenClosedSession() {
-  const session = closedSessions.value.shift();
-  if (!session) return;
-  const tab = createTab(session.shellId, session.cwd);
-  if (!isTerminalTab(tab)) return;
-  setTabTitle(tab.id, session.title);
-  setTabColor(tab.id, session.color);
+  if (closedSessions.value.length === 0) return;
+  void mcpBridge.runWithMutationBarrier(() => {
+    const session = closedSessions.value.shift();
+    if (!session) return;
+    const membership = resolveReopenGroupMembership(session, terminalGroups.value);
+    const tab = createTab(
+      session.shellId,
+      session.cwd,
+      membership.groupId,
+      membership.groupScope,
+    );
+    if (!isTerminalTab(tab)) return;
+    setTabTitle(tab.id, session.title);
+    setTabColor(tab.id, session.color);
+    if (membership.groupMissing) {
+      pushAppToast(
+        "Original group no longer exists — reopened isolated from Terminal MCP.",
+        "warning",
+      );
+    }
+  });
 }
 
 async function bootstrap() {
@@ -1475,10 +1608,12 @@ async function bootstrap() {
   if (persisted) {
     const resolveShellId = (shellId: string) =>
       shells.value.some((shell) => shell.id === shellId) ? shellId : resolved;
-    const restored = hydrateTerminalWorkspace(persisted, resolveShellId);
-    tabs.value = restored.tabs;
-    activeTabId.value = restored.activeTabId;
-    activePaneId.value = restored.activePaneId;
+    await mcpBridge.runWithMutationBarrier(() => {
+      const restored = hydrateTerminalWorkspace(persisted, resolveShellId);
+      tabs.value = restored.tabs;
+      activeTabId.value = restored.activeTabId;
+      activePaneId.value = restored.activePaneId;
+    });
     return;
   }
 
@@ -1496,33 +1631,54 @@ async function closeTabs(tabIds: string[]) {
     closingTabIds.add(tabId);
     return true;
   });
+  if (idsToClose.length === 0) return;
 
-  for (const tabId of idsToClose) {
-    try {
-      const tab = tabs.value.find((item) => item.id === tabId);
-      if (!tab) continue;
-      const terminalPanes = isTerminalTab(tab) ? [...tab.panes] : [];
-      if (isTerminalTab(tab)) {
-        rememberClosedTab(tab);
-        for (const pane of terminalPanes) {
-          clearPendingSshTerminalLaunch(pane.id);
-          if (agentLaunchPendingPaneId.value === pane.id) {
-            agentLaunchPending.value = false;
-            agentLaunchPendingPaneId.value = null;
+  const hasTerminalTab = idsToClose.some((tabId) => {
+    const tab = tabs.value.find((item) => item.id === tabId);
+    return Boolean(tab && isTerminalTab(tab));
+  });
+
+  const runClose = async () => {
+    for (const tabId of idsToClose) {
+      try {
+        const tab = tabs.value.find((item) => item.id === tabId);
+        if (!tab) continue;
+        const terminalPanes = isTerminalTab(tab) ? [...tab.panes] : [];
+        if (isTerminalTab(tab)) {
+          rememberClosedTab(tab);
+          for (const pane of terminalPanes) {
+            clearPendingSshTerminalLaunch(pane.id);
+            if (agentLaunchPendingPaneId.value === pane.id) {
+              agentLaunchPending.value = false;
+              agentLaunchPendingPaneId.value = null;
+            }
+            pendingTerminalCommands.delete(pane.id);
           }
-          pendingTerminalCommands.delete(pane.id);
+          if (terminalPanes.length > 0) {
+            await Promise.all(terminalPanes.map((pane) => killPaneSession(pane)));
+          }
         }
-        if (terminalPanes.length > 0) {
-          await Promise.all(terminalPanes.map((pane) => killPaneSession(pane)));
-        }
+        removeTab(tabId);
+        unmountTerminalTab(tabId);
+        await nextTick();
+      } finally {
+        closingTabIds.delete(tabId);
       }
-      removeTab(tabId);
-      unmountTerminalTab(tabId);
-      await nextTick();
-    } finally {
-      closingTabIds.delete(tabId);
     }
+  };
+
+  if (hasTerminalTab) {
+    try {
+      await mcpBridge.runWithMutationBarrier(runClose);
+    } finally {
+      for (const tabId of idsToClose) {
+        closingTabIds.delete(tabId);
+      }
+    }
+    return;
   }
+
+  await runClose();
 }
 
 function closeAllFeatureTabs() {
@@ -1558,9 +1714,22 @@ function onSaveProfile(draft: SaveProfileDraft) {
 }
 
 function selectTerminal(tabId: string, paneId: string) {
-  selectTab(tabId);
-  if (paneId) selectPane(paneId);
+  selectTab(tabId, paneId || undefined);
+  if (paneId) {
+    selectPane(paneId, isPaneCurrentlyVisible(paneId));
+    if (isPaneCurrentlyVisible(paneId)) {
+      notificationGuard.clearPane(paneId);
+    }
+  }
   ensureTerminalMounted(tabId);
+}
+
+function focusTerminalPane(paneId: string) {
+  const visible = isPaneCurrentlyVisible(paneId);
+  selectPane(paneId, visible);
+  if (visible) {
+    notificationGuard.clearPane(paneId);
+  }
 }
 
 function onCreateGroup() {
@@ -1572,25 +1741,123 @@ function onRenameGroup(groupId: string, name: string) {
 }
 
 function onNewGroupAndMove(tabId: string) {
-  const group = createGroup("New group");
-  moveTabToGroup(tabId, group.id);
+  if (!tabs.value.some((t) => isTerminalTab(t) && t.id === tabId)) return;
+  void mcpBridge.runWithMutationBarrier(() => {
+    if (!tabs.value.some((t) => isTerminalTab(t) && t.id === tabId)) return;
+    const group = createGroup("New group");
+    moveTabToGroup(tabId, group.id);
+  });
+}
+
+function notifyMovedToUngrouped() {
+  if (terminalMcpEnabled.value) {
+    pushAppToast(
+      "Moved to Ungrouped — readable by connected local agents.",
+      "warning",
+    );
+  } else {
+    pushAppToast("Moved to Ungrouped.", "info");
+  }
+}
+
+function tabMembershipChanges(tab: WorkspaceTerminalTab, nextGroupId: string | null): boolean {
+  const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+  const current = resolveTabGroupScope(tab, validIds);
+  if (nextGroupId === null) {
+    return current.kind !== "ungrouped";
+  }
+  return current.kind !== "group" || current.groupId !== nextGroupId;
 }
 
 function onMoveTabToGroup(tabId: string, groupId: string | null) {
-  moveTabToGroup(tabId, groupId);
+  const current = tabs.value.find((t) => isTerminalTab(t) && t.id === tabId);
+  if (!current || !isTerminalTab(current)) return;
+  if (!tabMembershipChanges(current, groupId)) return;
+  void mcpBridge.runWithMutationBarrier(() => {
+    const existing = tabs.value.find((t) => isTerminalTab(t) && t.id === tabId);
+    if (!existing || !isTerminalTab(existing)) return;
+    const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+    const wasGroupedOrIsolated =
+      resolveTabGroupScope(existing, validIds).kind !== "ungrouped";
+    moveTabToGroup(tabId, groupId);
+    if (groupId === null && wasGroupedOrIsolated) {
+      notifyMovedToUngrouped();
+    }
+  });
+}
+
+function onRequestDeleteGroup(groupId: string) {
+  const group = terminalGroups.value.find((g) => g.id === groupId);
+  if (!group) return;
+  const affectedCount = tabs.value.filter(
+    (tab) => isTerminalTab(tab) && tab.groupId === groupId,
+  ).length;
+  if (affectedCount === 0) {
+    void mcpBridge.runWithMutationBarrier(() => {
+      deleteGroup(groupId);
+    });
+    return;
+  }
+  deleteGroupConfirmGroupId.value = groupId;
+  deleteGroupConfirmTitle.value = `Delete group "${group.name}"?`;
+  const terminalWord = affectedCount === 1 ? "terminal" : "terminals";
+  const mcpNotice = terminalMcpEnabled.value
+    ? "Terminal MCP is enabled: ungrouped screens are publicly readable by connected local agents."
+    : "Ungrouped terminals have no group isolation if Terminal MCP is enabled.";
+  deleteGroupConfirmMessage.value = `Deleting "${group.name}" moves ${affectedCount} ${terminalWord} to Ungrouped.\n\n${mcpNotice}`;
+  deleteGroupConfirmOpen.value = true;
+}
+
+function confirmDeleteGroup() {
+  const groupId = deleteGroupConfirmGroupId.value;
+  deleteGroupConfirmOpen.value = false;
+  deleteGroupConfirmGroupId.value = null;
+  if (!groupId) return;
+  void mcpBridge.runWithMutationBarrier(() => {
+    const group = terminalGroups.value.find((g) => g.id === groupId);
+    if (!group) return;
+    const affectedCount = tabs.value.filter(
+      (tab) => isTerminalTab(tab) && tab.groupId === groupId,
+    ).length;
+    deleteGroup(groupId);
+    if (affectedCount > 0) {
+      const terminalWord = affectedCount === 1 ? "terminal" : "terminals";
+      pushAppToast(
+        `Deleted group "${group.name}" — moved ${affectedCount} ${terminalWord} to Ungrouped.`,
+        terminalMcpEnabled.value ? "warning" : "info",
+      );
+    }
+  });
+}
+
+function cancelDeleteGroup() {
+  deleteGroupConfirmOpen.value = false;
+  deleteGroupConfirmGroupId.value = null;
 }
 
 function onReorderTerminalTab(tabId: string, toTerminalIndex: number, groupId?: string | null) {
   if (groupId !== undefined) {
-    moveTabToGroup(tabId, groupId, toTerminalIndex);
+    const current = tabs.value.find((t) => isTerminalTab(t) && t.id === tabId);
+    if (!current || !isTerminalTab(current)) return;
+    if (!tabMembershipChanges(current, groupId)) {
+      moveTabToGroup(tabId, groupId, toTerminalIndex);
+      return;
+    }
+    void mcpBridge.runWithMutationBarrier(() => {
+      const existing = tabs.value.find((t) => isTerminalTab(t) && t.id === tabId);
+      if (!existing || !isTerminalTab(existing)) return;
+      const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+      const wasGroupedOrIsolated =
+        resolveTabGroupScope(existing, validIds).kind !== "ungrouped";
+      moveTabToGroup(tabId, groupId, toTerminalIndex);
+      if (groupId === null && wasGroupedOrIsolated) {
+        notifyMovedToUngrouped();
+      }
+    });
     return;
   }
-  const terminalTabs = tabs.value.filter(isTerminalTab);
-  const inferredGroupId =
-    terminalTabs[toTerminalIndex]?.groupId ??
-    terminalTabs[Math.max(0, toTerminalIndex - 1)]?.groupId ??
-    null;
-  moveTabToGroup(tabId, inferredGroupId, toTerminalIndex);
+  // Never silently change a tab's group membership (or expose it to Ungrouped) when dropped outside a group section.
+  reorderTerminalTab(tabId, toTerminalIndex);
 }
 
 function savedWorktreeBasePathForGroup(groupId: string | null | undefined): string | null {
@@ -1645,25 +1912,65 @@ async function openWorktreeDialog() {
   }
 }
 
-function launchAgent(target: AgentLaunchRequest | CliAgentId) {
+async function launchAgent(target: AgentLaunchRequest | CliAgentId) {
   if (agentLaunchPending.value) return;
   agentLaunchError.value = null;
 
   const request: AgentLaunchRequest =
     typeof target === "string" ? { agentId: target, runtime: "native" } : target;
-  let command: string;
-  try {
-    command = buildAgentLaunchCommand(request);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Failed to launch agent";
-    agentLaunchError.value = msg;
-    pushAppToast(msg, "error");
-    return;
-  }
+  // Snapshot originating tab category and cwd synchronously before any async capability probe.
+  const originatingMembership = inheritTabGroupMembership(
+    activeTerminalTab.value,
+    terminalGroups.value,
+  );
+  const originatingCwd = activePane.value?.cwd;
   const shellId = resolveDefaultShellId();
-  const tab = createTab(shellId);
+
+  let command: string;
+  if (needsCodexNoDaemonProbe(request, terminalMcpEnabled.value)) {
+    agentLaunchPending.value = true;
+    try {
+      const resolved = await resolveAgentLaunchCommand(request, {
+        terminalMcpEnabled: terminalMcpEnabled.value,
+        shellId,
+        probeCodexLaunch: queryCodexMcpLaunch,
+      });
+      if (appUnmounted) return;
+      command = terminalMcpEnabled.value
+        ? resolved
+        : buildAgentLaunchCommand({ ...request, codexLaunch: null, shellId });
+    } catch (err) {
+      agentLaunchPending.value = false;
+      const msg = err instanceof Error ? err.message : "Failed to launch agent";
+      agentLaunchError.value = msg;
+      pushAppToast(msg, "error");
+      return;
+    }
+  } else {
+    try {
+      command = buildAgentLaunchCommand({ ...request, codexLaunch: null, shellId });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to launch agent";
+      agentLaunchError.value = msg;
+      pushAppToast(msg, "error");
+      return;
+    }
+  }
+
+  // Re-validate the snapshotted originating membership against current groups (fails closed if deleted mid-probe).
+  const finalMembership = inheritTabGroupMembership(
+    originatingMembership,
+    terminalGroups.value,
+  );
+  const tab = createTab(
+    shellId,
+    originatingCwd,
+    finalMembership.groupId,
+    finalMembership.groupScope,
+  );
   const pane = tab.panes[0];
   if (!pane) {
+    agentLaunchPending.value = false;
     const msg = "Failed to create terminal pane";
     agentLaunchError.value = msg;
     pushAppToast(msg, "error");
@@ -1690,7 +1997,15 @@ function closeWorktreeDialog() {
 
 function onAddTerminal(shellId?: string, groupId?: string | null) {
   closeWorktreeDialog();
-  createTab(shellId, undefined, groupId);
+  if (groupId === undefined) {
+    const inherited = inheritTabGroupMembership(
+      activeTerminalTab.value,
+      terminalGroups.value,
+    );
+    createTab(shellId, undefined, inherited.groupId, inherited.groupScope);
+    return;
+  }
+  createTab(shellId, undefined, groupId, groupId === null ? "ungrouped" : "group");
 }
 
 async function persistWorktreeBasePath(groupId: string | null, basePath: string) {
@@ -1703,8 +2018,12 @@ async function persistWorktreeBasePath(groupId: string | null, basePath: string)
   await setSetting(UNGROUPED_WORKTREE_BASE_KEY, trimmed);
 }
 
-function openTerminalInWorktree(cwd: string, groupId: string | null) {
-  const tab = createTab(resolveDefaultShellId(), cwd, groupId);
+function openTerminalInWorktree(
+  cwd: string,
+  groupId: string | null,
+  groupScope?: "group" | "ungrouped" | "unresolved",
+) {
+  const tab = createTab(resolveDefaultShellId(), cwd, groupId, groupScope);
   selectTab(tab.id);
   selectPane(tab.panes[0]?.id ?? null);
 }
@@ -1718,7 +2037,11 @@ async function confirmWorktreeLaunch(payload: AgentWorktreeLaunchConfirm) {
 
   worktreeDialogBusy.value = true;
   worktreeDialogError.value = null;
-  const groupId = activeTerminalTab.value?.groupId ?? null;
+  const inherited = inheritTabGroupMembership(
+    activeTerminalTab.value,
+    terminalGroups.value,
+  );
+  const groupId = inherited.groupId;
 
   try {
     let cwd: string | undefined;
@@ -1749,7 +2072,7 @@ async function confirmWorktreeLaunch(payload: AgentWorktreeLaunchConfirm) {
     }
 
     closeWorktreeDialog();
-    openTerminalInWorktree(cwd, groupId);
+    openTerminalInWorktree(cwd, inherited.groupId, inherited.groupScope);
   } catch (err) {
     worktreeDialogError.value = formatGitOperationError(err);
   } finally {
@@ -1775,10 +2098,32 @@ async function onSessionCreated(paneId: string, sessionId: string) {
   if (!command) return;
   pendingTerminalCommands.delete(paneId);
   try {
-    await writeTerminal(sessionId, command);
-    if (agentLaunchPendingPaneId.value === paneId) {
+    const paneRef = terminalPaneRefs.get(paneId);
+    let delivered = false;
+    if (paneRef?.runProgrammaticCommand) {
+      delivered = await paneRef.runProgrammaticCommand(command, "launcher");
+    } else if (!pane?.activeAgentId) {
+      await writeTerminal(sessionId, command);
+      paneRef?.noteProgrammaticSubmit(command);
+      delivered = true;
+    }
+    const ownsPendingLaunch = agentLaunchPendingPaneId.value === paneId;
+    if (ownsPendingLaunch) {
       agentLaunchPending.value = false;
       agentLaunchPendingPaneId.value = null;
+    }
+    if (!delivered) {
+      const livePane = findWorkspacePane(paneId);
+      const retired =
+        !livePane ||
+        (livePane.sessionId !== undefined && livePane.sessionId !== sessionId);
+      if (!retired) {
+        const msg = "Failed to send launch command to terminal";
+        if (ownsPendingLaunch) {
+          agentLaunchError.value = msg;
+        }
+        pushAppToast(msg, "error");
+      }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Failed to send launch command to terminal";
@@ -1803,9 +2148,11 @@ function onSessionLaunchFailed(paneId: string, message: string) {
 function onSessionReleased(paneId: string) {
   clearPaneBootstrappingSession(paneId);
   clearPaneSession(paneId);
+  notificationGuard.clearPane(paneId);
 }
 
 function onSessionEnded(paneId: string) {
+  notificationGuard.clearPane(paneId);
   if (agentLaunchPendingPaneId.value === paneId) {
     agentLaunchPending.value = false;
     agentLaunchPendingPaneId.value = null;
@@ -1833,7 +2180,7 @@ function onKeyDown(event: KeyboardEvent) {
   }
   if (isActionKeybind(event, "terminal-new")) {
     consumeAppShortcut(event);
-    onAddTerminal(resolveDefaultShellId(), activeTerminalTab.value?.groupId ?? null);
+    onAddTerminal(resolveDefaultShellId());
     return;
   }
   if (isActionKeybind(event, "terminal-new-ungrouped")) {
@@ -1884,6 +2231,7 @@ function onKeyDown(event: KeyboardEvent) {
   }
   if (isActionKeybind(event, "reload-window")) {
     consumeAppShortcut(event);
+    mcpBridge.dispose();
     location.reload();
     return;
   }
@@ -1935,12 +2283,23 @@ function shellLineEnding() {
 async function insertHistoryEntry(entry: string) {
   const pane = activePane.value;
   if (!pane?.sessionId) return;
+  const paneRef = terminalPaneRefs.get(pane.id);
+  if (paneRef?.runProgrammaticCommand) {
+    const sent = await paneRef.runProgrammaticCommand(entry, "history");
+    if (!sent) return;
+    onCommandSubmitted(entry);
+    return;
+  }
+  if (!pane.sshEndpointId && pane.activeAgentId) {
+    return;
+  }
   const payload = `${entry}${shellLineEnding()}`;
   if (pane.sshEndpointId) {
     await sshTerminalWrite(pane.sessionId, payload);
   } else {
     await writeTerminal(pane.sessionId, payload);
   }
+  paneRef?.noteProgrammaticSubmit(entry);
   onCommandSubmitted(entry);
 }
 
@@ -1961,12 +2320,41 @@ function terminalTabForPane(paneId: string) {
   return null;
 }
 
-function onAgentStatusChanged(paneId: string, status: AgentSemanticStatus) {
+function isPaneCurrentlyVisible(paneId: string | null): boolean {
+  if (!paneId) return false;
   const tab = terminalTabForPane(paneId);
-  const focused =
-    paneId === activePaneId.value && tab?.id === activeTabId.value;
-  const seen = status === "idle" ? focused : undefined;
-  setPaneAgentStatus(paneId, status, seen);
+  return isPaneTrulyVisible({
+    paneActive: paneId === activePaneId.value,
+    tabActive: Boolean(tab && tab.id === activeTabId.value),
+    terminalSurfaceVisible: !agentsViewOpen.value && !toolWindowOpen.value,
+    windowFocused: windowFocused.value,
+    windowVisible: windowVisible.value,
+  });
+}
+
+function markPaneSeenIfVisible(paneId: string | null) {
+  if (!paneId || !isPaneCurrentlyVisible(paneId)) return;
+  setPaneUnseenNotification(paneId, false);
+  markPaneAgentStatusSeen(paneId);
+  notificationGuard.clearPane(paneId);
+}
+
+watch(
+  [activeTabId, activePaneId, agentsViewOpen, toolWindowOpen, windowFocused, windowVisible],
+  () => {
+    markPaneSeenIfVisible(activePaneId.value);
+  },
+);
+
+function onAgentStatusChanged(paneId: string, update: AgentStatusUpdate) {
+  const visible = isPaneCurrentlyVisible(paneId);
+  const seen =
+    update.status === "idle" && update.confirmedCompletion ? visible : true;
+  setPaneAgentStatus(paneId, update.status, seen, {
+    reason: update.reason,
+    confirmedCompletion: update.confirmedCompletion,
+    occurrenceId: update.occurrenceId,
+  });
 }
 
 function onOscTitleChanged(paneId: string, title: string | null) {
@@ -1996,18 +2384,28 @@ function findTerminalPaneBySessionId(sessionId: string) {
 
 function onNotificationReceived(
   paneId: string,
-  completedAgentId?: CliAgentId | null,
+  payload: TerminalNotificationPayload,
 ) {
+  if (isPaneCurrentlyVisible(paneId)) return;
+
   const pane = findTerminalPane(paneId);
   const alreadyUnseen = pane?.hasUnseenNotification ?? false;
   setPaneUnseenNotification(paneId, true);
 
-  if (alreadyUnseen || !pane) return;
-  if (shouldSuppressReadyNotification(paneId)) return;
+  if (!pane) return;
+  if (
+    shouldSuppressReadyNotification(paneId) &&
+    (payload.kind === "ready" || payload.kind === "done" || payload.kind === "output")
+  ) {
+    return;
+  }
+  if (!notificationGuard.shouldDispatch({ paneId, alreadyUnseen, payload })) {
+    return;
+  }
 
   const shellLabel = shellLabelFor(shells.value, pane.shellId);
   void sendTerminalSystemNotification(
-    buildTerminalNotificationContent(pane, shellLabel, completedAgentId),
+    buildTerminalNotificationContent(pane, shellLabel, payload),
   );
 }
 
@@ -2025,9 +2423,37 @@ function onTerminalProcessChanged(
   if (pane) setPaneProcess(pane.id, processName, command);
 }
 
-async function openPathInTerminal(path: string) {
+async function openPathInTerminal(
+  path: string,
+  expectedOrigin?: {
+    paneId: string;
+    sessionId: string;
+    shellId: string;
+    sshEndpointId: string | null;
+    roleIncarnation?: number;
+  },
+) {
   const pane = activePane.value;
   if (!pane?.sessionId) return;
+  if (
+    expectedOrigin &&
+    (pane.id !== expectedOrigin.paneId ||
+      pane.sessionId !== expectedOrigin.sessionId ||
+      pane.shellId !== expectedOrigin.shellId ||
+      (pane.sshEndpointId ?? null) !== expectedOrigin.sshEndpointId)
+  ) {
+    return;
+  }
+  const paneRef = terminalPaneRefs.get(pane.id);
+  if (
+    expectedOrigin?.roleIncarnation !== undefined &&
+    paneRef?.getRoleIncarnation?.() !== expectedOrigin.roleIncarnation
+  ) {
+    return;
+  }
+  if (pane.activeAgentId || paneRef?.isAgentComposerOpen?.()) {
+    return;
+  }
   const command = buildTerminalCdCommand(path, pane.shellId);
   if (!command) return;
   const payload = `${command}${shellLineEnding()}`;
@@ -2047,6 +2473,25 @@ async function onSwitchBranch(
   const repoRoot = repoRootOverride ?? sourceControlStatus.value.repoRoot;
   if (!repoRoot) return;
 
+  // Capture immutable originating pane/session/shell/endpoint scalars before any async Git work
+  // so tab switches, session replacements, or SSH/agent changes never misroute a deferred cd+CR.
+  const initialPane = activePane.value;
+  const originCwd = initialPane?.cwd;
+  const originTarget = initialPane?.sessionId
+    ? {
+        paneId: initialPane.id,
+        sessionId: initialPane.sessionId,
+        shellId: initialPane.shellId,
+        sshEndpointId: initialPane.sshEndpointId ?? null,
+        roleIncarnation: terminalPaneRefs.get(initialPane.id)?.getRoleIncarnation?.(),
+      }
+    : null;
+  const originHadAgentOrComposer = Boolean(
+    initialPane &&
+      (initialPane.activeAgentId ||
+        terminalPaneRefs.get(initialPane.id)?.isAgentComposerOpen?.()),
+  );
+
   gitBranchSwitchBusy.value = true;
   try {
     await runGitAction(async () => {
@@ -2055,8 +2500,11 @@ async function onSwitchBranch(
         branch,
         isRemote,
         currentBranch: sourceControlStatus.value.branch,
-        activeCwd: activePane.value?.cwd,
-        cdToPath: openPathInTerminal,
+        activeCwd: originCwd,
+        cdToPath: async (targetPath: string) => {
+          if (!originTarget || originHadAgentOrComposer) return;
+          await openPathInTerminal(targetPath, originTarget);
+        },
       });
     });
     await refreshGitViews();
@@ -2099,14 +2547,38 @@ async function refitTerminals() {
 
 let unlistenTerminalAgentChanged: (() => void) | null = null;
 let unlistenTerminalProcessChanged: (() => void) | null = null;
+let unlistenWindowFocusChanged: UnlistenFn | null = null;
+let unlistenAgentProviderEvent: UnlistenFn | null = null;
+let appUnmounted = false;
 
 function onWindowFocus() {
+  windowFocused.value = true;
+  windowVisible.value =
+    typeof document !== "undefined" ? document.visibilityState !== "hidden" : true;
+  markPaneSeenIfVisible(activePaneId.value);
   void refreshGitViews();
 }
 
+function onWindowBlur() {
+  windowFocused.value = false;
+}
+
+function onDocumentVisibilityChange() {
+  windowVisible.value = document.visibilityState !== "hidden";
+  if (windowVisible.value && windowFocused.value) {
+    markPaneSeenIfVisible(activePaneId.value);
+  }
+}
+
+function onWindowPageHide() {
+  mcpBridge.dispose();
+}
+
 onMounted(() => {
+  appUnmounted = false;
   sidebarWidthPx.value = loadSidebarWidth();
   void bootstrap();
+  void mcpBridge.start();
   void getVersion().then((version) => {
     appVersion.value = version;
   }).catch((err) => {
@@ -2115,13 +2587,51 @@ onMounted(() => {
   void runStartupUpdateCheck();
   window.addEventListener("keydown", onKeyDown, true);
   window.addEventListener("focus", onWindowFocus);
+  window.addEventListener("blur", onWindowBlur);
+  window.addEventListener("pagehide", onWindowPageHide);
+  document.addEventListener("visibilitychange", onDocumentVisibilityChange);
+  if (isTauri()) {
+    const currentWin = getCurrentWindow();
+    void currentWin.isFocused().then((focused) => {
+      if (!appUnmounted) windowFocused.value = focused;
+    }).catch(() => {});
+    void currentWin.isMinimized().then((minimized) => {
+      if (!appUnmounted && minimized) windowVisible.value = false;
+    }).catch(() => {});
+    void currentWin.onFocusChanged(({ payload: focused }) => {
+      windowFocused.value = focused;
+      if (focused) {
+        markPaneSeenIfVisible(activePaneId.value);
+      }
+    }).then((unlisten) => {
+      if (appUnmounted) unlisten();
+      else unlistenWindowFocusChanged = unlisten;
+    }).catch(() => {});
+    void getCurrentWebviewWindow()
+      .listen<unknown>(
+        "terminal-agent-provider-event",
+        (event) => {
+          const payload = parseTerminalAgentProviderEvent(event.payload);
+          if (!payload) return;
+          const pane = findTerminalPaneBySessionId(payload.sessionId);
+          if (!pane) return;
+          terminalPaneRefs.get(pane.id)?.applyAgentProviderEvent(payload);
+        },
+      )
+      .then((unlisten) => {
+        if (appUnmounted) unlisten();
+        else unlistenAgentProviderEvent = unlisten;
+      })
+      .catch(() => {});
+  }
   void listenTerminalAgentChanged((event) => {
     onTerminalAgentChanged(
       event.sessionId,
       event.agentId as CliAgentId | null,
     );
   }).then((unlisten) => {
-    unlistenTerminalAgentChanged = unlisten;
+    if (appUnmounted) unlisten();
+    else unlistenTerminalAgentChanged = unlisten;
   });
   void listenTerminalProcessChanged((event) => {
     onTerminalProcessChanged(
@@ -2130,7 +2640,8 @@ onMounted(() => {
       event.command,
     );
   }).then((unlisten) => {
-    unlistenTerminalProcessChanged = unlisten;
+    if (appUnmounted) unlisten();
+    else unlistenTerminalProcessChanged = unlisten;
   });
 });
 
@@ -2143,9 +2654,17 @@ watch(
 );
 
 onUnmounted(() => {
+  appUnmounted = true;
+  registerTerminalMcpSync(null);
+  mcpBridge.dispose();
   window.removeEventListener("keydown", onKeyDown, true);
   window.removeEventListener("focus", onWindowFocus);
+  window.removeEventListener("blur", onWindowBlur);
+  window.removeEventListener("pagehide", onWindowPageHide);
+  document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
   window.clearTimeout(promptGitRefreshTimer);
+  unlistenWindowFocusChanged?.();
+  unlistenAgentProviderEvent?.();
   unlistenTerminalAgentChanged?.();
   unlistenTerminalProcessChanged?.();
 });
@@ -2216,7 +2735,7 @@ onUnmounted(() => {
         @save-profile="onSaveProfile"
         @create-group="onCreateGroup"
         @rename-group="onRenameGroup"
-        @delete-group="deleteGroup"
+        @delete-group="onRequestDeleteGroup"
         @group-color-change="setGroupColor"
         @toggle-group-collapsed="toggleGroupCollapsed"
         @move-tab-to-group="onMoveTabToGroup"
@@ -2224,6 +2743,7 @@ onUnmounted(() => {
         :git-refresh-token="gitRefreshToken"
         :active-pane-git="activePaneGit"
         :worktree-available="worktreeLauncherAvailable"
+        :mcp-enabled="terminalMcpEnabled"
         @open-worktree-manager="openWorktreeManager"
       />
 
@@ -2252,6 +2772,7 @@ onUnmounted(() => {
             v-if="agentsViewOpen"
             :tabs="tabs"
             :active="agentsViewOpen"
+            :default-shell-id="resolveDefaultShellId()"
             :launch-pending="agentLaunchPending"
             :launch-error="agentLaunchError"
             @close="agentsViewOpen = false"
@@ -2373,6 +2894,8 @@ onUnmounted(() => {
                   :initial-cwd="pane.cwd"
                   :active="pane.id === activePaneId && !agentsViewOpen && !toolWindowOpen"
                   :tab-active="tab.id === activeTabId && !agentsViewOpen && !toolWindowOpen"
+                  :window-focused="windowFocused"
+                  :window-visible="windowVisible"
                   :active-agent-id="pane.activeAgentId"
                   :source-control-agent-target="sourceControlAgentTarget?.paneId === pane.id ? sourceControlAgentTarget : null"
                   :theme-id="terminalPaneThemes[pane.id] ?? null"
@@ -2390,7 +2913,7 @@ onUnmounted(() => {
                   @osc-title-changed="onOscTitleChanged"
                   @notification-received="onNotificationReceived"
                   @composer-open-changed="onComposerOpenChanged"
-                  @focus-pane="selectPane(pane.id)"
+                  @focus-pane="focusTerminalPane(pane.id)"
                 />
               </section>
               <PullRequestsView
@@ -2623,6 +3146,15 @@ onUnmounted(() => {
       :confirm-label="sshConfirmLabel"
       @confirm="resolveSshConfirm(true)"
       @cancel="resolveSshConfirm(false)"
+    />
+    <ConfirmDialog
+      :open="deleteGroupConfirmOpen"
+      :title="deleteGroupConfirmTitle"
+      :message="deleteGroupConfirmMessage"
+      confirm-label="Delete group & ungroup"
+      dangerous
+      @confirm="confirmDeleteGroup"
+      @cancel="cancelDeleteGroup"
     />
     <PushDefaultBranchDialog
       v-if="pushDefaultBranchDialogOpen"

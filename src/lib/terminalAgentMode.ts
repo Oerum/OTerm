@@ -275,13 +275,90 @@ const AGENT_BY_ID = new Map<CliAgentId, CliAgentDefinition>(
   CLI_AGENTS.map((agent) => [agent.id, agent]),
 );
 
-export type AgentLaunchRequest = { agentId: CliAgentId; runtime?: "native" | "unsloth" };
+export interface CodexMcpLaunchSpec {
+  program: string;
+  supportsNoDaemon: boolean;
+}
+
+export type AgentLaunchRequest = {
+  agentId: CliAgentId;
+  runtime?: "native" | "unsloth";
+  codexLaunch?: CodexMcpLaunchSpec | null;
+  shellId?: string | null;
+};
 
 const UNSLOTH_TARGETS = new Set<CliAgentId>(["claude", "codex", "opencode", "hermes", "pi"]);
 const UNSLOTH_PERSIST = new Set<CliAgentId>(["codex", "hermes", "pi"]);
 
+const LAUNCH_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const POWERSHELL_SMART_QUOTE_RE = /[\u2018-\u201b]/;
+const CMD_AMBIGUOUS_CHAR_RE = /[%!"^&|<>()`;,=$]/;
+const SAFE_STATIC_ARG_RE = /^[A-Za-z0-9_./:-]+$/;
+
 export function supportsUnslothRuntime(agentId: CliAgentId): boolean {
   return UNSLOTH_TARGETS.has(agentId);
+}
+
+export function needsCodexNoDaemonProbe(
+  request: AgentLaunchRequest,
+  terminalMcpEnabled: boolean,
+): boolean {
+  return (
+    terminalMcpEnabled &&
+    request.agentId === "codex" &&
+    (request.runtime ?? "native") === "native"
+  );
+}
+
+/**
+ * Safely format an absolute trusted executable path and static flags for the target shell.
+ * Returns `null` for unsupported shells, ambiguous interpolation (e.g. cmd `%`), or invalid paths
+ * so callers retain the ordinary launch command without executing unverified strings.
+ */
+export function formatShellExecutableInvocation(
+  program: string,
+  shellId: string | null | undefined,
+  args: readonly string[] = [],
+): string | null {
+  if (!program || LAUNCH_CONTROL_CHAR_RE.test(program)) return null;
+  if (program.startsWith("\\\\?\\") || program.startsWith("\\\\.\\")) return null;
+  const isWindowsDrive = /^[a-zA-Z]:[\\/]/.test(program);
+  const isPosixAbs = program.startsWith("/");
+  if (!isWindowsDrive && !isPosixAbs) return null;
+
+  for (const arg of args) {
+    if (!SAFE_STATIC_ARG_RE.test(arg)) return null;
+  }
+  const argSuffix = args.length > 0 ? ` ${args.join(" ")}` : "";
+
+  switch (shellId) {
+    case "pwsh":
+    case "powershell": {
+      if (POWERSHELL_SMART_QUOTE_RE.test(program)) return null;
+      const escaped = program.replace(/'/g, "''");
+      return `& '${escaped}'${argSuffix}`;
+    }
+    case "bash":
+    case "zsh":
+    case "sh": {
+      const escaped = program.replace(/'/g, "'\\''");
+      return `'${escaped}'${argSuffix}`;
+    }
+    case "fish": {
+      const escaped = program.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      return `'${escaped}'${argSuffix}`;
+    }
+    case "nu": {
+      if (program.includes("'")) return null;
+      return `^'${program}'${argSuffix}`;
+    }
+    case "cmd": {
+      if (!isWindowsDrive || CMD_AMBIGUOUS_CHAR_RE.test(program)) return null;
+      return `"${program}"${argSuffix}`;
+    }
+    default:
+      return null;
+  }
 }
 
 export function buildAgentLaunchCommand(request: AgentLaunchRequest): string {
@@ -292,11 +369,120 @@ export function buildAgentLaunchCommand(request: AgentLaunchRequest): string {
     return `unsloth start ${agent.id}${UNSLOTH_PERSIST.has(agent.id) ? " --persist" : ""}`;
   }
   if (request.runtime && request.runtime !== "native") throw new Error("Unknown agent runtime");
-  return agent.launchCommand ?? agent.commandPrefixes[0]!;
+  const base = agent.launchCommand ?? agent.commandPrefixes[0]!;
+  if (agent.id === "codex" && request.codexLaunch) {
+    const args = request.codexLaunch.supportsNoDaemon ? ["--no-daemon"] : [];
+    const formatted = formatShellExecutableInvocation(
+      request.codexLaunch.program,
+      request.shellId,
+      args,
+    );
+    if (formatted) return formatted;
+  }
+  return base;
+}
+
+export async function resolveAgentLaunchCommand(
+  request: AgentLaunchRequest,
+  opts: {
+    terminalMcpEnabled: boolean;
+    shellId?: string | null;
+    probeCodexLaunch: () => Promise<CodexMcpLaunchSpec | null>;
+  },
+): Promise<string> {
+  const shellId = opts.shellId ?? request.shellId ?? null;
+  if (!needsCodexNoDaemonProbe(request, opts.terminalMcpEnabled)) {
+    return buildAgentLaunchCommand({ ...request, codexLaunch: null, shellId });
+  }
+  const codexLaunch = await opts.probeCodexLaunch().catch(() => null);
+  return buildAgentLaunchCommand({ ...request, codexLaunch, shellId });
+}
+
+function tokenizeShellCommand(command: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (ch === "\r" || ch === "\n") {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      quote = null;
+      continue;
+    }
+
+    if (quote === "'") {
+      if (ch === "'") {
+        // Handle PowerShell doubled single quotes ('O''Brien')
+        if (command[i + 1] === "'") {
+          current += "'";
+          i += 1;
+        } else {
+          quote = null;
+        }
+      } else if (ch === "\\" && (command[i + 1] === "'" || command[i + 1] === "\\")) {
+        // Handle fish single-quote escapes when followed by quote or backslash
+        if (command[i + 1] === "'" && command[i - 1] !== "'") {
+          current += "'";
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+
+    if (ch === "\\" && command[i + 1] === "'") {
+      current += "'";
+      inToken = true;
+      i += 1;
+      continue;
+    }
+
+    current += ch;
+    inToken = true;
+  }
+
+  if (inToken) {
+    tokens.push(current);
+  }
+  return tokens;
 }
 
 function executableStem(token: string): string {
-  return (token.split(/[\\/]/).pop() ?? token).toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/i, "");
+  const stripped = token.startsWith("^") && token.length > 1 ? token.slice(1) : token;
+  return (stripped.split(/[\\/]/).pop() ?? stripped).toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/i, "");
 }
 
 function packageAgent(token: string): CliAgentId | null {
@@ -323,36 +509,470 @@ function scriptAgent(token: string): CliAgentId | null {
   return directory === "aider" && base === "__main__.py" ? "aider" : null;
 }
 
-function detectAgentTokens(tokens: string[]): CliAgentId | null {
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+interface DetectedAgentInvocation {
+  agentId: CliAgentId;
+  args: string[];
+}
+
+function extractAgentInvocation(rawTokens: string[]): DetectedAgentInvocation | null {
+  const tokens = [...rawTokens];
+  if (tokens[0] === "&") tokens.shift();
+  while (tokens.length > 0 && ENV_ASSIGNMENT_RE.test(tokens[0]!)) {
+    tokens.shift();
+  }
+  if (tokens.length === 0) return null;
+
   const first = executableStem(tokens[0] ?? "");
   if (first === "unsloth") {
     const id = tokens[2] as CliAgentId;
-    return tokens[1] === "start" && supportsUnslothRuntime(id) ? id : null;
+    if (tokens[1] === "start" && supportsUnslothRuntime(id)) {
+      let idx = 3;
+      while (tokens[idx] === "--persist") idx += 1;
+      return { agentId: id, args: tokens.slice(idx) };
+    }
+    return null;
   }
-  if (first === "acli") return tokens[1] === "rovodev" && tokens[2] === "run" ? "rovodev" : null;
+  if (first === "acli") {
+    if (tokens[1] === "rovodev" && tokens[2] === "run") {
+      return { agentId: "rovodev", args: tokens.slice(3) };
+    }
+    return null;
+  }
   const direct = AGENT_BY_PREFIX.get(first);
-  if (direct) return direct;
+  if (direct) return { agentId: direct, args: tokens.slice(1) };
+
   if (["npx", "bunx"].includes(first)) {
     let index = 1;
     while (["-y", "--yes", "--no-install", "--"].includes(tokens[index] ?? "")) index++;
-    return packageAgent(tokens[index] ?? "");
+    const pkg = packageAgent(tokens[index] ?? "");
+    return pkg ? { agentId: pkg, args: tokens.slice(index + 1) } : null;
   }
   if (first === "pnpm" || first === "npm") {
     const action = tokens[1];
-    if (first === "pnpm" && action === "dlx") return packageAgent(tokens[2] ?? "");
-    if (action === "exec") return packageAgent(tokens[tokens[2] === "--" ? 3 : 2] ?? "");
+    if (first === "pnpm" && action === "dlx") {
+      const pkg = packageAgent(tokens[2] ?? "");
+      return pkg ? { agentId: pkg, args: tokens.slice(3) } : null;
+    }
+    if (action === "exec") {
+      const pkgIdx = tokens[2] === "--" ? 3 : 2;
+      const pkg = packageAgent(tokens[pkgIdx] ?? "");
+      return pkg ? { agentId: pkg, args: tokens.slice(pkgIdx + 1) } : null;
+    }
     return null;
   }
   if (["node", "nodejs", "bun", "deno"].includes(first)) {
     let index = 1;
     if (["run", "--"].includes(tokens[index] ?? "")) index++;
     while (["--require", "-r", "--import", "--loader"].includes(tokens[index] ?? "")) index += 2;
-    return scriptAgent(tokens[index] ?? "") ?? (first === "bun" ? packageAgent(tokens[index] ?? "") : null);
+    const id = scriptAgent(tokens[index] ?? "") ?? (first === "bun" ? packageAgent(tokens[index] ?? "") : null);
+    return id ? { agentId: id, args: tokens.slice(index + 1) } : null;
   }
   if (/^python(?:3(?:\.\d+)?)?$/.test(first)) {
-    return tokens[1] === "-m" ? packageAgent(tokens[2] ?? "") : scriptAgent(tokens[1] ?? "");
+    if (tokens[1] === "-m") {
+      const id = packageAgent(tokens[2] ?? "");
+      return id ? { agentId: id, args: tokens.slice(3) } : null;
+    }
+    const id = scriptAgent(tokens[1] ?? "");
+    return id ? { agentId: id, args: tokens.slice(2) } : null;
   }
   return null;
+}
+
+type CliOptionArity = "flag" | "value" | "optional" | "many" | "help" | "promptValue";
+
+const CODEX_NON_PROMPT_SUBCOMMANDS = new Set([
+  "agents", "review", "login", "logout", "mcp", "mcp-server", "plugin",
+  "app-server", "app-server-daemon", "remote-control", "app", "completion",
+  "update", "doctor", "sandbox", "debug", "apply", "a", "queue", "archive",
+  "delete", "unarchive", "migrate-rollouts", "migrate-nfs-db", "cloud",
+  "cloud-tasks", "exec-server", "features", "tcp-tunnel",
+  "responses-api-proxy", "help",
+]);
+
+const CODEX_OPTIONS = new Map<string, CliOptionArity>([
+  ["-h", "help"], ["--help", "help"], ["-V", "help"], ["--version", "help"],
+  ["-c", "value"], ["--config", "value"], ["--enable", "value"], ["--disable", "value"],
+  ["-m", "value"], ["--model", "value"], ["--local-provider", "value"],
+  ["-p", "value"], ["--profile", "value"], ["-s", "value"], ["--sandbox", "value"],
+  ["-C", "value"], ["--cd", "value"], ["--add-dir", "value"],
+  ["-a", "value"], ["--ask-for-approval", "value"], ["--color", "value"],
+  ["-o", "value"], ["--output-last-message", "value"], ["--output-schema", "value"],
+  ["--oss-provider", "value"],
+  ["-i", "many"], ["--image", "many"],
+  ["--strict-config", "flag"], ["--oss", "flag"], ["--approve-for-me", "flag"],
+  ["--dangerously-bypass-approvals-and-sandbox", "flag"],
+  ["--dangerously-bypass-hook-trust", "flag"], ["--worktree", "flag"],
+  ["--search", "flag"], ["--no-alt-screen", "flag"], ["--no-daemon", "flag"],
+  ["--last", "flag"], ["--all", "flag"], ["--include-non-interactive", "flag"],
+  ["--skip-git-repo-check", "flag"], ["--full-auto", "flag"],
+  ["--json", "flag"], ["--ephemeral", "flag"],
+]);
+
+const CLAUDE_NON_PROMPT_SUBCOMMANDS = new Set([
+  "agents", "auth", "auto-mode", "config", "doctor", "gateway", "help",
+  "install", "login", "logout", "mcp", "migrate-installer", "plugin",
+  "plugins", "project", "rc", "remote-control", "setup-token",
+  "ultrareview", "update", "upgrade",
+]);
+
+const CLAUDE_OPTIONS = new Map<string, CliOptionArity>([
+  ["-h", "help"], ["--help", "help"], ["-v", "help"], ["--version", "help"],
+  ["--agent", "value"], ["--agents", "value"],
+  ["--append-system-prompt", "value"], ["--append-system-prompt-file", "value"],
+  ["--debug-file", "value"], ["--effort", "value"], ["--fallback-model", "value"],
+  ["--input-format", "value"], ["--json-schema", "value"],
+  ["--max-budget-usd", "value"], ["--max-turns", "value"],
+  ["-m", "value"], ["--model", "value"], ["-n", "value"], ["--name", "value"],
+  ["--output-format", "value"], ["--permission-mode", "value"],
+  ["--plugin-dir", "value"], ["--plugin-url", "value"],
+  ["--remote-control-session-name-prefix", "value"], ["--session-id", "value"],
+  ["--setting-sources", "value"], ["--settings", "value"],
+  ["--system-prompt", "value"], ["--system-prompt-file", "value"],
+  ["--add-dir", "many"], ["--allowedTools", "many"], ["--allowed-tools", "many"],
+  ["--allowedtools", "many"], ["--betas", "many"],
+  ["--disallowedTools", "many"], ["--disallowed-tools", "many"],
+  ["--disallowedtools", "many"], ["--file", "many"],
+  ["--mcp-config", "many"], ["--tools", "many"],
+  ["-d", "optional"], ["--debug", "optional"], ["--from-pr", "optional"],
+  ["--remote-control", "optional"], ["-r", "optional"], ["--resume", "optional"],
+  ["--prompt-suggestions", "optional"], ["-w", "optional"], ["--worktree", "optional"],
+  ["-p", "flag"], ["--print", "flag"], ["-c", "flag"], ["--continue", "flag"],
+  ["--allow-dangerously-skip-permissions", "flag"], ["--ax-screen-reader", "flag"],
+  ["--brief", "flag"], ["--chrome", "flag"],
+  ["--dangerously-skip-permissions", "flag"], ["--disable-slash-commands", "flag"],
+  ["--exclude-dynamic-system-prompt-sections", "flag"], ["--fork-session", "flag"],
+  ["--ide", "flag"], ["--include-partial-messages", "flag"], ["--no-chrome", "flag"],
+  ["--no-session-persistence", "flag"], ["--replay-user-messages", "flag"],
+  ["--safe-mode", "flag"], ["--strict-mcp-config", "flag"], ["--verbose", "flag"],
+]);
+
+const AGY_NON_PROMPT_SUBCOMMANDS = new Set([
+  "acp", "agent", "agents", "auth", "changelog", "config", "conversations",
+  "daemon", "doctor", "extensions", "help", "install", "login", "logout",
+  "mcp", "mic-serve", "models", "plugin", "plugins", "remote-agent",
+  "remote-control", "update",
+]);
+
+const AGY_OPTIONS = new Map<string, CliOptionArity>([
+  ["-h", "help"], ["--help", "help"], ["-v", "help"], ["--version", "help"],
+  ["-i", "promptValue"], ["--prompt-interactive", "promptValue"],
+  ["-p", "promptValue"], ["--prompt", "promptValue"],
+  ["--add-dir", "value"], ["--agent", "value"], ["--allowed-mcp-server-names", "value"],
+  ["--approval-mode", "value"], ["--base-url", "value"], ["--config", "value"],
+  ["--conversation", "value"], ["--cwd", "value"], ["--dir", "value"],
+  ["-e", "value"], ["--extensions", "value"], ["--effort", "value"],
+  ["--include-directories", "value"], ["--log-file", "value"],
+  ["-m", "value"], ["--model", "value"], ["--mode", "value"],
+  ["--output-format", "value"], ["--policy", "value"], ["--profile", "value"],
+  ["--project", "value"], ["--proxy", "value"],
+  ["-r", "value"], ["--resume", "value"], ["--session", "value"],
+  ["--settings", "value"], ["--theme", "value"],
+  ["-c", "flag"], ["--continue", "flag"], ["--checkpointing", "flag"],
+  ["-d", "flag"], ["--debug", "flag"], ["--dangerously-skip-permissions", "flag"],
+  ["--list-sessions", "flag"], ["--new-project", "flag"], ["--no-color", "flag"],
+  ["--remote-control", "flag"], ["--sandbox", "flag"], ["--screen-reader", "flag"],
+  ["-y", "flag"], ["--yolo", "flag"],
+]);
+
+const GENERIC_NON_PROMPT_SUBCOMMANDS = new Set([
+  "help", "login", "logout", "auth", "config", "mcp", "update", "doctor",
+  "version", "serve", "server", "daemon", "acp", "resume", "fork", "run",
+  "start", "attach", "connect", "remote-control",
+]);
+
+function splitFlagToken(token: string): { flag: string; hasInlineValue: boolean; inlineValue: string } {
+  const eq = token.indexOf("=");
+  if (eq === -1) return { flag: token, hasInlineValue: false, inlineValue: "" };
+  return {
+    flag: token.slice(0, eq),
+    hasInlineValue: true,
+    inlineValue: token.slice(eq + 1),
+  };
+}
+
+function lookupOptionArity(
+  table: ReadonlyMap<string, CliOptionArity>,
+  token: string,
+  caseInsensitiveLong: boolean,
+): { arity: CliOptionArity; flag: string; hasInlineValue: boolean; inlineValue: string } | null {
+  const { flag, hasInlineValue, inlineValue } = splitFlagToken(token);
+  let arity = table.get(flag);
+  if (!arity && caseInsensitiveLong && flag.startsWith("--")) {
+    arity = table.get(flag.toLowerCase());
+  }
+  if (arity) {
+    return { arity, flag, hasInlineValue, inlineValue };
+  }
+  // Support single joined short value/optional option (e.g. `-mo3`, `-ihello`); reject flag clusters.
+  if (!flag.startsWith("--") && flag.startsWith("-") && flag.length > 2) {
+    const shortFlag = flag.slice(0, 2);
+    const shortArity = table.get(shortFlag);
+    if (shortArity === "value" || shortArity === "optional" || shortArity === "promptValue") {
+      return {
+        arity: shortArity,
+        flag: shortFlag,
+        hasInlineValue: true,
+        inlineValue: token.slice(2),
+      };
+    }
+  }
+  return null;
+}
+
+function isOptionValueToken(token: string | undefined): token is string {
+  return token !== undefined && !token.startsWith("-");
+}
+
+function hasCodexPromptArg(args: string[]): boolean {
+  let subcommand: "resume" | "fork" | "exec" | null = null;
+  let resumeUsedLast = false;
+  let resumePositionals = 0;
+  let sawPrompt = false;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (!afterDoubleDash && token.startsWith("-") && token !== "-") {
+      const parsed = lookupOptionArity(CODEX_OPTIONS, token, false);
+      if (!parsed) return false;
+      if (parsed.arity === "help") return false;
+      if (parsed.hasInlineValue) {
+        if (parsed.arity === "flag") return false;
+        continue;
+      }
+      if (parsed.arity === "flag") {
+        if (parsed.flag === "--last") resumeUsedLast = true;
+        continue;
+      }
+      if (parsed.arity === "value") {
+        if (!isOptionValueToken(args[i + 1])) return false;
+        i += 1;
+        continue;
+      }
+      if (parsed.arity === "many") {
+        let consumed = false;
+        while (isOptionValueToken(args[i + 1])) {
+          if (CODEX_NON_PROMPT_SUBCOMMANDS.has(args[i + 1]!.toLowerCase())) return false;
+          i += 1;
+          consumed = true;
+        }
+        if (!consumed) return false;
+        continue;
+      }
+      continue;
+    }
+
+    const lower = token.toLowerCase();
+    if (!afterDoubleDash && subcommand === null && !sawPrompt) {
+      if (CODEX_NON_PROMPT_SUBCOMMANDS.has(lower)) return false;
+      if (lower === "resume" || lower === "fork") {
+        subcommand = lower;
+        continue;
+      }
+      if (lower === "exec" || lower === "e") {
+        subcommand = "exec";
+        continue;
+      }
+    }
+
+    if (subcommand === "resume" || subcommand === "fork") {
+      if (token.trim().length > 0 && token !== "-") {
+        resumePositionals += 1;
+      }
+      continue;
+    }
+
+    if (token.trim().length > 0 && token !== "-") {
+      sawPrompt = true;
+    }
+  }
+
+  if (subcommand === "resume" || subcommand === "fork") {
+    return resumeUsedLast ? resumePositionals >= 1 : resumePositionals >= 2;
+  }
+  return sawPrompt;
+}
+
+function hasClaudePromptArg(args: string[]): boolean {
+  let afterDoubleDash = false;
+  let sawSubcommandCheck = false;
+  let sawPrompt = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (!afterDoubleDash && token.startsWith("-") && token !== "-") {
+      const parsed = lookupOptionArity(CLAUDE_OPTIONS, token, true);
+      if (!parsed) return false;
+      if (parsed.arity === "help") return false;
+      if (parsed.hasInlineValue) {
+        if (parsed.arity === "flag") return false;
+        continue;
+      }
+      if (parsed.arity === "flag") {
+        continue;
+      }
+      if (parsed.arity === "value") {
+        if (!isOptionValueToken(args[i + 1])) return false;
+        i += 1;
+        continue;
+      }
+      if (parsed.arity === "optional") {
+        const next = args[i + 1];
+        if (isOptionValueToken(next) && !CLAUDE_NON_PROMPT_SUBCOMMANDS.has(next.toLowerCase())) {
+          i += 1;
+        }
+        continue;
+      }
+      if (parsed.arity === "many") {
+        let consumed = false;
+        while (isOptionValueToken(args[i + 1])) {
+          if (CLAUDE_NON_PROMPT_SUBCOMMANDS.has(args[i + 1]!.toLowerCase())) return false;
+          i += 1;
+          consumed = true;
+        }
+        if (!consumed) return false;
+        continue;
+      }
+      continue;
+    }
+
+    if (!afterDoubleDash && !sawSubcommandCheck) {
+      sawSubcommandCheck = true;
+      if (CLAUDE_NON_PROMPT_SUBCOMMANDS.has(token.toLowerCase())) {
+        return false;
+      }
+    }
+
+    if (token.trim().length > 0 && token !== "-") {
+      sawPrompt = true;
+    }
+  }
+
+  return sawPrompt;
+}
+
+function hasAgyPromptArg(args: string[]): boolean {
+  let afterDoubleDash = false;
+  let sawPrompt = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (!afterDoubleDash && token.startsWith("-") && token !== "-") {
+      const parsed = lookupOptionArity(AGY_OPTIONS, token, true);
+      if (!parsed) return false;
+      if (parsed.arity === "help") return false;
+      if (parsed.arity === "promptValue") {
+        if (parsed.hasInlineValue) {
+          if (parsed.inlineValue.trim().length > 0) sawPrompt = true;
+          continue;
+        }
+        const next = args[i + 1];
+        if (!isOptionValueToken(next)) return false;
+        if (next.trim().length > 0) sawPrompt = true;
+        i += 1;
+        continue;
+      }
+      if (parsed.hasInlineValue) {
+        if (parsed.arity === "flag") return false;
+        continue;
+      }
+      if (parsed.arity === "flag") {
+        continue;
+      }
+      if (parsed.arity === "value") {
+        if (!isOptionValueToken(args[i + 1])) return false;
+        i += 1;
+        continue;
+      }
+      continue;
+    }
+
+    // Bare positional tokens before `--` are subcommands/management commands in Agy;
+    // explicit initial prompts use `-i`/`--prompt-interactive` or `-p`/`--prompt`.
+    if (!afterDoubleDash) {
+      if (AGY_NON_PROMPT_SUBCOMMANDS.has(token.toLowerCase())) {
+        return false;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  return sawPrompt;
+}
+
+function hasGenericAgentPromptArg(args: string[]): boolean {
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (!afterDoubleDash && token.startsWith("-") && token !== "-") {
+      const { flag, hasInlineValue, inlineValue } = splitFlagToken(token);
+      const lowerFlag = flag.toLowerCase();
+      if (lowerFlag === "-p" || lowerFlag === "--prompt" || lowerFlag === "-i" || lowerFlag === "--prompt-interactive") {
+        if (hasInlineValue) return inlineValue.trim().length > 0;
+        const next = args[i + 1];
+        return Boolean(next && !next.startsWith("-") && next.trim().length > 0);
+      }
+      if (lowerFlag === "-h" || lowerFlag === "--help" || lowerFlag === "-v" || lowerFlag === "--version") {
+        return false;
+      }
+      // Defer unknown flags for generic providers to live rendered evidence.
+      return false;
+    }
+
+    if (!afterDoubleDash && GENERIC_NON_PROMPT_SUBCOMMANDS.has(token.toLowerCase())) {
+      return false;
+    }
+
+    return token.trim().length > 0 && token !== "-";
+  }
+
+  return false;
+}
+
+/**
+ * Provider-aware check for whether a shell launch command passes an explicit initial prompt.
+ * Unwraps runners (`unsloth`, `npx`, `node`, etc.), respects option arity and subcommands
+ * (Codex resume/fork IDs, Claude optional resume value, Agy `-i`/`-p`), and defers ambiguous
+ * flags to live rendered evidence (`false`).
+ */
+export function commandHasAgentPromptArg(command: string): boolean {
+  const invocation = extractAgentInvocation(tokenizeShellCommand(command));
+  if (!invocation || invocation.args.length === 0) return false;
+
+  switch (invocation.agentId) {
+    case "codex":
+      return hasCodexPromptArg(invocation.args);
+    case "claude":
+      return hasClaudePromptArg(invocation.args);
+    case "agy":
+      return hasAgyPromptArg(invocation.args);
+    default:
+      return hasGenericAgentPromptArg(invocation.args);
+  }
 }
 
 export function getCliAgentDefinition(id: CliAgentId): CliAgentDefinition {
@@ -361,10 +981,7 @@ export function getCliAgentDefinition(id: CliAgentId): CliAgentDefinition {
 
 export function detectCliAgent(command: string): CliAgentId | null {
   // Only executable/package positions matter; prompt arguments never identify an agent.
-  const tokens = Array.from(command.matchAll(/"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s]+)/g),
-    (match) => match[1] ?? match[2] ?? match[3]!);
-  if (tokens[0] === "&") tokens.shift();
-  return detectAgentTokens(tokens);
+  return extractAgentInvocation(tokenizeShellCommand(command))?.agentId ?? null;
 }
 
 export function isAgentLaunchCommand(command: string): boolean {

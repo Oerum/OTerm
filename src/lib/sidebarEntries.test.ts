@@ -248,6 +248,201 @@ describe("buildTerminalSidebarSections", () => {
       .map((s) => (s.kind === "entry" ? s.entry.tabId : ""));
     expect(entryIds).toEqual(["tab-quiet", "tab-blocked"]);
   });
+
+  it("attaches collapsed-group attention summary from contained panes and propagates unresolved scope", () => {
+    const groupedTab = terminalTab({ id: "tab-g", title: "Grouped", groupId: "g1", groupScope: "group" });
+    groupedTab.panes[0].activeAgentId = "claude";
+    groupedTab.panes[0].agentStatus = "needs_approval";
+    groupedTab.panes[0].agentStatusSeen = false;
+    groupedTab.panes[0].agentStatusReason = "Command approval required";
+
+    const unresolvedTab = terminalTab({ id: "tab-u", title: "Unresolved", groupId: null, groupScope: "unresolved" });
+
+    const sections = buildTerminalSidebarSections(
+      [{ id: "g1", name: "Work", order: 0, color: "blue" }],
+      ["g1"],
+      [groupedTab, unresolvedTab],
+      shells,
+      unresolvedTab.id,
+      unresolvedTab.panes[0].id,
+      new Map(),
+    );
+
+    const header = sections[0];
+    expect(header).toMatchObject({
+      kind: "group-header",
+      groupId: "g1",
+      collapsed: true,
+      color: "blue",
+      attention: {
+        level: "needs_approval",
+        urgentCount: 1,
+        label: "1 needs approval",
+      },
+    });
+
+    const categories = groupTerminalSidebarSections(sections);
+    expect(categories[0]).toMatchObject({
+      kind: "group",
+      attention: { level: "needs_approval", urgentCount: 1, needsApprovalCount: 1 },
+    });
+    expect(categories[1]).toMatchObject({
+      kind: "isolated",
+      showHeader: true,
+      tabCount: 1,
+      entries: [expect.objectContaining({ tabId: "tab-u", groupId: null, groupScope: "unresolved" })],
+    });
+  });
+
+  it("renders a dedicated Isolated section even with zero groups and separates it from Ungrouped (R1-14)", () => {
+    const publicTab = terminalTab({ id: "tab-public", title: "Public", groupId: null, groupScope: "ungrouped" });
+    const isolatedA = terminalTab({ id: "tab-iso-a", title: "Iso A", groupId: null, groupScope: "unresolved" });
+    const isolatedDangling = terminalTab({ id: "tab-iso-b", title: "Iso B", groupId: "deleted-group" });
+
+    const sections = buildTerminalSidebarSections(
+      [],
+      [],
+      [publicTab, isolatedA, isolatedDangling],
+      shells,
+      publicTab.id,
+      publicTab.panes[0].id,
+      new Map(),
+    );
+
+    expect(sections.map((s) => s.kind)).toEqual([
+      "ungrouped-header",
+      "entry",
+      "isolated-header",
+      "entry",
+      "entry",
+    ]);
+    const categories = groupTerminalSidebarSections(sections);
+    expect(categories).toEqual([
+      {
+        kind: "ungrouped",
+        showHeader: true,
+        tabCount: 1,
+        entries: [expect.objectContaining({ tabId: "tab-public", groupScope: "ungrouped" })],
+      },
+      {
+        kind: "isolated",
+        showHeader: true,
+        tabCount: 2,
+        entries: [
+          expect.objectContaining({ tabId: "tab-iso-a", groupId: null, groupScope: "unresolved" }),
+          expect.objectContaining({ tabId: "tab-iso-b", groupId: null, groupScope: "unresolved" }),
+        ],
+      },
+    ]);
+  });
+
+  it("preserves distinct split-pane identities, order, and agent statuses across Grouped, Ungrouped, and Isolated sections (R2-06)", () => {
+    function splitTab(
+      id: string,
+      groupId: string | null,
+      groupScope: WorkspaceTerminalTab["groupScope"],
+    ): WorkspaceTerminalTab {
+      const base = terminalTab({ id, title: id, groupId, groupScope, split: "horizontal" });
+      base.panes = [
+        {
+          ...base.panes[0]!,
+          id: `${id}-pane-1`,
+          sessionId: `${id}-sess-1`,
+          activeAgentId: "codex",
+          agentStatus: "needs_approval",
+          agentStatusSeen: false,
+        },
+        {
+          ...base.panes[0]!,
+          id: `${id}-pane-2`,
+          sessionId: `${id}-sess-2`,
+          activeAgentId: "claude",
+          agentStatus: "working",
+          agentStatusSeen: true,
+        },
+      ];
+      return base;
+    }
+
+    const grouped = splitTab("tab-g", "g1", "group");
+    const ungrouped = splitTab("tab-u", null, "ungrouped");
+    const isolated = splitTab("tab-i", null, "unresolved");
+
+    const sections = buildTerminalSidebarSections(
+      [{ id: "g1", name: "Work", order: 0, color: "blue" }],
+      [],
+      [grouped, ungrouped, isolated],
+      shells,
+      grouped.id,
+      grouped.panes[0]!.id,
+      new Map(),
+    );
+
+    const categories = groupTerminalSidebarSections(sections);
+    expect(categories.map((c) => c.kind)).toEqual(["group", "ungrouped", "isolated"]);
+    for (const [idx, prefix] of [
+      [0, "tab-g"],
+      [1, "tab-u"],
+      [2, "tab-i"],
+    ] as const) {
+      const entries = categories[idx]!.entries;
+      expect(entries.map((e) => [e.paneId, e.splitIndex, e.agentStatus])).toEqual([
+        [`${prefix}-pane-1`, 1, "needs_approval"],
+        [`${prefix}-pane-2`, 2, "working"],
+      ]);
+      expect(new Set(entries.map((e) => e.entryId)).size).toBe(2);
+    }
+  });
+
+  it("scales linearly without per-group whole-group rescans while keeping duplicate/malformed IDs fail-closed (R2-07)", () => {
+    const groupCount = 100;
+    const rawGroups = Array.from({ length: groupCount }, (_, i) => ({
+      id: `g-${i}`,
+      name: `Group ${i}`,
+      order: i,
+      color: "none" as const,
+    }));
+    // Add a duplicate ID pair to verify fail-closed isolation still holds in single-pass mode.
+    rawGroups.push(
+      { id: "dup-id", name: "Dup A", order: groupCount, color: "none" },
+      { id: "dup-id", name: "Dup B", order: groupCount + 1, color: "none" },
+    );
+
+    let elementReads = 0;
+    const trackedGroups = new Proxy(rawGroups, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          elementReads += 1;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const tabs: WorkspaceTerminalTab[] = [
+      ...Array.from({ length: groupCount }, (_, i) =>
+        terminalTab({ id: `t-${i}`, title: `T${i}`, groupId: `g-${i}`, groupScope: "group" }),
+      ),
+      terminalTab({ id: "t-dup", title: "DupTab", groupId: "dup-id", groupScope: "group" }),
+    ];
+
+    const sections = buildTerminalSidebarSections(
+      trackedGroups,
+      [],
+      tabs,
+      shells,
+      "t-0",
+      "pane-1",
+      new Map(),
+    );
+
+    // O(G) reads (collectUnambiguousGroupIds + validGroups filter), never O(G^2).
+    expect(elementReads).toBeLessThanOrEqual(rawGroups.length * 3);
+
+    const categories = groupTerminalSidebarSections(sections);
+    const isolated = categories.find((c) => c.kind === "isolated");
+    expect(isolated?.entries.map((e) => e.tabId)).toEqual(["t-dup"]);
+    expect(categories.filter((c) => c.kind === "group")).toHaveLength(groupCount);
+  });
 });
 
 describe("groupTerminalSidebarSections", () => {

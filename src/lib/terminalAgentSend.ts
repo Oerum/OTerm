@@ -8,7 +8,7 @@ export async function sendTerminalAgentPrompt(
   context: {
     lock: { sending: boolean };
     current: () => SourceControlAgentTarget | null;
-    pendingInput: () => string;
+    hasPendingInput: () => boolean;
     composerBusy: () => boolean;
     detect: (sessionId: string) => Promise<string | null | undefined>;
     write: WriteTerminal;
@@ -23,7 +23,7 @@ export async function sendTerminalAgentPrompt(
     }
   };
   const assertNoPendingInput = () => {
-    if (context.pendingInput().length) throw new Error("Finish the current terminal input before sending.");
+    if (context.hasPendingInput()) throw new Error("Finish the current terminal input before sending.");
   };
   try {
     if (!text.trim()) throw new Error("There is no prompt to send.");

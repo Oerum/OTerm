@@ -2,6 +2,7 @@ use crate::terminal::agent_process::{detect_agent_in_tree, refresh_processes, Pr
 use crate::terminal::output::{Attachment, SessionOutput};
 use crate::terminal::profiles::{resolve_shell, ShellProfile};
 use crate::terminal::shell_integration::prepare_shell_launch;
+use oterm_mcp_ipc::process::{Identity, ProcessTable};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -23,6 +24,7 @@ struct PtySession {
     output: Arc<SessionOutput>,
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     root_pid: u32,
+    root_identity: Option<Identity>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -103,6 +105,9 @@ impl PtyManager {
         let root_pid = child
             .process_id()
             .ok_or_else(|| "Failed to get shell process id".to_string())?;
+        let root_identity = ProcessTable::new()
+            .and_then(|table| table.lookup(root_pid))
+            .map(|process| process.identity);
         let writer = pair.master.take_writer().map_err(|err| err.to_string())?;
         let reader = pair
             .master
@@ -118,6 +123,7 @@ impl PtyManager {
             output: output.clone(),
             child: child.clone(),
             root_pid,
+            root_identity,
         });
         self.sessions
             .lock()
@@ -177,8 +183,22 @@ impl PtyManager {
 
     pub fn query_active_agent(&self, session_id: &str) -> Result<Option<String>, String> {
         let root_pid = self.session(session_id)?.root_pid;
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().map_err(|err| err.to_string())?;
         Ok(detect_agent_in_tree(&mut system, root_pid))
+    }
+
+    pub(crate) fn live_mcp_root(&self, root: Identity) -> Option<String> {
+        let sessions = self.sessions.lock().ok()?;
+        let mut matches = sessions.iter().filter(|(_, session)| {
+            session.root_identity == Some(root) && !session.output.stopped()
+        });
+        let (id, _) = matches.next()?;
+        matches.next().is_none().then(|| id.clone())
+    }
+
+    pub(crate) fn mcp_session_live(&self, id: &str) -> bool {
+        self.session(id)
+            .is_ok_and(|session| !session.output.stopped())
     }
 
     pub fn kill(&self, session_id: &str) -> Result<(), String> {
@@ -273,7 +293,7 @@ type MonitoredRoot = (String, u32, Arc<SessionOutput>);
 
 #[derive(Default)]
 struct AgentMonitor {
-    system: sysinfo::System,
+    system: Option<sysinfo::System>,
     last: HashMap<String, AgentObservation>,
 }
 
@@ -290,8 +310,14 @@ impl AgentMonitor {
         if roots.is_empty() {
             return;
         }
-        refresh_processes(&mut self.system);
-        let tree = ProcessTree::new(&self.system);
+        if self.system.is_none() {
+            self.system = sysinfo::System::new().ok();
+        }
+        let Some(system) = self.system.as_mut() else {
+            return;
+        };
+        refresh_processes(system);
+        let tree = ProcessTree::new(system);
         for (id, root_pid, output) in roots {
             if output.stopped() || !tree.contains(root_pid) {
                 continue;
@@ -491,7 +517,7 @@ mod tests {
         monitor.sweep(Vec::new(), |_, _, _, _, _| {
             panic!("empty monitor published")
         });
-        assert!(monitor.system.processes().is_empty());
+        assert!(monitor.system.is_none());
         assert!(monitor.last.is_empty());
         let cancelled = SessionOutput::new(Arc::new(Sink::default()));
         cancelled.cancel();
@@ -499,7 +525,7 @@ mod tests {
             vec![("cancelled".into(), std::process::id(), cancelled)],
             |_, _, _, _, _| panic!("cancelled monitor published"),
         );
-        assert!(monitor.system.processes().is_empty());
+        assert!(monitor.system.is_none());
         assert!(monitor.last.is_empty());
     }
 

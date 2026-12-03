@@ -10,6 +10,7 @@ import TerminalSidebarEntry from "./TerminalSidebarEntry.vue";
 defineProps<{
   entry: TerminalSidebarEntryModel;
   groups: TerminalTabGroup[];
+  mcpEnabled?: boolean;
   menuOpen: boolean;
   renaming: boolean;
   dragging: boolean;
@@ -36,6 +37,7 @@ const emit = defineEmits<{
   <TerminalSidebarEntry
     :entry="entry"
     :groups="groups"
+    :mcp-enabled="mcpEnabled"
     :menu-open="menuOpen"
     :renaming="renaming"
     :dragging="dragging"

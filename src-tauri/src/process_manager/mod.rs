@@ -1,7 +1,7 @@
 pub mod commands;
 
 use serde::Serialize;
-use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,7 +39,7 @@ fn is_protected(pid: u32, self_pid: u32) -> bool {
 
 fn truncate_cmd(cmd: &str) -> String {
     if cmd.len() > 200 {
-        format!("{}...", &cmd[..197])
+        format!("{}...", &cmd[..cmd.floor_char_boundary(197)])
     } else {
         cmd.to_string()
     }
@@ -47,9 +47,19 @@ fn truncate_cmd(cmd: &str) -> String {
 
 pub fn list_processes() -> ProcessListSummary {
     let self_pid = current_pid();
-    let mut system = System::new();
-    system
-        .refresh_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()));
+    let Ok(system) = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::Always)
+                .with_exe(UpdateKind::Always)
+                .with_memory(),
+        ),
+    ) else {
+        return ProcessListSummary {
+            processes: Vec::new(),
+            self_pid,
+        };
+    };
 
     let mut processes: Vec<ProcessEntry> = system
         .processes()
@@ -95,11 +105,14 @@ pub fn kill_process(pid: u32) -> Result<(), String> {
         return Err("Cannot kill this process".into());
     }
 
-    let mut system = System::new();
-    system
-        .refresh_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()));
+    let mut system = System::new().map_err(|err| err.to_string())?;
 
     let target = Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
     let process = system
         .process(target)
         .ok_or_else(|| format!("Process {pid} not found"))?;
@@ -114,6 +127,13 @@ pub fn kill_process(pid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncates_process_metadata_at_a_character_boundary() {
+        let command = "é".repeat(110);
+        let truncated = truncate_cmd(&command);
+        assert_eq!(truncated, format!("{}...", "é".repeat(98)));
+    }
 
     #[test]
     fn current_process_is_protected() {

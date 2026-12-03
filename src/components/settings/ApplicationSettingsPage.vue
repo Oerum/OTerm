@@ -3,12 +3,15 @@ import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { getName, getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "../../lib/secureOpenUrl";
 import MarkdownContent from "../MarkdownContent.vue";
+import TerminalMcpSetup from "./TerminalMcpSetup.vue";
 import {
   checkForAppUpdate,
   downloadAndInstallUpdate,
   type PendingAppUpdate,
 } from "../../lib/appUpdater";
+import { pushAppToast } from "../../lib/appToast";
 import { getSetting, setSetting } from "../../lib/settingsStore";
+import { useTerminalMcpSettings } from "../../lib/terminalMcpSettings";
 
 const GITHUB_REPO_URL = "https://github.com/Oerum/OTerm";
 const RELEASES_URL = "https://github.com/Oerum/OTerm/releases";
@@ -38,6 +41,72 @@ const promptDefaultBranchPush = ref(getSetting("oterm.promptDefaultBranchPush") 
 watch(promptDefaultBranchPush, (val) => {
   void setSetting("oterm.promptDefaultBranchPush", val ? "true" : "false");
 });
+
+const {
+  enabled: terminalMcpEnabled,
+  operationalState: terminalMcpState,
+  error: terminalMcpError,
+  setEnabled: setTerminalMcpEnabled,
+} = useTerminalMcpSettings();
+const togglingTerminalMcp = ref(false);
+
+const terminalMcpBusy = computed(
+  () => togglingTerminalMcp.value || terminalMcpState.value === "enabling",
+);
+
+const terminalMcpStatusLabel = computed(() => {
+  switch (terminalMcpState.value) {
+    case "enabled":
+      return "Enabled";
+    case "enabling":
+      return "Enabling…";
+    case "error":
+      return "Failed";
+    default:
+      return "Disabled";
+  }
+});
+
+const terminalMcpBadgeClass = computed(() => {
+  switch (terminalMcpState.value) {
+    case "enabled":
+      return "bg-[var(--oterm-accent-dim)] text-[var(--oterm-accent)]";
+    case "enabling":
+      return "bg-amber-500/10 text-amber-300";
+    case "error":
+      return "bg-red-500/10 text-red-400";
+    default:
+      return "bg-white/5 text-[var(--oterm-muted)]";
+  }
+});
+
+async function applyTerminalMcpToggle(checked: boolean) {
+  togglingTerminalMcp.value = true;
+  try {
+    const ok = await setTerminalMcpEnabled(checked);
+    if (checked && !ok) {
+      pushAppToast(
+        terminalMcpError.value ?? "Could not enable Terminal MCP.",
+        "error",
+      );
+    }
+  } finally {
+    togglingTerminalMcp.value = false;
+  }
+}
+
+async function onToggleTerminalMcp(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const checked = input.checked;
+  // Keep checkbox aligned with applied native state until activation/opt-out completes.
+  input.checked = terminalMcpEnabled.value;
+  await applyTerminalMcpToggle(checked);
+}
+
+async function onRetryTerminalMcp() {
+  if (terminalMcpBusy.value) return;
+  await applyTerminalMcpToggle(true);
+}
 
 const statusTone = computed(() => {
   if (updateState.value === "available") return "accent";
@@ -292,6 +361,68 @@ async function openExternal(url: string) {
           </p>
         </div>
       </div>
+    </div>
+
+    <div class="space-y-4 rounded-lg border border-[var(--oterm-border)] bg-[var(--oterm-sidebar)] p-4">
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <p class="text-xs font-medium text-[var(--oterm-text)]">
+            Terminal MCP
+          </p>
+          <p class="mt-1 text-[10px] leading-relaxed text-[var(--oterm-faint)]">
+            Allow connected local CLI agents running in OTerm to read live terminal screens (read-only). Off by default.
+          </p>
+        </div>
+        <span
+          class="rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide"
+          :class="terminalMcpBadgeClass"
+          :data-terminal-mcp-state="terminalMcpState"
+        >
+          {{ terminalMcpStatusLabel }}
+        </span>
+      </div>
+
+      <div class="flex items-start gap-3">
+        <input
+          id="terminal-mcp-enabled"
+          :checked="terminalMcpEnabled"
+          :disabled="terminalMcpBusy"
+          type="checkbox"
+          class="mt-0.5 h-4 w-4 rounded border-[var(--oterm-border)] bg-transparent text-[var(--oterm-accent)] focus:ring-[var(--oterm-accent)] disabled:cursor-not-allowed disabled:opacity-60"
+          @change="onToggleTerminalMcp"
+        />
+        <label for="terminal-mcp-enabled" class="space-y-1 text-xs text-[var(--oterm-text)]">
+          <span class="block font-medium">
+            Enable Terminal MCP
+          </span>
+          <span class="block text-[11px] leading-relaxed text-[var(--oterm-muted)]">
+            Grouped agents can read terminals in their own group and Ungrouped terminals. Ungrouped agents can only read Ungrouped terminals.
+            <strong class="font-medium text-amber-300">
+              Eligible ungrouped terminal screens are publicly readable by connected local agents
+            </strong>
+            when enabled. Place sensitive or SSH terminals in a group to isolate them.
+          </span>
+        </label>
+      </div>
+
+      <div
+        v-if="terminalMcpState === 'error'"
+        role="alert"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+      >
+        <span class="min-w-0 flex-1">
+          {{ terminalMcpError || "Terminal MCP failed to activate. Reads remain disabled." }}
+        </span>
+        <button
+          type="button"
+          class="shrink-0 rounded border border-red-400/40 px-2.5 py-1 text-[11px] font-medium text-red-200 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+          :disabled="terminalMcpBusy"
+          @click="onRetryTerminalMcp"
+        >
+          Retry
+        </button>
+      </div>
+      <TerminalMcpSetup />
     </div>
 
     <div class="space-y-4 rounded-lg border border-[var(--oterm-border)] bg-[var(--oterm-sidebar)] p-4">

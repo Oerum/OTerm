@@ -12,6 +12,7 @@ mod ssh_credentials;
 mod ssh_sftp;
 mod ssh_terminal;
 mod terminal;
+mod terminal_mcp;
 
 mod platform;
 
@@ -78,6 +79,10 @@ use terminal::commands::{
     terminal_write,
 };
 use terminal::manager::PtyManager;
+use terminal_mcp::{
+    terminal_mcp_codex_launch, terminal_mcp_epoch, terminal_mcp_helper_path,
+    terminal_mcp_invalidate, terminal_mcp_reply, terminal_mcp_set_enabled, TerminalMcp,
+};
 
 use std::sync::Arc;
 use tauri::{Manager, RunEvent};
@@ -139,6 +144,7 @@ pub fn run() {
         .plugin(prevent_default())
         .manage(launch_state)
         .manage(PtyManager::new())
+        .manage(TerminalMcp::default())
         .manage(SftpManager::new())
         .manage(SshTerminalManager::new())
         .manage(Arc::new(FsSearchState::new()))
@@ -165,8 +171,7 @@ pub fn run() {
                     eprintln!("oterm: toast branding init failed: {error}");
                 }
             }
-            #[cfg(not(windows))]
-            let _ = app;
+            let _ = app.state::<TerminalMcp>().start(app.handle().clone());
             tauri::async_runtime::spawn_blocking(|| {
                 if let Err(error) =
                     fs::cleanup_old_composer_attachments(fs::COMPOSER_ATTACHMENTS_MAX_AGE_DAYS)
@@ -175,6 +180,13 @@ pub fn run() {
                 }
             });
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
+                webview.state::<TerminalMcp>().reset();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             send_desktop_notification,
@@ -188,6 +200,12 @@ pub fn run() {
             terminal_kill_all,
             terminal_attach_output,
             terminal_query_active_agent,
+            terminal_mcp_codex_launch,
+            terminal_mcp_epoch,
+            terminal_mcp_helper_path,
+            terminal_mcp_invalidate,
+            terminal_mcp_reply,
+            terminal_mcp_set_enabled,
             fs_list_directory,
             fs_user_home,
             fs_read_file,
@@ -328,6 +346,9 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let RunEvent::Exit = event {
+                if let Some(mcp) = app_handle.try_state::<TerminalMcp>() {
+                    mcp.stop();
+                }
                 if let Some(pty) = app_handle.try_state::<PtyManager>() {
                     pty.kill_all();
                 }

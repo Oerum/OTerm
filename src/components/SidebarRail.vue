@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
-import { useTerminalTabDragReorder } from "../composables/useTerminalTabDragReorder";
+import {
+  encodeGroupSectionTarget,
+  GROUP_SECTION_ISOLATED_TOKEN,
+  GROUP_SECTION_UNGROUPED_TOKEN,
+  useTerminalTabDragReorder,
+  type DragGroupSectionTarget,
+} from "../composables/useTerminalTabDragReorder";
 import { getGitStatus } from "../lib/gitApi";
 import {
   buildFeatureEntries,
@@ -52,6 +58,7 @@ const props = defineProps<{
   };
   widthPx?: number;
   worktreeAvailable?: boolean;
+  mcpEnabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -136,6 +143,7 @@ const terminalEntries = computed(() => {
     props.activeTabId,
     props.activePaneId,
     gitByPane.value,
+    props.terminalGroups,
   );
   return applyGitOverride(entries);
 });
@@ -203,12 +211,18 @@ const collapsedRepoKeys = shallowRef<string[]>([]);
 /** Session-only worktree-cluster collapse; keyed by categoryScope::repoKey::worktreeKey. */
 const collapsedWorktreeKeys = shallowRef<string[]>([]);
 
-function categoryGroupId(category: TerminalSidebarCategory): string | null {
-  return category.kind === "group" ? category.groupId : null;
+function categorySectionTarget(category: TerminalSidebarCategory): DragGroupSectionTarget {
+  if (category.kind === "group") {
+    return { kind: "group", groupId: category.groupId };
+  }
+  if (category.kind === "isolated") {
+    return { kind: "isolated" };
+  }
+  return { kind: "ungrouped" };
 }
 
 function categoryScope(category: TerminalSidebarCategory): string {
-  return category.kind === "group" ? category.groupId : "ungrouped";
+  return encodeGroupSectionTarget(categorySectionTarget(category));
 }
 
 function repoCollapseKey(category: TerminalSidebarCategory, repoKey: string): string {
@@ -556,7 +570,9 @@ function cancelGroupRename() {
 }
 
 function getCategoryDropStyle(category: TerminalSidebarCategory) {
-  const isTarget = isGroupDropTarget(categoryGroupId(category));
+  const target = categorySectionTarget(category);
+  if (target.kind === "isolated") return undefined;
+  const isTarget = isGroupDropTarget(target);
   if (!isTarget) return undefined;
 
   const colorId = category.kind === "group" ? category.color : "none";
@@ -624,6 +640,7 @@ function sidebarEntryBind(entry: TerminalSidebarEntryModel) {
   return {
     entry,
     groups: props.terminalGroups,
+    mcpEnabled: props.mcpEnabled,
     menuOpen: openMenuEntryId.value === entry.entryId,
     renaming: renamingEntryId.value === entry.entryId,
     dragging: isDraggingTab(entry),
@@ -778,11 +795,11 @@ onBeforeUnmount(() => {
         No open terminals
       </p>
 
-      <template v-for="(category, categoryIndex) in nestedCategories" :key="`${category.kind}-${categoryIndex}`">
+      <template v-for="category in nestedCategories" :key="categoryScope(category)">
         <div
           class="rounded-lg border border-transparent transition-all duration-[120ms] group-category flex flex-col gap-1"
           :style="getCategoryDropStyle(category)"
-          :data-terminal-group-section="category.kind === 'group' ? category.groupId : 'ungrouped'"
+          :data-terminal-group-section="categoryScope(category)"
         >
            <TerminalGroupHeader
             v-if="category.kind === 'group'"
@@ -792,6 +809,7 @@ onBeforeUnmount(() => {
             :tab-count="category.tabCount"
             :collapsed="category.collapsed"
             :color="category.color"
+            :attention="category.attention"
             :renaming="renamingGroupId === category.groupId"
             :menu-open="openMenuGroupId === category.groupId"
             v-model:rename-value="renamingGroupDraft"
@@ -806,13 +824,38 @@ onBeforeUnmount(() => {
           />
 
           <div
+            v-else-if="category.kind === 'isolated'"
+            class="no-drag flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-left transition select-none mt-2.5"
+            :data-terminal-group-drop="GROUP_SECTION_ISOLATED_TOKEN"
+            :data-group-id="GROUP_SECTION_ISOLATED_TOKEN"
+          >
+            <span class="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--oterm-faint)]">
+              Isolated
+            </span>
+            <span
+              class="shrink-0 rounded border border-white/10 bg-white/[0.04] px-1 py-px text-[8px] font-medium uppercase tracking-wider text-[var(--oterm-muted)]"
+              title="Isolated from Terminal MCP — move explicitly to a group or Ungrouped to change visibility"
+            >
+              Isolated
+            </span>
+            <span class="shrink-0 font-mono text-[10px] text-[var(--oterm-faint)]">({{ category.tabCount }})</span>
+          </div>
+
+          <div
             v-else-if="category.showHeader"
             class="no-drag flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-left transition select-none mt-2.5"
-            data-terminal-group-drop="ungrouped"
-            data-group-id="ungrouped"
+            :data-terminal-group-drop="GROUP_SECTION_UNGROUPED_TOKEN"
+            :data-group-id="GROUP_SECTION_UNGROUPED_TOKEN"
           >
             <span class="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--oterm-faint)]">
               Ungrouped
+            </span>
+            <span
+              v-if="mcpEnabled"
+              class="shrink-0 rounded border border-amber-400/25 bg-amber-500/10 px-1 py-px text-[8px] font-medium uppercase tracking-wider text-amber-300"
+              title="Ungrouped screens are publicly readable by connected local agents"
+            >
+              Shared
             </span>
             <span class="shrink-0 font-mono text-[10px] text-[var(--oterm-faint)]">({{ category.tabCount }})</span>
           </div>

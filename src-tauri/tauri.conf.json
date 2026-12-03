@@ -39,6 +39,19 @@
         "installerHooks": "./windows/hooks.nsh"
       }
     },
+    "linux": {
+      "deb": {
+        "depends": [
+          "xdg-desktop-portal",
+          "xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde",
+          "zenity"
+        ]
+      },
+      "rpm": {
+        "depends": ["xdg-desktop-portal", "zenity"],
+        "recommends": ["xdg-desktop-portal-gtk"]
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

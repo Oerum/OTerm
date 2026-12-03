@@ -84,6 +84,12 @@ impl SshTerminalManager {
         self.session(session_id).await?.output.attach()
     }
 
+    pub(crate) async fn mcp_session_live(&self, id: &str) -> bool {
+        self.session(id)
+            .await
+            .is_ok_and(|session| !session.output.stopped())
+    }
+
     pub async fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
         let session = self.session(session_id).await?;
         let write_half = session.write_half.lock().await;

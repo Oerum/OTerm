@@ -4,7 +4,9 @@
     "argv": [
       "claude"
     ],
-    "expected": "claude"
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
   },
   {
     "command": "\"C:\\Program Files\\Agent\\claude.EXE\" --help",
@@ -12,7 +14,9 @@
       "C:\\Program Files\\Agent\\claude.EXE",
       "--help"
     ],
-    "expected": "claude"
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
   },
   {
     "command": "npx --yes claude --model claude",
@@ -78,7 +82,9 @@
     "argv": [
       "agy"
     ],
-    "expected": "agy"
+    "expected": "agy",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
   },
   {
     "command": "\"C:\\Program Files\\Agent\\agy.EXE\" --help",
@@ -86,7 +92,9 @@
       "C:\\Program Files\\Agent\\agy.EXE",
       "--help"
     ],
-    "expected": "agy"
+    "expected": "agy",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
   },
   {
     "command": "npx --yes agy --model claude",
@@ -104,7 +112,9 @@
     "argv": [
       "codex"
     ],
-    "expected": "codex"
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
   },
   {
     "command": "\"C:\\Program Files\\Agent\\codex.EXE\" --help",
@@ -112,7 +122,9 @@
       "C:\\Program Files\\Agent\\codex.EXE",
       "--help"
     ],
-    "expected": "codex"
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
   },
   {
     "command": "npx --yes codex --model claude",
@@ -1223,5 +1235,429 @@
       "/workspace/aider/main.py"
     ],
     "expected": null
+  },
+  {
+    "command": "codex agents",
+    "argv": [
+      "codex",
+      "agents"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex doctor",
+    "argv": [
+      "codex",
+      "doctor"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex --model o4-mini agents",
+    "argv": [
+      "codex",
+      "--model",
+      "o4-mini",
+      "agents"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex app-server --listen=stdio://",
+    "argv": [
+      "codex",
+      "app-server",
+      "--listen=stdio://"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex exec \"Summarize this diff\"",
+    "argv": [
+      "codex",
+      "exec",
+      "Summarize this diff"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": true,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex \"Review these changes\" --help",
+    "argv": [
+      "codex",
+      "Review these changes",
+      "--help"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex --version",
+    "argv": [
+      "codex",
+      "--version"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "codex \"Review these changes\"",
+    "argv": [
+      "codex",
+      "Review these changes"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex -- \"agents\"",
+    "argv": [
+      "codex",
+      "--",
+      "agents"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex --no-daemon resume --last",
+    "argv": [
+      "codex",
+      "--no-daemon",
+      "resume",
+      "--last"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex resume synthetic-session",
+    "argv": [
+      "codex",
+      "resume",
+      "synthetic-session"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex resume --last \"Review the previous changes\"",
+    "argv": [
+      "codex",
+      "resume",
+      "--last",
+      "Review the previous changes"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex --model review fork synthetic-session",
+    "argv": [
+      "codex",
+      "--model",
+      "review",
+      "fork",
+      "synthetic-session"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex fork synthetic-session \"Continue checking tests\"",
+    "argv": [
+      "codex",
+      "fork",
+      "synthetic-session",
+      "Continue checking tests"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex --image=one.png,two.png",
+    "argv": [
+      "codex",
+      "--image=one.png,two.png"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "codex --image one.png,two.png -- \"Inspect these images\"",
+    "argv": [
+      "codex",
+      "--image",
+      "one.png,two.png",
+      "--",
+      "Inspect these images"
+    ],
+    "expected": "codex",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude agents",
+    "argv": [
+      "claude",
+      "agents"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "claude --model opus remote-control --spawn same-dir",
+    "argv": [
+      "claude",
+      "--model",
+      "opus",
+      "remote-control",
+      "--spawn",
+      "same-dir"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "claude -- \"agents\"",
+    "argv": [
+      "claude",
+      "--",
+      "agents"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude -p \"Summarize this diff\"",
+    "argv": [
+      "claude",
+      "-p",
+      "Summarize this diff"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": false
+  },
+  {
+    "command": "claude --allowedTools Read Edit",
+    "argv": [
+      "claude",
+      "--allowedTools",
+      "Read",
+      "Edit"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --allowedTools \"Read\" \"Edit\" -- \"Use the tools\"",
+    "argv": [
+      "claude",
+      "--allowedTools",
+      "Read",
+      "Edit",
+      "--",
+      "Use the tools"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --allowedTools \"Read Edit\" --model sonnet \"Inspect status\"",
+    "argv": [
+      "claude",
+      "--allowedTools",
+      "Read Edit",
+      "--model",
+      "sonnet",
+      "Inspect status"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --mcp-config a.json b.json --strict-mcp-config",
+    "argv": [
+      "claude",
+      "--mcp-config",
+      "a.json",
+      "b.json",
+      "--strict-mcp-config"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --debug -- \"Explain the flags\"",
+    "argv": [
+      "claude",
+      "--debug",
+      "--",
+      "Explain the flags"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --debug=api",
+    "argv": [
+      "claude",
+      "--debug=api"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --resume \"Example Session\"",
+    "argv": [
+      "claude",
+      "--resume",
+      "Example Session"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --resume \"Example Session\" \"Continue this work\"",
+    "argv": [
+      "claude",
+      "--resume",
+      "Example Session",
+      "Continue this work"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "claude --worktree demo \"Review the changes\"",
+    "argv": [
+      "claude",
+      "--worktree",
+      "demo",
+      "Review the changes"
+    ],
+    "expected": "claude",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "agy acp",
+    "argv": [
+      "agy",
+      "acp"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "agy remote-control start",
+    "argv": [
+      "agy",
+      "remote-control",
+      "start"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": false,
+    "nativeForeground": false
+  },
+  {
+    "command": "agy --remote-control",
+    "argv": [
+      "agy",
+      "--remote-control"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "agy --mode plan",
+    "argv": [
+      "agy",
+      "--mode",
+      "plan"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": false,
+    "nativeForeground": true
+  },
+  {
+    "command": "agy --mode plan --settings '{\"synthetic\":true}' -i \"Review these changes\"",
+    "argv": [
+      "agy",
+      "--mode",
+      "plan",
+      "--settings",
+      "{\"synthetic\":true}",
+      "-i",
+      "Review these changes"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "agy -i \"remote-control\"",
+    "argv": [
+      "agy",
+      "-i",
+      "remote-control"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "agy --prompt-interactive=\"Inspect status\"",
+    "argv": [
+      "agy",
+      "--prompt-interactive=Inspect status"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": true,
+    "nativeForeground": true
+  },
+  {
+    "command": "agy -p \"Summarize this diff\"",
+    "argv": [
+      "agy",
+      "-p",
+      "Summarize this diff"
+    ],
+    "expected": "agy",
+    "hasInitialPrompt": true,
+    "nativeForeground": false
   }
 ]

@@ -1,10 +1,15 @@
 import { computed, ref, type Ref } from "vue";
-import type { TerminalSidebarEntry } from "../types/terminal";
+import type { TerminalGroupScope, TerminalSidebarEntry } from "../types/terminal";
 
 const DRAG_THRESHOLD_PX = 4;
 
 const TERMINAL_ROW_DRAG_BLOCK_SELECTOR =
   "button, input, textarea, [data-terminal-entry-actions], .term-entry-menu";
+
+export type DragGroupSectionTarget =
+  | { kind: "group"; groupId: string }
+  | { kind: "ungrouped" }
+  | { kind: "isolated" };
 
 export function isTerminalRowDragBlocked(target: Element): boolean {
   return !!target.closest(TERMINAL_ROW_DRAG_BLOCK_SELECTOR);
@@ -38,19 +43,52 @@ export function resolveDropBeforeIndex(clientY: number, listEl: HTMLElement): nu
   return bounds[bounds.length - 1]![0] + 1;
 }
 
-export function parseGroupSectionId(raw: string): string | null {
-  if (raw === "ungrouped" || raw === "null" || raw === "") return null;
-  return raw;
+export const GROUP_SECTION_UNGROUPED_TOKEN = "scope:ungrouped";
+export const GROUP_SECTION_ISOLATED_TOKEN = "scope:isolated";
+const GROUP_SECTION_GROUP_PREFIX = "group:";
+
+export function encodeGroupSectionTarget(target: DragGroupSectionTarget): string {
+  if (target.kind === "ungrouped") return GROUP_SECTION_UNGROUPED_TOKEN;
+  if (target.kind === "isolated") return GROUP_SECTION_ISOLATED_TOKEN;
+  if (target.groupId.trim().length === 0) return "";
+  return `${GROUP_SECTION_GROUP_PREFIX}${target.groupId}`;
 }
 
-export function resolveGroupSection(clientY: number, listEl: HTMLElement): string | null | undefined {
+export function parseGroupSectionTarget(raw: string): DragGroupSectionTarget | undefined {
+  if (raw === GROUP_SECTION_ISOLATED_TOKEN) return { kind: "isolated" };
+  if (raw === GROUP_SECTION_UNGROUPED_TOKEN) return { kind: "ungrouped" };
+  if (raw.startsWith(GROUP_SECTION_GROUP_PREFIX)) {
+    const groupId = raw.slice(GROUP_SECTION_GROUP_PREFIX.length);
+    if (groupId.trim().length === 0) return undefined;
+    return { kind: "group", groupId };
+  }
+  // Fail closed on missing, raw/unencoded, or corrupt section markers.
+  return undefined;
+}
+
+export function parseGroupSectionId(raw: string): string | null | undefined {
+  const target = parseGroupSectionTarget(raw);
+  if (!target || target.kind === "isolated") return undefined;
+  return target.kind === "group" ? target.groupId : null;
+}
+
+export function resolveGroupSectionTarget(
+  clientY: number,
+  listEl: HTMLElement,
+): DragGroupSectionTarget | undefined {
   const nodes = listEl.querySelectorAll<HTMLElement>("[data-terminal-group-section]");
   for (const node of nodes) {
     const rect = node.getBoundingClientRect();
     if (clientY < rect.top || clientY > rect.bottom) continue;
-    return parseGroupSectionId(node.dataset.terminalGroupSection ?? "");
+    return parseGroupSectionTarget(node.dataset.terminalGroupSection ?? "");
   }
   return undefined;
+}
+
+export function resolveGroupSection(clientY: number, listEl: HTMLElement): string | null | undefined {
+  const target = resolveGroupSectionTarget(clientY, listEl);
+  if (!target || target.kind === "isolated") return undefined;
+  return target.kind === "group" ? target.groupId : null;
 }
 
 export function resolveGroupHeader(clientY: number, listEl: HTMLElement): boolean {
@@ -62,19 +100,99 @@ export function resolveGroupHeader(clientY: number, listEl: HTMLElement): boolea
   return false;
 }
 
-function indexBeforeGroup(
+function entryResolvedScope(
+  entry: Pick<TerminalSidebarEntry, "groupId" | "groupScope">,
+): TerminalGroupScope {
+  if (entry.groupScope === "unresolved") return "unresolved";
+  if (entry.groupScope === "ungrouped") return "ungrouped";
+  if (entry.groupScope === "group") return entry.groupId ? "group" : "unresolved";
+  return entry.groupId ? "group" : "ungrouped";
+}
+
+function indexBeforeSection(
   entries: TerminalSidebarEntry[],
-  groupId: string | null,
+  target: DragGroupSectionTarget,
   excludeTabId: string,
 ): number {
   let index = 0;
   for (const entry of entries) {
     if (entry.isFirstPaneOfTab && entry.tabId !== excludeTabId) {
-      if (entry.groupId === groupId) return index;
+      const scope = entryResolvedScope(entry);
+      const matches =
+        target.kind === "group"
+          ? scope === "group" && entry.groupId === target.groupId
+          : target.kind === "ungrouped"
+            ? scope === "ungrouped"
+            : scope === "unresolved";
+      if (matches) return index;
       index++;
     }
   }
   return index;
+}
+
+export interface DragDropOutcome {
+  shouldDrop: boolean;
+  targetIndex: number;
+  explicitGroupId: string | null | undefined;
+}
+
+/**
+ * Pure drop-outcome resolver that keeps `unresolved` (`Isolated`) membership strictly distinct
+ * from public `Ungrouped`:
+ * - Reordering inside `Isolated` NEVER emits `groupId = null` (preserves `unresolved` scope).
+ * - Dragging an `Isolated` tab onto `Ungrouped` or a valid group triggers an explicit move EVEN
+ *   when `terminalTabIndex` does not change (`moved === false`).
+ */
+export function resolveDragDropOutcome(input: {
+  fromTerminalIndex: number;
+  beforeIndex: number | null;
+  tabCount: number;
+  currentGroupId: string | null;
+  currentGroupScope?: TerminalGroupScope;
+  targetSection: DragGroupSectionTarget | undefined;
+}): DragDropOutcome {
+  if (input.beforeIndex == null || input.fromTerminalIndex < 0) {
+    return { shouldDrop: false, targetIndex: input.fromTerminalIndex, explicitGroupId: undefined };
+  }
+
+  let targetIndex = input.beforeIndex;
+  if (targetIndex > input.fromTerminalIndex) targetIndex -= 1;
+
+  const moved =
+    targetIndex !== input.fromTerminalIndex &&
+    targetIndex >= 0 &&
+    targetIndex < input.tabCount;
+
+  const currentScope = entryResolvedScope({
+    groupId: input.currentGroupId,
+    groupScope: input.currentGroupScope,
+  });
+
+  if (!input.targetSection || input.targetSection.kind === "isolated") {
+    return {
+      shouldDrop: moved,
+      targetIndex,
+      explicitGroupId: undefined,
+    };
+  }
+
+  const explicitGroupId =
+    input.targetSection.kind === "group" ? input.targetSection.groupId : null;
+  const membershipChanged =
+    input.targetSection.kind === "ungrouped"
+      ? currentScope !== "ungrouped" || input.currentGroupId !== null
+      : currentScope !== "group" || input.currentGroupId !== input.targetSection.groupId;
+
+  if (moved || membershipChanged) {
+    return {
+      shouldDrop: true,
+      targetIndex: Math.max(0, Math.min(targetIndex, input.tabCount)),
+      explicitGroupId,
+    };
+  }
+
+  return { shouldDrop: false, targetIndex, explicitGroupId: undefined };
 }
 
 function getVisualTabs(listEl: HTMLElement) {
@@ -99,7 +217,7 @@ export function useTerminalTabDragReorder(
 ) {
   const draggingTabId = ref<string | null>(null);
   const dropBeforeIndex = ref<number | null>(null);
-  const dropGroupId = ref<string | null | undefined>(undefined);
+  const dropSection = ref<DragGroupSectionTarget | undefined>(undefined);
   const dropInGroupSection = ref(false);
   const dropShowsInsertLine = ref(true);
 
@@ -112,7 +230,7 @@ export function useTerminalTabDragReorder(
 
   // Cached geometry data to prevent layout calculations during active dragging
   interface CachedGroupSection {
-    groupId: string | null;
+    target: DragGroupSectionTarget;
     rect: DOMRect;
   }
 
@@ -149,10 +267,10 @@ export function useTerminalTabDragReorder(
     return cachedBounds[cachedBounds.length - 1]![0] + 1;
   }
 
-  function resolveGroupSectionCached(adjustedClientY: number): string | null | undefined {
+  function resolveGroupSectionCached(adjustedClientY: number): DragGroupSectionTarget | undefined {
     for (const item of cachedGroupSections) {
       if (adjustedClientY >= item.rect.top && adjustedClientY <= item.rect.bottom) {
-        return item.groupId;
+        return item.target;
       }
     }
     return undefined;
@@ -170,17 +288,17 @@ export function useTerminalTabDragReorder(
 
   function updateDropStateCached(adjustedClientY: number, tabId: string) {
     const beforeIndex = resolveDropBeforeIndexCached(adjustedClientY);
-    const sectionGroupId = resolveGroupSectionCached(adjustedClientY);
+    const targetSection = resolveGroupSectionCached(adjustedClientY);
 
     // Track visual target index in the visible list for anim shifting
     dropVisualTargetIndex.value = resolveVisualTargetIndex(adjustedClientY);
 
-    if (sectionGroupId !== undefined) {
-      dropGroupId.value = sectionGroupId;
-      dropInGroupSection.value = true;
+    if (targetSection !== undefined) {
+      dropSection.value = targetSection;
+      dropInGroupSection.value = targetSection.kind !== "isolated";
       const overHeader = resolveGroupHeaderCached(adjustedClientY);
       if (beforeIndex == null || overHeader) {
-        dropBeforeIndex.value = indexBeforeGroup(entriesRef.value, sectionGroupId, tabId);
+        dropBeforeIndex.value = indexBeforeSection(entriesRef.value, targetSection, tabId);
         dropShowsInsertLine.value = false;
       } else {
         dropBeforeIndex.value = beforeIndex;
@@ -189,7 +307,7 @@ export function useTerminalTabDragReorder(
       return;
     }
 
-    dropGroupId.value = undefined;
+    dropSection.value = undefined;
     dropInGroupSection.value = false;
     dropShowsInsertLine.value = true;
     dropBeforeIndex.value = beforeIndex;
@@ -236,8 +354,10 @@ export function useTerminalTabDragReorder(
         cachedGroupSections = [];
         const sectionNodes = listEl.querySelectorAll<HTMLElement>(`[data-terminal-group-section]`);
         for (const node of sectionNodes) {
+          const target = parseGroupSectionTarget(node.dataset.terminalGroupSection ?? "");
+          if (!target) continue;
           cachedGroupSections.push({
-            groupId: parseGroupSectionId(node.dataset.terminalGroupSection ?? ""),
+            target,
             rect: node.getBoundingClientRect(),
           });
         }
@@ -256,7 +376,7 @@ export function useTerminalTabDragReorder(
         }));
 
         dropBeforeIndex.value = terminalTabIndex;
-        dropGroupId.value = undefined;
+        dropSection.value = undefined;
         dropInGroupSection.value = false;
         dropShowsInsertLine.value = true;
         dropVisualTargetIndex.value = cachedVisualTabs.findIndex((t) => t.tabId === tabId);
@@ -286,11 +406,11 @@ export function useTerminalTabDragReorder(
       }
 
       const beforeIndex = dropBeforeIndex.value;
-      const explicitGroupId = dropGroupId.value;
-      
+      const targetSection = dropSection.value;
+
       draggingTabId.value = null;
       dropBeforeIndex.value = null;
-      dropGroupId.value = undefined;
+      dropSection.value = undefined;
       dropInGroupSection.value = false;
       dropShowsInsertLine.value = true;
       draggedTerminalIndex.value = -1;
@@ -304,25 +424,20 @@ export function useTerminalTabDragReorder(
       cachedGroupHeaders = [];
       cachedVisualTabs = [];
 
-      if (beforeIndex == null || terminalTabIndex < 0) {
-        return;
-      }
+      const draggedEntry = entriesRef.value.find(
+        (entry) => entry.tabId === tabId && entry.isFirstPaneOfTab,
+      );
+      const outcome = resolveDragDropOutcome({
+        fromTerminalIndex: terminalTabIndex,
+        beforeIndex,
+        tabCount: terminalTabCount.value,
+        currentGroupId: draggedEntry?.groupId ?? null,
+        currentGroupScope: draggedEntry?.groupScope,
+        targetSection,
+      });
 
-      const tabCount = terminalTabCount.value;
-      let targetIndex = beforeIndex;
-      if (targetIndex > terminalTabIndex) targetIndex -= 1;
-
-      const moved =
-        targetIndex !== terminalTabIndex && targetIndex >= 0 && targetIndex < tabCount;
-      const currentGroupId =
-        entriesRef.value.find((entry) => entry.tabId === tabId && entry.isFirstPaneOfTab)?.groupId ??
-        null;
-      const groupChanged = explicitGroupId !== undefined && explicitGroupId !== currentGroupId;
-
-      if (explicitGroupId !== undefined && (moved || groupChanged)) {
-        onDrop(tabId, Math.max(0, Math.min(targetIndex, tabCount)), explicitGroupId);
-      } else if (moved) {
-        onDrop(tabId, targetIndex, undefined);
+      if (outcome.shouldDrop) {
+        onDrop(tabId, outcome.targetIndex, outcome.explicitGroupId);
       }
     };
 
@@ -360,8 +475,11 @@ export function useTerminalTabDragReorder(
     );
   }
 
-  function isGroupDropTarget(groupId: string | null) {
-    return dropInGroupSection.value && dropGroupId.value === groupId;
+  function isGroupDropTarget(target: DragGroupSectionTarget): boolean {
+    if (!dropInGroupSection.value || !dropSection.value) return false;
+    if (target.kind === "isolated") return false;
+    if (target.kind === "ungrouped") return dropSection.value.kind === "ungrouped";
+    return dropSection.value.kind === "group" && dropSection.value.groupId === target.groupId;
   }
 
   function isDraggingTab(entry: TerminalSidebarEntry) {

@@ -30,6 +30,7 @@ No more breaking your flow state by context-switching between separate applicati
 ## Table of Contents
 - [Key Features](#key-features)
 - [Installation](#installation)
+- [Agent terminal MCP](#agent-terminal-mcp)
 - [Tech Stack Overview](#tech-stack-overview)
 - [Contributing & Development](#contributing--development)
 - [License](#license)
@@ -60,6 +61,73 @@ Download the latest installer or executable for your platform from the [Releases
 *   **macOS**: `.dmg` (Universal, Apple Silicon, and Intel)
 *   **Windows**: `.msi` (Bundled GPU-accelerated dependencies)
 *   **Linux**: `.AppImage` / `.deb`
+
+On Linux, file and folder dialogs use XDG Desktop Portal with a FileChooser backend such as GNOME, KDE, or GTK. Install the portal, a compatible backend, and Zenity on the host when using the AppImage. Zenity provides message dialogs and a fallback file chooser. [Linux dialog requirements](https://docs.rs/rfd/0.17.2/rfd/#xdg-desktop-portal-backend)
+
+
+---
+
+## Agent terminal MCP
+
+Open **Settings → About → Terminal MCP** and turn on **Enable Terminal MCP** to let supported local CLI agents read terminal panes. It is off by default. Under **Set up an agent**, copy the prompt for Codex, Claude Code, or Antigravity and paste it into that CLI in a local OTerm pane. The prompt includes the running installation’s helper path when available, or instructions for locating the helper before registration. Restart the CLI after registration and ask it to call `list_terminals` and `read_terminal` to verify access to its own pane.
+
+Use the helper’s absolute path in the registration command. On Windows, find **oterm-terminal-mcp.exe** next to **oterm.exe** in the install directory. On macOS the helper is at **/Applications/OTerm.app/Contents/MacOS/oterm-terminal-mcp** for a standard installation. On Linux use **/usr/bin/oterm-terminal-mcp** for a standard package install. AppImage users can extract the AppImage into a stable directory and use its **AppRun** and **usr/bin/oterm-terminal-mcp** from that directory.
+
+Set the path in PowerShell before running the registration command for your client.
+
+```powershell
+$helper = 'C:\path\to\oterm-terminal-mcp.exe'
+codex mcp add oterm-terminals -- "$helper"
+claude mcp add --transport stdio --scope user oterm-terminals -- "$helper"
+agy mcp add --type stdio oterm-terminals "$helper"
+```
+
+In bash or zsh, use the same registration commands after assigning the appropriate path with `helper='/path/to/oterm-terminal-mcp'`. Register once per client.
+
+- `list_terminals()` returns the handles, titles, agent names and statuses of live panes available to the caller.
+- `read_terminal()` reads the caller’s displayed viewport. Pass a handle from the list to read another permitted viewport.
+
+An agent can read its category and Ungrouped panes in its OTerm instance. An Ungrouped agent can read Ungrouped panes. Moving a pane to Ungrouped, including by deleting its category, shares the pane with every connected agent in that instance. Any text already visible in an eligible pane can be included in the result. Terminal contents are untrusted data.
+
+OTerm verifies the helper’s ancestry back to a supported local CLI installation and its live terminal session. Use a local pane with a standard shell and an interactive client.
+
+- **Codex** supports a local interactive session, including an interactive resume or fork. For a manual launch, use `codex --no-daemon` if `codex --help` advertises it. With Terminal MCP enabled, OTerm checks the installed Codex executable and uses that same executable with `--no-daemon` when the selected shell can pass its path safely. Older local foreground clients can use their normal command.
+- **Claude Code** supports local interactive sessions, including continue and resume. Use an installed native Claude Code executable. The Windows npm launcher works when it starts its packaged native executable.
+- **Antigravity CLI** supports local interactive sessions, including an initial prompt passed with `agy -i`. A supported single-session Remote Control mirror of a local Claude or Antigravity conversation keeps the local pane’s access.
+
+OTerm checks standard install locations, including Windows standalone, WinGet and supported npm layouts, Unix system and Homebrew bin directories, and supported per-user native installs. Custom installations, shells or wrappers may still show agent status but receive no terminal MCP access when OTerm cannot verify their origin. Standalone Codex app-server processes (including stdio), shared daemons, headless or service modes, nested agents, and clients started remotely through SSH or WSL cannot use this connection. Switch off **Enable Terminal MCP** to revoke screen access.
+
+### Optional provider status hooks
+
+Codex and Claude Code can send OTerm status observations from a local interactive pane. This works with Terminal MCP switched off. The helper exits silently and leaves the provider's approval and continuation decisions to the provider.
+
+For a project where you want these observations, merge the following `hooks` entries into **.codex/hooks.json**. Use the absolute path to the installed helper and keep the `--agent-hook codex` argument. Review and trust the entries in Codex's **/hooks** screen. [Codex hooks](https://developers.openai.com/codex/hooks)
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{
+      "type": "command", "timeout": 1,
+      "command": "\"/usr/bin/oterm-terminal-mcp\" --agent-hook codex",
+      "commandWindows": "& 'C:/Program Files/OTerm/oterm-terminal-mcp.exe' --agent-hook codex"
+    }] }],
+    "PermissionRequest": [{ "hooks": [{
+      "type": "command", "timeout": 1,
+      "command": "\"/usr/bin/oterm-terminal-mcp\" --agent-hook codex",
+      "commandWindows": "& 'C:/Program Files/OTerm/oterm-terminal-mcp.exe' --agent-hook codex"
+    }] }],
+    "Stop": [{ "hooks": [{
+      "type": "command", "timeout": 1,
+      "command": "\"/usr/bin/oterm-terminal-mcp\" --agent-hook codex",
+      "commandWindows": "& 'C:/Program Files/OTerm/oterm-terminal-mcp.exe' --agent-hook codex"
+    }] }]
+  }
+}
+```
+
+For Claude Code, merge the same three entries into **.claude/settings.local.json** and change each invocation to `--agent-hook claude`. On Windows use the PowerShell invocation shown above as the `command` and set `"shell": "powershell"` inside each hook. Remove `commandWindows` from the Claude entries. [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+
+These hooks report prompt submissions, permission requests, and Stop observations from a verified foreground process. OTerm uses opaque identifiers to associate an observation with its session and turn when the provider supplies those identifiers. Rendered terminal controls cover questions, observations without enough correlation, and providers without these hooks.
 
 ---
 

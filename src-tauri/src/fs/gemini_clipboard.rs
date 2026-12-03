@@ -218,24 +218,44 @@ mod tests {
     }
 
     #[test]
-    fn relative_path_handles_nested_windows_paths() {
-        let from = Path::new(r"C:\Users\Filip");
-        let to = Path::new(r"C:\Users\Filip\.gemini\tmp\filip\images\clipboard-1.png");
-        let relative = relative_path(from, to);
+    fn relative_path_handles_nested_paths() {
+        let (from, to, expected) = if cfg!(windows) {
+            (
+                r"C:\Users\Example",
+                r"C:\Users\Example\.gemini\tmp\example\images\clipboard-1.png",
+                r".gemini\tmp\example\images\clipboard-1.png",
+            )
+        } else {
+            (
+                "/home/example",
+                "/home/example/.gemini/tmp/example/images/clipboard-1.png",
+                ".gemini/tmp/example/images/clipboard-1.png",
+            )
+        };
         assert_eq!(
-            relative,
-            Path::new(r".gemini\tmp\filip\images\clipboard-1.png")
+            relative_path(Path::new(from), Path::new(to)),
+            Path::new(expected)
         );
     }
 
     #[test]
     fn relative_path_walks_up_when_needed() {
-        let from = Path::new(r"C:\Users\Filip\Desktop\oterm");
-        let to = Path::new(r"C:\Users\Filip\.gemini\tmp\oterm\images\clipboard-1.png");
-        let relative = relative_path(from, to);
+        let (from, to, expected) = if cfg!(windows) {
+            (
+                r"C:\Users\Example\Desktop\oterm",
+                r"C:\Users\Example\.gemini\tmp\oterm\images\clipboard-1.png",
+                r"..\..\.gemini\tmp\oterm\images\clipboard-1.png",
+            )
+        } else {
+            (
+                "/home/example/Desktop/oterm",
+                "/home/example/.gemini/tmp/oterm/images/clipboard-1.png",
+                "../../.gemini/tmp/oterm/images/clipboard-1.png",
+            )
+        };
         assert_eq!(
-            relative,
-            Path::new(r"..\..\.gemini\tmp\oterm\images\clipboard-1.png")
+            relative_path(Path::new(from), Path::new(to)),
+            Path::new(expected)
         );
     }
 }

@@ -1,6 +1,10 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { WorkspacePane } from "../types/terminal";
 import { getCliAgentDefinition, type CliAgentId } from "./terminalAgentMode";
+import type {
+  TerminalNotificationKind,
+  TerminalNotificationPayload,
+} from "./terminalNotification";
 
 export const APP_NOTIFICATION_TITLE = "OTerm";
 
@@ -9,27 +13,48 @@ export interface TerminalNotificationContent {
   body: string;
 }
 
-function notificationHeadline(
+function resolveNotificationAgentName(
   pane: Pick<WorkspacePane, "activeAgentId">,
   completedAgentId?: CliAgentId | null,
-): string {
+): string | null {
   const agentId = pane.activeAgentId ?? completedAgentId ?? null;
-  if (agentId) {
-    return `${getCliAgentDefinition(agentId).displayName} is ready`;
-  }
-  return "Terminal ready";
+  if (!agentId) return null;
+  return getCliAgentDefinition(agentId).displayName;
 }
 
-function notificationDetail(
-  pane: Pick<
-    WorkspacePane,
-    "customTitle" | "oscTitle" | "activeAgentId" | "cwd"
-  >,
+function notificationHeadline(
+  pane: Pick<WorkspacePane, "activeAgentId">,
+  kind: TerminalNotificationKind,
+  completedAgentId?: CliAgentId | null,
+): string {
+  const agentName = resolveNotificationAgentName(pane, completedAgentId);
+
+  switch (kind) {
+    case "needs_approval":
+      return agentName ? `${agentName} needs approval` : "Approval required";
+    case "needs_input":
+      return agentName ? `${agentName} needs input` : "Input required";
+    case "blocked":
+      return agentName ? `${agentName} is blocked` : "Terminal blocked";
+    case "done":
+      return agentName ? `${agentName} finished` : "Task finished";
+    case "explicit":
+      return agentName ? `${agentName} needs attention` : "Terminal notification";
+    case "ready":
+    case "output":
+    default:
+      return agentName ? `${agentName} is ready` : "Terminal ready";
+  }
+}
+
+/**
+ * Only include safe pane identification (explicit user tab title or workspace folder name).
+ * NEVER include oscTitle, prompt text, question content, command lines, or OSC bodies.
+ */
+function safeNotificationDetail(
+  pane: Pick<WorkspacePane, "customTitle" | "cwd">,
 ): string | null {
   if (pane.customTitle?.trim()) return pane.customTitle.trim();
-  if (pane.activeAgentId) {
-    if (pane.oscTitle?.trim()) return pane.oscTitle.trim();
-  }
   const cwd = pane.cwd;
   if (cwd && cwd !== "~") {
     const parts = cwd.replace(/\\/g, "/").split("/").filter(Boolean);
@@ -44,10 +69,22 @@ export function buildTerminalNotificationContent(
     "customTitle" | "oscTitle" | "activeAgentId" | "cwd" | "shellId"
   >,
   _shellLabel: string,
-  completedAgentId?: CliAgentId | null,
+  payloadOrCompletedAgent?: CliAgentId | TerminalNotificationPayload | null,
 ): TerminalNotificationContent {
-  const headline = notificationHeadline(pane, completedAgentId);
-  const detail = notificationDetail(pane);
+  const payload: TerminalNotificationPayload =
+    payloadOrCompletedAgent && typeof payloadOrCompletedAgent === "object"
+      ? payloadOrCompletedAgent
+      : {
+          kind: "ready",
+          completedAgentId: payloadOrCompletedAgent ?? null,
+        };
+
+  const headline = notificationHeadline(
+    pane,
+    payload.kind,
+    payload.completedAgentId,
+  );
+  const detail = safeNotificationDetail(pane);
   return {
     title: APP_NOTIFICATION_TITLE,
     body: detail ? `${headline} · ${detail}` : headline,

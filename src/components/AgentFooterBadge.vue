@@ -17,11 +17,13 @@ const props = withDefaults(
     size?: "sm" | "md";
     status?: AgentSemanticStatus | null;
     statusSeen?: boolean;
+    confirmedCompletion?: boolean;
   }>(),
   {
     size: "sm",
     status: null,
     statusSeen: true,
+    confirmedCompletion: false,
   },
 );
 
@@ -41,7 +43,11 @@ const whiteBgTile = computed(() => {
 
 const displayStatus = computed<AgentDisplayStatus | null>(() => {
   if (!props.status || props.status === "unknown") return null;
-  return displayAgentStatus(props.status, props.statusSeen);
+  return displayAgentStatus(
+    props.status,
+    props.statusSeen,
+    props.confirmedCompletion,
+  );
 });
 
 const dotClass = computed(() =>

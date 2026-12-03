@@ -1,11 +1,10 @@
-import type { IDisposable, Terminal } from "@xterm/xterm";
+import type { IDecoration, IDisposable, Terminal } from "@xterm/xterm";
 import type { TerminalTheme } from "../types/terminalTheme";
 import {
   commandColumnOnLine,
   commandInputStartColumn,
   extractInputAfterPrompt,
   inferLastCommandBlock,
-  mergeTerminalDraftSources,
   readTerminalCurrentInput,
 } from "./terminalCurrentInput";
 import { extractCwdFromPromptLine } from "./terminalPrompt";
@@ -37,6 +36,31 @@ export type TerminalBlockRendererOptions = {
   onBlockFinished?: (block: TerminalBlock) => void;
 };
 
+export const BLOCK_BODY_TOP_BLEED = 4;
+export const BLOCK_BODY_LEFT_INSET = 14;
+const ACTIVE_BLOCK_TINT = "rgba(255, 255, 255, 0.06)";
+
+interface TerminalBlockPaintSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly topBleed: boolean;
+  readonly element?: HTMLElement;
+  readonly kind: "success" | "failure" | "active";
+  readonly fallbackColor: string;
+}
+
+type RegisteredBody = {
+  readonly decoration: IDecoration;
+  readonly height: number;
+  readonly topBleed: boolean;
+};
+
+const blockPaintReaders = new WeakMap<object, (start: number, end: number) => TerminalBlockPaintSpan[]>();
+
+export function getBlockPaintReader(terminal: object) {
+  return blockPaintReaders.get(terminal);
+}
+
 export class TerminalBlockRenderer {
   private terminal: Terminal;
   private theme: TerminalTheme;
@@ -46,6 +70,7 @@ export class TerminalBlockRenderer {
   private blocks: TerminalBlock[] = [];
   private activeBlock: TerminalBlock | null = null;
   private decorations: DecorationEntry[] = [];
+  private readonly bodyDecorations = new Map<TerminalBlock | null, RegisteredBody>();
   private alternateBufferActive = false;
   private pendingCommand = "";
   private pendingDraft = "";
@@ -130,6 +155,7 @@ export class TerminalBlockRenderer {
   }
 
   register(): void {
+    blockPaintReaders.set(this.terminal, this.readBlockPaintSpans.bind(this));
     this.disposables.push(
       this.terminal.parser.registerOscHandler(133, (data) => {
         this.handleOsc133(data);
@@ -209,6 +235,7 @@ export class TerminalBlockRenderer {
   }
 
   dispose(): void {
+    blockPaintReaders.delete(this.terminal);
     window.clearTimeout(this.refreshTimer);
     this.clearDecorations();
     for (const disposable of this.disposables) disposable.dispose();
@@ -512,9 +539,61 @@ export class TerminalBlockRenderer {
     return line.translateToString(false).includes(command);
   }
 
+  private readBlockPaintSpans(start: number, captureEnd: number): TerminalBlockPaintSpan[] {
+    if (!this.enabled || this.alternateBufferActive) return [];
+    const end = start + this.terminal.rows;
+    const spans: TerminalBlockPaintSpan[] = [];
+    const add = (block: TerminalBlock | null, from: number, to: number, topBleed: boolean, element?: HTMLElement) => {
+      const kind = block?.status === "failure" ? "failure" : block ? "success" : "active";
+      const fallbackColor = kind === "active" ? ACTIVE_BLOCK_TINT : this.theme.blocks[
+        kind === "failure" ? "failureBackground" : "successBackground"
+      ];
+      spans.push({ start: from, end: to, topBleed, element, kind, fallbackColor });
+    };
+    for (const [block, { decoration, height, topBleed }] of this.bodyDecorations) {
+      const { marker, element } = decoration;
+      if (decoration.isDisposed || marker.isDisposed || !element?.isConnected) continue;
+      if (marker.line >= start && marker.line < end) {
+        add(block, marker.line, marker.line + height, topBleed, element);
+      }
+    }
+
+    const hasCurrentBody = (block: TerminalBlock | null, from: number, to: number) => {
+      const record = this.bodyDecorations.get(block);
+      if (!record) return false;
+      const { decoration, height } = record;
+      if (decoration.isDisposed || decoration.marker.isDisposed) return true;
+      return decoration.element?.isConnected && decoration.marker.line === from && from + height === to;
+    };
+    for (const block of this.blocks) {
+      const span = block.status === "running" ? null : blockLineSpan(block);
+      if (!span || span.end < start || span.start >= end) continue;
+      const from = Math.max(start, span.start);
+      const to = Math.min(end, span.end + 1);
+      if (!hasCurrentBody(block, from, to)) add(block, from, to, span.start === from);
+    }
+
+    const line = this.currentBufferLine();
+    if (line < start || line >= end || hasCurrentBody(null, line, line + 1)) return spans;
+    if (line >= captureEnd) {
+      if (line === captureEnd && this.pendingDraft.trim() && !this.usesShellNativeCommandColors()) {
+        add(null, line, line + 1, true);
+      }
+      return spans;
+    }
+    const draft = this.readActiveCommandRow(line);
+    // Following row metadata is safe to inspect even when the row is beyond the requested
+    // viewport. Its existence alone cannot establish wrapped editor input or a pending mask.
+    if (draft && (draft.input || draft.wrapped || this.terminal.buffer.active.getLine(line + 1)?.isWrapped)) {
+      add(null, line, line + 1, true);
+    }
+    return spans;
+  }
+
   private clearDecorations(): void {
     for (const entry of this.decorations) entry.dispose();
     this.decorations = [];
+    this.bodyDecorations.clear();
   }
 
   private refreshDecorations(): void {
@@ -569,10 +648,6 @@ export class TerminalBlockRenderer {
     }
   }
 
-  private blockEdgeInsetPx(): number {
-    return 14;
-  }
-
   private blockInsetCols(): number {
     return 0;
   }
@@ -604,6 +679,8 @@ export class TerminalBlockRenderer {
       return;
     }
 
+    const topBleed = visibleStart === startLine;
+    this.bodyDecorations.set(block, { decoration, height, topBleed });
     const selected = this.selectedBlockId === block.id;
     const renderDisposable = decoration.onRender((element) => {
       element.classList.add("terminal-block-body");
@@ -615,7 +692,7 @@ export class TerminalBlockRenderer {
       element.style.outline = selected ? "1px solid var(--oterm-accent)" : "";
       element.style.outlineOffset = selected ? "-1px" : "";
 
-      const isTopCutOff = visibleStart > startLine;
+      const isTopCutOff = !topBleed;
       const isBottomCutOff = visibleEnd < endLine;
 
       element.style.borderTopLeftRadius = isTopCutOff ? "0" : "8px";
@@ -623,8 +700,8 @@ export class TerminalBlockRenderer {
       element.style.borderBottomLeftRadius = isBottomCutOff ? "0" : "8px";
       element.style.borderBottomRightRadius = isBottomCutOff ? "0" : "8px";
 
-      const edgeInset = this.blockEdgeInsetPx();
-      const marginTopPx = isTopCutOff ? 0 : -4;
+      const edgeInset = BLOCK_BODY_LEFT_INSET;
+      const marginTopPx = topBleed ? -BLOCK_BODY_TOP_BLEED : 0;
       const marginBottomPx = isBottomCutOff ? 0 : 3;
       const cellHeight = metrics.height;
       const totalHeightPx = height * cellHeight;
@@ -679,29 +756,30 @@ export class TerminalBlockRenderer {
     }
   }
 
-  private renderActiveInputDecorations(metrics: { width: number; height: number }): void {
-    if (this.usesShellNativeCommandColors()) return;
-
-    const buffer = this.terminal.buffer.active;
-    const cursorLine = buffer.baseY + buffer.cursorY;
-    const bufferLine = buffer.getLine(cursorLine);
-    if (!bufferLine) return;
-
+  private readActiveCommandRow(cursorLine: number) {
+    if (this.usesShellNativeCommandColors()) return null;
+    const bufferLine = this.terminal.buffer.active.getLine(cursorLine);
+    if (!bufferLine) return null;
     const lineText = bufferLine.translateToString(false);
-    const draft = this.pendingDraft.trim();
-    const fromLine = extractInputAfterPrompt(lineText).trim();
-    const fromBuffer = readTerminalCurrentInput(this.terminal).trim();
-    const input = draft || mergeTerminalDraftSources(fromLine || fromBuffer, draft).trim();
+    const commandIndex = commandInputStartColumn(lineText);
+    if (commandIndex === null) return null;
+
+    return {
+      input: this.pendingDraft.trim() || extractInputAfterPrompt(lineText).trim(),
+      commandIndex,
+      wrapped: bufferLine.isWrapped,
+    };
+  }
+
+  private renderActiveInputDecorations(metrics: { width: number; height: number }): void {
+    const cursorLine = this.currentBufferLine();
+    const draft = this.readActiveCommandRow(cursorLine);
+    if (!draft) return;
+    const input = draft.input || readTerminalCurrentInput(this.terminal).trim();
     if (!input) return;
-
-    const promptStart = commandInputStartColumn(lineText);
-    if (promptStart === null) return;
-
-    // ponytail: always anchor live tokens at the prompt — buffer echo can lag draft by chars
-    const commandIndex = promptStart;
-
+    // Anchor live tokens at the prompt even when the buffer echo lags the draft.
     this.renderActiveInputLineBody(cursorLine, metrics);
-    this.renderCommandTokenSpans(cursorLine, commandIndex, input, metrics, (kind) =>
+    this.renderCommandTokenSpans(cursorLine, draft.commandIndex, input, metrics, (kind) =>
       resolveLiveInputTokenColor(kind, this.theme),
     );
   }
@@ -724,6 +802,7 @@ export class TerminalBlockRenderer {
       return;
     }
 
+    this.bodyDecorations.set(null, { decoration, height: 1, topBleed: true });
     const renderDisposable = decoration.onRender((element) => {
       element.classList.add(
         "terminal-block-body",
@@ -733,15 +812,15 @@ export class TerminalBlockRenderer {
       element.style.pointerEvents = "none";
       element.style.boxSizing = "border-box";
       element.style.borderRadius = "8px";
-      const edgeInset = this.blockEdgeInsetPx();
-      const marginTopPx = -4;
+      const edgeInset = BLOCK_BODY_LEFT_INSET;
+      const marginTopPx = -BLOCK_BODY_TOP_BLEED;
       const marginBottomPx = 3;
       element.style.height = `${1 * metrics.height - (marginTopPx + marginBottomPx)}px`;
       element.style.margin = `${marginTopPx}px 10px ${marginBottomPx}px 0`;
       element.style.marginLeft = `-${edgeInset}px`;
       element.style.width = `calc(100% + ${edgeInset}px)`;
       element.style.overflow = "visible";
-      element.style.backgroundColor = this.theme.blocks.successBackground;
+      element.style.backgroundColor = ACTIVE_BLOCK_TINT;
     });
 
     this.decorations.push({

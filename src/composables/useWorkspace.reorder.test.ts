@@ -121,4 +121,37 @@ describe("terminal groups", () => {
     ws.reorderTerminalTab(t2.id, 0);
     expect(terminalTabIds(ws)).toEqual([t2.id, t1.id, ws.tabs.value.filter(isTerminalTab)[2]!.id]);
   });
+
+  it("preserves group identity across horizontal and vertical splits and fails closed on unknown group assignment", () => {
+    const ws = setup();
+    const group = ws.createGroup("Backend");
+    const t1 = ws.createTab("cmd", "C:\\one", group.id, "group");
+    expect(t1.groupId).toBe(group.id);
+    expect(t1.groupScope).toBe("group");
+
+    ws.splitActiveTabHorizontal("cmd");
+    expect(ws.activeTerminalTab.value?.groupId).toBe(group.id);
+    expect(ws.activeTerminalTab.value?.groupScope).toBe("group");
+
+    ws.splitActiveTabVertical("cmd");
+    expect(ws.activeTerminalTab.value?.groupId).toBe(group.id);
+    expect(ws.activeTerminalTab.value?.groupScope).toBe("group");
+
+    // Assigning a nonexistent group id rejects the invalid move and preserves existing valid group
+    ws.setTabGroup(t1.id, "nonexistent-group");
+    const preserved = ws.tabs.value.find((tab) => tab.id === t1.id);
+    expect(isTerminalTab(preserved!) && preserved.groupId).toBe(group.id);
+    expect(isTerminalTab(preserved!) && preserved.groupScope).toBe("group");
+
+    // Creating a tab with an unknown group id fails closed to unresolved (never public ungrouped)
+    const dangling = ws.createTab("cmd", "C:\\two", "nonexistent-group", "group");
+    expect(dangling.groupId).toBeNull();
+    expect(dangling.groupScope).toBe("unresolved");
+
+    // Explicit user move to Ungrouped (null) sets public ungrouped deliberately
+    ws.moveTabToGroup(dangling.id, null);
+    const moved = ws.tabs.value.find((tab) => tab.id === dangling.id);
+    expect(isTerminalTab(moved!) && moved.groupId).toBeNull();
+    expect(isTerminalTab(moved!) && moved.groupScope).toBe("ungrouped");
+  });
 });

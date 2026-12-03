@@ -47,6 +47,7 @@ const props = defineProps<{
   cwd?: string;
   hideCloseButton?: boolean;
   transparent?: boolean;
+  submitHandler?: (text: string) => Promise<void>;
 }>();
 
 const emit = defineEmits<{
@@ -325,7 +326,9 @@ async function submitDraft() {
 
   saved.sending = true;
   try {
-    if (props.agentId) {
+    if (props.submitHandler) {
+      await props.submitHandler(text);
+    } else if (props.agentId) {
       await submitAgentComposerText(props.sessionId, props.agentId, text, writeTerminal);
     } else {
       await submitTerminalComposerText(props.sessionId, text, writeTerminal);

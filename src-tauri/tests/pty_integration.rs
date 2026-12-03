@@ -1,119 +1,188 @@
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize, SlavePty};
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::{ErrorKind, Read, Write};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-type PtyTuple = (
-    Box<dyn MasterPty + Send>,
-    Box<dyn SlavePty + Send>,
-    Box<dyn portable_pty::Child + Send + Sync>,
-);
+const MARKER: &str = "oterm-pty-command-executed";
+const TIMEOUT: Duration = Duration::from_secs(10);
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const CURSOR_POSITION: &[u8] = b"\x1b[1;1R";
 
-fn open_pty_shell(program: &str, args: &[&str]) -> Option<PtyTuple> {
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .expect("openpty");
+type Writer = Mutex<Box<dyn Write + Send>>;
 
-    let mut cmd = CommandBuilder::new(program);
-    for arg in args {
-        cmd.arg(*arg);
+struct PtyShell {
+    child: Box<dyn Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Arc<Writer>>,
+    output: Arc<Mutex<Vec<u8>>>,
+    pump: Option<JoinHandle<()>>,
+    marker_command: &'static [u8],
+}
+
+impl PtyShell {
+    fn open(program: &str, args: &[&str], marker_command: &'static [u8]) -> Option<Self> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().expect("writer")));
+        let reader = pair.master.try_clone_reader().expect("reader");
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        cmd.env_remove("ENV");
+        // Keep the marker out of the command so input echo cannot satisfy the assertion.
+        cmd.env("OTERM_PTY_MARKER", MARKER);
+        let child = pair.slave.spawn_command(cmd).ok()?;
+        drop(pair.slave);
+
+        let mut shell = Self {
+            child,
+            master: Some(pair.master),
+            writer: Some(writer),
+            output: Arc::default(),
+            pump: None,
+            marker_command,
+        };
+        let output = Arc::clone(&shell.output);
+        let writer = Arc::downgrade(shell.writer.as_ref().unwrap());
+        shell.pump = Some(
+            thread::Builder::new()
+                .spawn(move || pump_output(reader, writer, output))
+                .expect("start PTY read pump"),
+        );
+        Some(shell)
     }
 
-    let child = pair.slave.spawn_command(cmd).ok()?;
-    Some((pair.master, pair.slave, child))
+    fn send(&self, command: &[u8]) {
+        let mut writer = self.writer.as_ref().unwrap().lock().unwrap();
+        writer.write_all(command).expect("write PTY command");
+        writer.flush().expect("flush PTY command");
+    }
 }
 
-fn open_pwsh_pty() -> Option<PtyTuple> {
-    open_pty_shell("pwsh", &["-NoLogo", "-NoProfile"])
+impl Drop for PtyShell {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        drop(self.writer.take());
+        drop(self.master.take());
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
 }
 
-fn open_cmd_pty() -> Option<PtyTuple> {
-    open_pty_shell("cmd", &["/Q", "/K"])
+fn open_test_shell() -> PtyShell {
+    PtyShell::open(
+        "pwsh",
+        &["-NoLogo", "-NoProfile"],
+        b"Write-Output $env:OTERM_PTY_MARKER\r",
+    )
+    .or_else(|| {
+        #[cfg(windows)]
+        return PtyShell::open("cmd.exe", &["/D", "/Q", "/K"], b"echo %OTERM_PTY_MARKER%\r");
+        #[cfg(unix)]
+        return PtyShell::open(
+            "/bin/sh",
+            &["-i"],
+            b"printf '%s\\n' \"$OTERM_PTY_MARKER\"\r",
+        );
+    })
+    .expect("an interactive shell must be available for PTY integration tests")
+}
+
+fn cursor_queries(bytes: &[u8], matched: &mut usize) -> usize {
+    let mut count = 0;
+    for &byte in bytes {
+        if byte == CURSOR_QUERY[*matched] {
+            *matched += 1;
+            if *matched == CURSOR_QUERY.len() {
+                count += 1;
+                *matched = 0;
+            }
+        } else {
+            *matched = usize::from(byte == CURSOR_QUERY[0]);
+        }
+    }
+    count
+}
+
+fn pump_output(mut reader: impl Read, writer: Weak<Writer>, output: Arc<Mutex<Vec<u8>>>) {
+    let mut matched = 0;
+    let mut buffer = [0; 4096];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let bytes = &buffer[..count];
+        for _ in 0..cursor_queries(bytes, &mut matched) {
+            if let Some(writer) = writer.upgrade() {
+                if let Ok(mut writer) = writer.lock() {
+                    // ConPTY waits for the terminal's answer before releasing shell output.
+                    let _ = writer
+                        .write_all(CURSOR_POSITION)
+                        .and_then(|()| writer.flush());
+                }
+            }
+        }
+        output.lock().unwrap().extend_from_slice(bytes);
+    }
+}
+
+#[test]
+fn cursor_position_requests_can_span_reads() {
+    let mut matched = 0;
+    assert_eq!(cursor_queries(b"text\x1b", &mut matched), 0);
+    assert_eq!(cursor_queries(b"[6", &mut matched), 0);
+    assert_eq!(cursor_queries(b"n\x1b[5n\x1b[6n", &mut matched), 2);
 }
 
 #[test]
 fn shell_exits_on_exit_command() {
-    let (master, _slave, mut child) = open_pwsh_pty()
-        .or_else(open_cmd_pty)
-        .expect("pwsh or cmd must be available for PTY integration tests");
-    let mut writer = master.take_writer().expect("writer");
-    let mut reader = master.try_clone_reader().expect("reader");
-
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-        }
-    });
-
-    std::thread::sleep(Duration::from_millis(750));
-    writer.write_all(b"exit\r\n").expect("write exit");
-    writer.flush().expect("flush");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut shell = open_test_shell();
+    shell.send(b"exit\r");
+    let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
+        if let Some(status) = shell.child.try_wait().expect("poll shell") {
+            assert!(status.success(), "shell exit command failed: {status}");
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
-
     panic!("shell did not exit after exit command within timeout");
 }
 
 #[test]
 fn pwsh_reads_and_writes_in_pty() {
-    let (master, _slave, _child) = open_pwsh_pty()
-        .or_else(open_cmd_pty)
-        .expect("pwsh or cmd must be available for PTY integration tests");
-    let mut writer = master.take_writer().expect("writer");
-    let mut reader = master.try_clone_reader().expect("reader");
-
-    let output_buffer = Arc::new(Mutex::new(String::new()));
-    let output_clone = Arc::clone(&output_buffer);
-
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 4096];
-        while let Ok(count) = reader.read(&mut buffer) {
-            if count == 0 {
-                break;
-            }
-            let text = String::from_utf8_lossy(&buffer[..count]);
-            if let Ok(mut lock) = output_clone.lock() {
-                lock.push_str(&text);
-            }
-        }
-    });
-
-    std::thread::sleep(Duration::from_millis(750));
-    writer
-        .write_all(b"echo oterm-pty-test\r\n")
-        .expect("write command");
-    writer.flush().expect("flush");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-
+    let shell = open_test_shell();
+    shell.send(shell.marker_command);
+    let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
-        if let Ok(lock) = output_buffer.lock() {
-            if lock.contains("oterm-pty-test") {
-                return;
-            }
+        if shell
+            .output
+            .lock()
+            .unwrap()
+            .windows(MARKER.len())
+            .any(|bytes| bytes == MARKER.as_bytes())
+        {
+            return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
-
-    let collected = output_buffer.lock().unwrap().clone();
+    let collected = shell.output.lock().unwrap();
     panic!(
-        "expected echo output in PTY, got {} bytes: {:?}",
+        "expected executed command output in PTY, got {} bytes: {:?}",
         collected.len(),
-        collected.chars().take(400).collect::<String>()
+        String::from_utf8_lossy(&collected[..collected.len().min(400)])
     );
 }

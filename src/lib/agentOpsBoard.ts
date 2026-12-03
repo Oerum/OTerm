@@ -1,5 +1,8 @@
 import {
+  agentStatusEffectiveReason,
+  agentStatusPriority,
   displayAgentStatus,
+  isActionableAgentStatus,
   type AgentDisplayStatus,
 } from "./agentStatus";
 import type { CliAgentId } from "./terminalAgentMode";
@@ -13,24 +16,10 @@ export type AgentOpsRow = {
   agentId: CliAgentId;
   title: string;
   status: AgentDisplayStatus;
+  reason: string | null;
   needsAttention: boolean;
   cwd: string | null;
 };
-
-function statusRank(status: AgentDisplayStatus): number {
-  switch (status) {
-    case "blocked":
-      return 0;
-    case "working":
-      return 1;
-    case "done":
-      return 2;
-    case "idle":
-      return 3;
-    default:
-      return 4;
-  }
-}
 
 export function buildAgentOpsRows(tabs: WorkspaceTab[]): AgentOpsRow[] {
   const rows: AgentOpsRow[] = [];
@@ -38,7 +27,11 @@ export function buildAgentOpsRows(tabs: WorkspaceTab[]): AgentOpsRow[] {
     if (!isTerminalTab(tab)) continue;
     for (const pane of tab.panes) {
       if (!pane.activeAgentId) continue;
-      const status = displayAgentStatus(pane.agentStatus, pane.agentStatusSeen);
+      const status = displayAgentStatus(
+        pane.agentStatus,
+        pane.agentStatusSeen,
+        Boolean(pane.agentStatusConfirmedCompletion),
+      );
       const title =
         pane.customTitle?.trim() ||
         pane.oscTitle?.trim() ||
@@ -49,14 +42,15 @@ export function buildAgentOpsRows(tabs: WorkspaceTab[]): AgentOpsRow[] {
         agentId: pane.activeAgentId,
         title,
         status,
-        needsAttention: status === "blocked",
+        reason: agentStatusEffectiveReason(status, pane.agentStatusReason),
+        needsAttention: isActionableAgentStatus(status),
         cwd: pane.cwd ?? null,
       });
     }
   }
   rows.sort((a, b) => {
     if (a.needsAttention !== b.needsAttention) return a.needsAttention ? -1 : 1;
-    const rank = statusRank(a.status) - statusRank(b.status);
+    const rank = agentStatusPriority(a.status) - agentStatusPriority(b.status);
     if (rank !== 0) return rank;
     return a.title.localeCompare(b.title);
   });

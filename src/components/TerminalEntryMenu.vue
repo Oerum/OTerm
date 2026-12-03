@@ -9,6 +9,7 @@ const props = defineProps<{
   open: boolean;
   openUpward?: boolean;
   groups?: TerminalTabGroup[];
+  mcpEnabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -75,9 +76,15 @@ const items = computed<MenuItem[]>(() => [
 ]);
 
 const groupMoveItems = computed(() => {
-  const items: { groupId: string | null; label: string }[] = [];
-  if (props.entry.groupId) {
-    items.push({ groupId: null, label: "Move to Ungrouped" });
+  const items: { groupId: string | null; label: string; title?: string }[] = [];
+  if (props.entry.groupId || props.entry.groupScope === "unresolved") {
+    items.push({
+      groupId: null,
+      label: "Move to Ungrouped",
+      title: props.mcpEnabled
+        ? "No group — readable by connected local agents"
+        : "Remove from group",
+    });
   }
   for (const group of props.groups ?? []) {
     if (group.id === props.entry.groupId) continue;
@@ -150,10 +157,11 @@ useMenuKeyboardNav({
       <div role="separator" class="my-0.5 border-t border-[var(--oterm-border)]" />
       <button
         v-for="item in groupMoveItems"
-        :key="item.groupId ?? 'ungrouped'"
+        :key="item.groupId === null ? 'scope:ungrouped' : `group:${item.groupId}`"
         type="button"
         role="menuitem"
         data-menu-item="true"
+        :title="item.title"
         class="flex w-full px-2 py-1 text-left text-[0.75rem] leading-[1.2] text-[var(--oterm-text)] transition hover:bg-white/[0.06] focus:bg-white/[0.06] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--oterm-accent)] focus-visible:ring-inset"
         @click="emit('moveToGroup', item.groupId)"
       >

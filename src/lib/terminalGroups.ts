@@ -1,5 +1,6 @@
 import type { TerminalTabGroup, WorkspaceTerminalTab } from "../types/terminal";
 import { isTerminalTab, type WorkspaceTab } from "../types/terminal";
+import { collectUnambiguousGroupIds, resolveTabGroupScope } from "./terminalGroupScope";
 
 export function sortGroups(groups: TerminalTabGroup[]): TerminalTabGroup[] {
   return [...groups].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
@@ -8,12 +9,47 @@ export function sortGroups(groups: TerminalTabGroup[]): TerminalTabGroup[] {
 export function tabsInGroup(
   terminalTabs: WorkspaceTerminalTab[],
   groupId: string | null,
+  groups?: readonly Pick<TerminalTabGroup, "id">[],
 ): WorkspaceTerminalTab[] {
-  return terminalTabs.filter((tab) => tab.groupId === groupId);
+  if (groups) {
+    const { validIds } = collectUnambiguousGroupIds(groups);
+    return terminalTabs.filter((tab) => {
+      const scope = resolveTabGroupScope(tab, validIds);
+      if (groupId === null) return scope.kind === "ungrouped";
+      return scope.kind === "group" && scope.groupId === groupId;
+    });
+  }
+  if (groupId === null) {
+    return terminalTabs.filter(
+      (tab) =>
+        tab.groupId === null &&
+        tab.groupScope !== "unresolved" &&
+        tab.groupScope !== "group",
+    );
+  }
+  return terminalTabs.filter(
+    (tab) =>
+      tab.groupId === groupId &&
+      tab.groupScope !== "unresolved" &&
+      tab.groupScope !== "ungrouped",
+  );
 }
 
-export function ungroupedTabs(terminalTabs: WorkspaceTerminalTab[]): WorkspaceTerminalTab[] {
-  return tabsInGroup(terminalTabs, null);
+export function ungroupedTabs(
+  terminalTabs: WorkspaceTerminalTab[],
+  groups?: readonly Pick<TerminalTabGroup, "id">[],
+): WorkspaceTerminalTab[] {
+  return tabsInGroup(terminalTabs, null, groups);
+}
+
+export function isolatedTabs(
+  terminalTabs: WorkspaceTerminalTab[],
+  groups: readonly Pick<TerminalTabGroup, "id">[],
+): WorkspaceTerminalTab[] {
+  const { validIds } = collectUnambiguousGroupIds(groups);
+  return terminalTabs.filter(
+    (tab) => resolveTabGroupScope(tab, validIds).kind === "unresolved",
+  );
 }
 
 export function nextGroupOrder(groups: TerminalTabGroup[]): number {

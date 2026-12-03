@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   findNextCyclableTabId,
+  isolatedTabs,
   isWorkspaceTabCyclable,
   nextGroupOrder,
   sortGroups,
@@ -46,10 +47,22 @@ describe("terminalGroups", () => {
     expect(sortGroups(groups).map((group) => group.id)).toEqual(["a", "b", "c"]);
   });
 
-  it("filters tabs by group while preserving flat order", () => {
-    const tabs = [tab("1", "g1"), tab("2", null), tab("3", "g1"), tab("4", "g2")];
-    expect(tabsInGroup(tabs, "g1").map((item) => item.id)).toEqual(["1", "3"]);
-    expect(ungroupedTabs(tabs).map((item) => item.id)).toEqual(["2"]);
+  it("filters tabs by group while excluding unresolved, dangling, and duplicate-group tabs from Ungrouped (R1-14)", () => {
+    const groups: TerminalTabGroup[] = [
+      { id: "g1", name: "Work", order: 0, color: "none" },
+      { id: "dup", name: "Dup A", order: 1, color: "none" },
+      { id: "dup", name: "Dup B", order: 2, color: "none" },
+    ];
+    const unresolved = { ...tab("5", null), groupScope: "unresolved" as const };
+    const dangling = tab("6", "missing-group");
+    const dupTab = tab("7", "dup");
+    const tabs = [tab("1", "g1"), tab("2", null), tab("3", "g1"), tab("4", "g2"), unresolved, dangling, dupTab];
+
+    expect(tabsInGroup(tabs, "g1", groups).map((item) => item.id)).toEqual(["1", "3"]);
+    expect(ungroupedTabs(tabs, groups).map((item) => item.id)).toEqual(["2"]);
+    expect(isolatedTabs(tabs, groups).map((item) => item.id)).toEqual(["4", "5", "6", "7"]);
+    // Without groups context, explicit unresolved scope is still never treated as ungrouped
+    expect(ungroupedTabs([tab("2", null), unresolved]).map((item) => item.id)).toEqual(["2"]);
   });
 
   it("computes next group order", () => {

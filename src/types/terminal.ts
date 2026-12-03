@@ -37,7 +37,37 @@ export type TerminalEntryColor =
   | "pink"
   | (string & {});
 
-export type AgentSemanticStatus = "idle" | "working" | "blocked" | "unknown";
+export type AgentSemanticStatus =
+  | "working"
+  | "needs_input"
+  | "needs_approval"
+  | "blocked"
+  | "idle"
+  | "unknown";
+
+export type TerminalGroupScope = "group" | "ungrouped" | "unresolved";
+
+export type GroupAttentionLevel =
+  | "needs_approval"
+  | "blocked"
+  | "needs_input"
+  | "done"
+  | "unseen"
+  | "working"
+  | "idle"
+  | "none";
+
+export interface GroupAttentionSummary {
+  level: GroupAttentionLevel;
+  urgentCount: number;
+  needsApprovalCount: number;
+  blockedCount: number;
+  needsInputCount: number;
+  doneCount: number;
+  unseenCount: number;
+  workingCount: number;
+  label: string | null;
+}
 
 export interface WorkspacePane {
   id: string;
@@ -53,6 +83,9 @@ export interface WorkspacePane {
   hasUnseenNotification: boolean;
   agentStatus: AgentSemanticStatus;
   agentStatusSeen: boolean;
+  agentStatusReason?: string | null;
+  agentStatusConfirmedCompletion?: boolean;
+  agentStatusOccurrenceId?: number;
   /** When set, the pane uses the native russh SSH terminal instead of a local shell. */
   sshEndpointId: string | null;
 }
@@ -71,6 +104,7 @@ export interface WorkspaceTerminalTab {
   title: string;
   color: TerminalEntryColor;
   groupId: string | null;
+  groupScope?: TerminalGroupScope;
   panes: WorkspacePane[];
   split: "none" | "horizontal" | "vertical";
 }
@@ -227,6 +261,8 @@ export interface TerminalSidebarEntry {
   hasUnseenNotification: boolean;
   agentStatus: AgentSemanticStatus;
   agentStatusSeen: boolean;
+  agentStatusReason?: string | null;
+  agentStatusConfirmedCompletion?: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
   entriesBelowCount: number;
@@ -234,6 +270,7 @@ export interface TerminalSidebarEntry {
   terminalTabIndex: number;
   isFirstPaneOfTab: boolean;
   groupId: string | null;
+  groupScope?: TerminalGroupScope;
 }
 
 export type TerminalSidebarSection =
@@ -244,9 +281,14 @@ export type TerminalSidebarSection =
       tabCount: number;
       collapsed: boolean;
       color: TerminalEntryColor;
+      attention?: GroupAttentionSummary;
     }
   | {
       kind: "ungrouped-header";
+      tabCount: number;
+    }
+  | {
+      kind: "isolated-header";
       tabCount: number;
     }
   | {
@@ -272,6 +314,8 @@ export interface ClosedTerminalSession {
   cwd: string;
   title: string;
   color: TerminalEntryColor;
+  groupId?: string | null;
+  groupScope?: TerminalGroupScope;
 }
 
 export interface PersistedWorkspacePane {
@@ -286,6 +330,7 @@ export interface PersistedTerminalTab {
   color: TerminalEntryColor;
   split: "none" | "horizontal" | "vertical";
   groupId?: string | null;
+  groupScope?: TerminalGroupScope;
   panes: PersistedWorkspacePane[];
 }
 

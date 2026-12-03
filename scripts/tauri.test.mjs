@@ -26,6 +26,10 @@ it("discovers LLVM and Windows headers while preserving custom bindgen flags", a
   try {
     await import("./tauri.mjs");
     expect(execFileSync).toHaveBeenCalledWith(
+      "cargo", ["build", "--bin", "oterm-terminal-mcp", "--features", "whisper-vulkan"],
+      expect.objectContaining({ env: spawn.mock.calls[0][2].env }),
+    );
+    expect(execFileSync).toHaveBeenCalledWith(
       join("C:\\Program Files\\LLVM\\bin", "clang.exe"),
       ["-print-resource-dir"],
       { encoding: "utf8", windowsHide: true },
@@ -33,6 +37,25 @@ it("discovers LLVM and Windows headers while preserving custom bindgen flags", a
     expect(spawn.mock.calls[0][2].env.BINDGEN_EXTRA_CLANG_ARGS).toBe(
       '-resource-dir="C:/Program Files/LLVM/lib/clang/22" -isystem "C:/Program Files/MSVC/include" -isystem "C:/Windows Kits/ucrt" -DKEEP_ME=1',
     );
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("builds the dev helper for the requested target and profile without taking arguments from the app", async () => {
+  vi.resetModules();
+  vi.stubGlobal("process", {
+    ...process, platform: "linux", env: {},
+    argv: [process.execPath, "scripts/tauri.mjs", "dev", "-t", "aarch64-unknown-linux-gnu",
+      "--features", "whisper-openblas", "--", "--profile", "custom", "--target-dir", "out", "--", "--release"],
+  });
+  try {
+    await import("./tauri.mjs");
+    const { execFileSync } = await import("node:child_process");
+    expect(execFileSync).toHaveBeenCalledWith("cargo", [
+      "build", "--bin", "oterm-terminal-mcp", "--features", "whisper-openblas",
+      "--target", "aarch64-unknown-linux-gnu", "--target-dir", "out", "--profile", "custom",
+    ], expect.anything());
   } finally {
     vi.unstubAllGlobals();
   }

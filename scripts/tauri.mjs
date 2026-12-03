@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import {
   resolveWhisperBackend,
   whisperBackendFromArgs,
@@ -168,6 +169,34 @@ if (args.includes("build")) {
 }
 
 const tauriJs = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
+
+// tauri dev uses cargo run, which only builds the default OTerm binary.
+if (args[0] === "dev") {
+  const options = args.slice(1);
+  const separator = options.indexOf("--");
+  const tauriOptions = separator < 0 ? options : options.slice(0, separator);
+  if (!tauriOptions.some(flag => ["--help", "-h", "--version", "-V"].includes(flag))) {
+    const runnerOptions = separator < 0 ? [] : options.slice(separator + 1);
+    const appArgs = runnerOptions.indexOf("--");
+    const { values } = parseArgs({
+      args: [...tauriOptions, ...(appArgs < 0 ? runnerOptions : runnerOptions.slice(0, appArgs))],
+      options: {
+        target: { type: "string", short: "t" },
+        "target-dir": { type: "string" },
+        profile: { type: "string" },
+        release: { type: "boolean" },
+      },
+      strict: false,
+      allowPositionals: true,
+    });
+    const build = ["build", "--bin", "oterm-terminal-mcp", "--features", whisperCargoFeature(whisperBackend)];
+    for (const flag of ["target", "target-dir", "profile"]) {
+      if (values[flag]) build.push("--" + flag, values[flag]);
+    }
+    if (values.release) build.push("--release");
+    execFileSync("cargo", build, { cwd: join(root, "src-tauri"), env, stdio: "inherit", windowsHide: true });
+  }
+}
 
 const child = spawn(process.execPath, [tauriJs, ...args], {
   env,

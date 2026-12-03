@@ -5,6 +5,10 @@ description = "Advanced terminal emulator"
 authors = ["Oerum"]
 license = "AGPL-3.0-or-later"
 edition = "2021"
+default-run = "oterm"
+
+[workspace]
+members = ["terminal-mcp"]
 
 [lib]
 name = "oterm_lib"
@@ -18,39 +22,47 @@ whisper-cuda = ["whisper-rs/cuda"]
 whisper-openblas = ["whisper-rs/openblas"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
-tauri-plugin-notification = "2"
-tauri-plugin-dialog = "=2.7.3"
-tauri-plugin-updater = "2.12.0"
-tauri-plugin-process = "2"
-tauri-plugin-clipboard-manager = "2"
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-dialog = { version = "=2.9.0", default-features = false, features = ["xdg-portal"] }
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-process = "2.4.0"
+tauri-plugin-clipboard-manager = "2.5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-cpal = "0.15"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+cpal = "0.18.2"
 hound = "3.5"
 whisper-rs = { version = "0.16", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 portable-pty = "0.9"
-uuid = { version = "1", features = ["v4", "serde"] }
-png = "0.17"
-tauri-plugin-prevent-default = "5.0.0"
-russh = "0.52"
-russh-sftp = "2.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-anyhow = "1"
+oterm-mcp-ipc = { path = "terminal-mcp" }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+png = "0.18.1"
+tauri-plugin-prevent-default = "6.0.1"
+russh = "0.65.4"
+russh-sftp = { version = "4.0.0", features = ["raw-string"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
+anyhow = "1.0.105"
 async-trait = "0.1"
-sysinfo = "0.33"
-keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+sysinfo = "0.40.5"
+same-file = "1.0"
+keyring = "4.2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring-core = "1.1.0"
 
 [target.'cfg(windows)'.dependencies]
 win-context-menu = "0.1"
-windows-registry = "0.5"
-windows = { version = "0.61", features = [
+windows-registry = "0.101.0"
+windows = { version = "0.101.0", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_Foundation",

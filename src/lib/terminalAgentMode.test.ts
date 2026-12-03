@@ -1,15 +1,21 @@
 import { submitStrategyForAgent } from "./agentComposerSubmit";
 import parityCases from "./terminalAgentMode.fixtures.json";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CLI_AGENTS,
   buildAgentLaunchCommand,
+  commandHasAgentPromptArg,
+  formatShellExecutableInvocation,
+  needsCodexNoDaemonProbe,
+  resolveAgentLaunchCommand,
   supportsUnslothRuntime,
   detectCliAgent,
   isAgentExitCommand,
   isAgentLaunchCommand,
   type CliAgentId,
 } from "./terminalAgentMode";
+import { parseCodexMcpLaunchInfo } from "./terminalMcpApi";
+import { inheritTabGroupMembership } from "./terminalGroupScope";
 
 const oterm_AGENT_IDS: CliAgentId[] = [
   "claude",
@@ -120,9 +126,22 @@ describe("isAgentExitCommand", () => {
   });
 });
 
+interface SharedAgentFixtureCase {
+  command: string;
+  argv: string[];
+  expected: CliAgentId | null;
+  hasInitialPrompt?: boolean;
+  nativeForeground?: boolean;
+}
+
+const typedParityCases = parityCases as readonly SharedAgentFixtureCase[];
+
 describe("shared native/frontend command detection", () => {
-  it.each(parityCases)("$command -> $expected", ({ command, expected }) => {
+  it.each(typedParityCases)("$command -> $expected", ({ command, expected, hasInitialPrompt }) => {
     expect(detectCliAgent(command)).toBe(expected);
+    if (hasInitialPrompt !== undefined) {
+      expect(commandHasAgentPromptArg(command)).toBe(hasInitialPrompt);
+    }
   });
   it("builds fixed commands for all 25 agents and supported runtimes", () => {
     for (const agent of CLI_AGENTS) {
@@ -142,4 +161,248 @@ it("new agents retain the existing default submit strategy", () => {
   for (const id of ["cline", "aider", "kilo", "kimi", "kiro", "qwen", "continue", "codebuff", "crush", "rovodev", "omp"] as const) {
     expect(submitStrategyForAgent(id)).toBe("inline");
   }
+});
+
+describe("Codex MCP-aware launch resolution and safe cross-shell quoting", () => {
+  it("validates terminal_mcp_codex_launch payloads and rejects relative, extended, or malformed paths", () => {
+    expect(
+      parseCodexMcpLaunchInfo({
+        program: "C:\\Program Files\\OpenAI\\Codex\\bin\\codex.exe",
+        supportsNoDaemon: true,
+      }),
+    ).toEqual({
+      program: "C:\\Program Files\\OpenAI\\Codex\\bin\\codex.exe",
+      supportsNoDaemon: true,
+    });
+    expect(parseCodexMcpLaunchInfo({ program: "/usr/local/bin/codex", supportsNoDaemon: false })).toEqual({
+      program: "/usr/local/bin/codex",
+      supportsNoDaemon: false,
+    });
+    expect(parseCodexMcpLaunchInfo(null)).toBeNull();
+    expect(parseCodexMcpLaunchInfo({ program: "codex.exe", supportsNoDaemon: true })).toBeNull();
+    expect(
+      parseCodexMcpLaunchInfo({ program: "\\\\?\\C:\\codex\\codex.exe", supportsNoDaemon: true }),
+    ).toBeNull();
+    expect(
+      parseCodexMcpLaunchInfo({ program: "/usr/bin/codex\nrm -rf /", supportsNoDaemon: true }),
+    ).toBeNull();
+    expect(parseCodexMcpLaunchInfo({ program: "/usr/bin/codex", supportsNoDaemon: "yes" })).toBeNull();
+  });
+
+  it("quotes trusted absolute Codex paths per shell and retains ordinary launch on ambiguous/unsupported shells", async () => {
+    const winProgram = "C:\\Program Files\\OpenAI\\O'Brien\\codex.exe";
+    const posixProgram = "/opt/my tools/o'brien/codex";
+
+    expect(formatShellExecutableInvocation(winProgram, "pwsh", ["--no-daemon"])).toBe(
+      "& 'C:\\Program Files\\OpenAI\\O''Brien\\codex.exe' --no-daemon",
+    );
+    expect(formatShellExecutableInvocation(winProgram, "powershell", ["--no-daemon"])).toBe(
+      "& 'C:\\Program Files\\OpenAI\\O''Brien\\codex.exe' --no-daemon",
+    );
+    expect(formatShellExecutableInvocation(posixProgram, "bash", ["--no-daemon"])).toBe(
+      "'/opt/my tools/o'\\''brien/codex' --no-daemon",
+    );
+    expect(formatShellExecutableInvocation(posixProgram, "zsh", [])).toBe(
+      "'/opt/my tools/o'\\''brien/codex'",
+    );
+    expect(formatShellExecutableInvocation(posixProgram, "fish", ["--no-daemon"])).toBe(
+      "'/opt/my tools/o\\'brien/codex' --no-daemon",
+    );
+    expect(formatShellExecutableInvocation("/usr/local/bin/codex", "nu", ["--no-daemon"])).toBe(
+      "^'/usr/local/bin/codex' --no-daemon",
+    );
+    expect(formatShellExecutableInvocation(posixProgram, "nu", ["--no-daemon"])).toBeNull();
+    expect(
+      formatShellExecutableInvocation("C:\\Program Files\\OpenAI\\codex.exe", "cmd", ["--no-daemon"]),
+    ).toBe('"C:\\Program Files\\OpenAI\\codex.exe" --no-daemon');
+    // Ambiguous cmd interpolation (%VAR%, !, ^) and unsupported shells (wsl, elvish) fail safe to null.
+    expect(
+      formatShellExecutableInvocation("C:\\Users\\100%dev\\codex.exe", "cmd", ["--no-daemon"]),
+    ).toBeNull();
+    expect(formatShellExecutableInvocation(winProgram, "wsl", ["--no-daemon"])).toBeNull();
+    expect(formatShellExecutableInvocation(winProgram, "elvish", ["--no-daemon"])).toBeNull();
+
+    // Every safely formatted command still detects as codex with zero false prompt args.
+    for (const formatted of [
+      formatShellExecutableInvocation(winProgram, "pwsh", ["--no-daemon"])!,
+      formatShellExecutableInvocation(posixProgram, "bash", ["--no-daemon"])!,
+      formatShellExecutableInvocation(posixProgram, "fish", ["--no-daemon"])!,
+      formatShellExecutableInvocation("/usr/local/bin/codex", "nu", ["--no-daemon"])!,
+      formatShellExecutableInvocation("C:\\Program Files\\OpenAI\\codex.exe", "cmd", ["--no-daemon"])!,
+    ]) {
+      expect(detectCliAgent(formatted)).toBe("codex");
+      expect(commandHasAgentPromptArg(formatted)).toBe(false);
+    }
+
+    const probeFound = vi.fn(async () => ({
+      program: "C:\\Program Files\\OpenAI\\Codex\\bin\\codex.exe",
+      supportsNoDaemon: true,
+    }));
+    const probeNoFlag = vi.fn(async () => ({
+      program: "/usr/local/bin/codex",
+      supportsNoDaemon: false,
+    }));
+    const probeNull = vi.fn(async () => null);
+    const probeErr = vi.fn(async () => {
+      throw new Error("probe failed");
+    });
+
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "native" },
+        { terminalMcpEnabled: true, shellId: "pwsh", probeCodexLaunch: probeFound },
+      ),
+    ).toBe("& 'C:\\Program Files\\OpenAI\\Codex\\bin\\codex.exe' --no-daemon");
+    expect(probeFound).toHaveBeenCalledTimes(1);
+
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "native" },
+        { terminalMcpEnabled: true, shellId: "bash", probeCodexLaunch: probeNoFlag },
+      ),
+    ).toBe("'/usr/local/bin/codex'");
+
+    // Ambiguous cmd path or missing/errored probe retains ordinary `codex` without `--no-daemon`.
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "native" },
+        {
+          terminalMcpEnabled: true,
+          shellId: "cmd",
+          probeCodexLaunch: async () => ({ program: "C:\\Users\\100%dev\\codex.exe", supportsNoDaemon: true }),
+        },
+      ),
+    ).toBe("codex");
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "native" },
+        { terminalMcpEnabled: true, shellId: "pwsh", probeCodexLaunch: probeNull },
+      ),
+    ).toBe("codex");
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "native" },
+        { terminalMcpEnabled: true, shellId: "pwsh", probeCodexLaunch: probeErr },
+      ),
+    ).toBe("codex");
+
+    // Disabled MCP, Unsloth runtime, and non-Codex agents NEVER call the probe.
+    const unusedProbe = vi.fn(async () => ({ program: "/usr/local/bin/codex", supportsNoDaemon: true }));
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "native" },
+        { terminalMcpEnabled: false, shellId: "pwsh", probeCodexLaunch: unusedProbe },
+      ),
+    ).toBe("codex");
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "codex", runtime: "unsloth" },
+        { terminalMcpEnabled: true, shellId: "pwsh", probeCodexLaunch: unusedProbe },
+      ),
+    ).toBe("unsloth start codex --persist");
+    expect(
+      await resolveAgentLaunchCommand(
+        { agentId: "claude", runtime: "native" },
+        { terminalMcpEnabled: true, shellId: "pwsh", probeCodexLaunch: unusedProbe },
+      ),
+    ).toBe("claude");
+    expect(unusedProbe).not.toHaveBeenCalled();
+
+    expect(needsCodexNoDaemonProbe({ agentId: "codex", runtime: "native" }, true)).toBe(true);
+    expect(needsCodexNoDaemonProbe({ agentId: "codex", runtime: "unsloth" }, true)).toBe(false);
+    expect(needsCodexNoDaemonProbe({ agentId: "claude", runtime: "native" }, true)).toBe(false);
+    expect(needsCodexNoDaemonProbe({ agentId: "codex", runtime: "native" }, false)).toBe(false);
+
+    // Originating tab category snapshotted before async probe stays intact if user switches tabs,
+    // and fails closed to unresolved if its group is deleted mid-probe.
+    const groups = [{ id: "g1" }, { id: "g2" }];
+    const snapshot = inheritTabGroupMembership({ groupId: "g1", groupScope: "group" }, groups);
+    expect(inheritTabGroupMembership(snapshot, groups)).toEqual({ groupId: "g1", groupScope: "group" });
+    expect(inheritTabGroupMembership(snapshot, [{ id: "g2" }])).toEqual({
+      groupId: null,
+      groupScope: "unresolved",
+    });
+  });
+});
+
+describe("commandHasAgentPromptArg (R1-05 provider-aware CLI parser)", () => {
+  it("does not treat flags, option values, resume/fork IDs, or runner wrappers as initial prompts", () => {
+    for (const cmd of [
+      "codex",
+      "codex --no-daemon",
+      "codex --no-daemon resume --last",
+      "codex resume 0194abc-123",
+      "codex fork 0194abc-123",
+      "codex -m o3 -C /tmp/work",
+      "codex --unknown-option value",
+      "codex agents",
+      "codex doctor",
+      "codex review --uncommitted",
+      "codex update",
+      "codex plugin list",
+      "codex -i a.png b.png",
+      "codex --model review fork conversation-id",
+      'codex "hello" --help',
+      "claude",
+      "claude --model sonnet",
+      "claude -r sess-42",
+      "claude --resume",
+      "claude --permission-mode plan",
+      "claude remote-control",
+      "claude agents",
+      "claude --allowedTools Read Edit",
+      "claude --disallowedTools Bash Edit",
+      "claude --mcp-config a.json b.json --strict-mcp-config",
+      "claude --add-dir /tmp/a /tmp/b",
+      "claude --worktree feature-branch",
+      "claude --remote-control my-session",
+      'claude -cp "hello"',
+      "claude --worktree --tmux",
+      "unsloth start codex --persist",
+      "unsloth start claude",
+      "npx -y @openai/codex",
+      "pnpm dlx @anthropic-ai/claude-code",
+      "agy",
+      "agy --theme dark",
+      "agy --sandbox",
+      "agy acp",
+      "agy agents",
+      "agy models",
+      "agy daemon",
+      'agy -i "hello" --help',
+      "acli rovodev run",
+    ]) {
+      expect(commandHasAgentPromptArg(cmd), cmd).toBe(false);
+    }
+  });
+
+  it("detects genuine explicit initial prompt arguments across Codex, Claude, Agy, and wrappers", () => {
+    for (const cmd of [
+      "codex Hello",
+      'codex "fix failing tests"',
+      'codex --no-daemon "fix failing tests"',
+      'codex -m o3 "fix failing tests"',
+      'codex -mo3 "fix failing tests"',
+      'codex -i a.png -- "describe image"',
+      'codex -- agents',
+      'codex exec "summarize diff"',
+      'codex resume --last "continue fixing"',
+      'codex resume 0194abc "continue fixing"',
+      'claude "explain this error"',
+      'claude --model sonnet "explain this error"',
+      'claude -p "summarize git status"',
+      'claude -r sess-42 "continue work"',
+      'claude --allowedTools Read Edit -- "fix tests"',
+      'claude --allowedTools Read Edit -m sonnet "fix tests"',
+      'claude -- agents',
+      'agy -i "hello from interactive"',
+      'agy --sandbox -i "hello from interactive"',
+      'agy --prompt-interactive "hello from interactive"',
+      'agy -p "one shot prompt"',
+      'agy --prompt="inline prompt"',
+      'npx -y @openai/codex "fix bug"',
+    ]) {
+      expect(commandHasAgentPromptArg(cmd), cmd).toBe(true);
+    }
+  });
 });

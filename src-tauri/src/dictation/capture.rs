@@ -24,7 +24,7 @@ impl RecordingHandle {
             .default_input_config()
             .map_err(|err| format!("Failed to read microphone config: {err}"))?;
 
-        let sample_rate = config.sample_rate().0;
+        let sample_rate = config.sample_rate();
         let channels = config.channels() as usize;
         let sample_format = config.sample_format();
         let max_samples = (WHISPER_SAMPLE_RATE as u64)
@@ -41,13 +41,13 @@ impl RecordingHandle {
             .spawn(move || {
                 let stream = match sample_format {
                     SampleFormat::F32 => {
-                        build_stream::<f32>(&device, &stream_config, buffer, channels, max_samples)
+                        build_stream::<f32>(&device, stream_config, buffer, channels, max_samples)
                     }
                     SampleFormat::I16 => {
-                        build_stream::<i16>(&device, &stream_config, buffer, channels, max_samples)
+                        build_stream::<i16>(&device, stream_config, buffer, channels, max_samples)
                     }
                     SampleFormat::U16 => {
-                        build_stream::<u16>(&device, &stream_config, buffer, channels, max_samples)
+                        build_stream::<u16>(&device, stream_config, buffer, channels, max_samples)
                     }
                     other => Err(format!("Unsupported microphone sample format: {other:?}")),
                 };
@@ -99,7 +99,7 @@ impl RecordingHandle {
 
 fn build_stream<T>(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     buffer: Arc<Mutex<Vec<f32>>>,
     channels: usize,
     max_samples: usize,
