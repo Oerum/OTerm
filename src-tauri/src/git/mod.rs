@@ -460,7 +460,7 @@ fn resolve_cwd(path: Option<String>) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn read_git_status(cwd: &Path) -> GitStatus {
-    let sc = read_source_control(cwd);
+    let sc = read_source_control_inner(cwd, false);
     let is_worktree = sc
         .repo_root
         .as_ref()
@@ -487,6 +487,10 @@ pub(crate) fn read_git_status(cwd: &Path) -> GitStatus {
 }
 
 pub(crate) fn read_source_control(cwd: &Path) -> GitSourceControlStatus {
+    read_source_control_inner(cwd, true)
+}
+
+fn read_source_control_inner(cwd: &Path, include_untracked_stats: bool) -> GitSourceControlStatus {
     if !cwd.is_dir() {
         return GitSourceControlStatus::empty();
     }
@@ -500,11 +504,22 @@ pub(crate) fn read_source_control(cwd: &Path) -> GitSourceControlStatus {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let (mut staged, mut changes, mut untracked) = parse_porcelain_status(&repo_root);
-    apply_file_stats(&repo_root, &mut staged, &mut changes, &mut untracked);
+    let ParsedPorcelainStatus {
+        upstream,
+        ahead,
+        behind,
+        mut staged,
+        mut changes,
+        mut untracked,
+    } = parse_porcelain_status(&repo_root);
+    let (additions, deletions) = apply_file_stats(
+        &repo_root,
+        &mut staged,
+        &mut changes,
+        &mut untracked,
+        include_untracked_stats,
+    );
     let changed_files = (staged.len() + changes.len() + untracked.len()) as u32;
-    let (additions, deletions) = diff_stats(&repo_root);
-    let (upstream, ahead, behind) = tracking_counts(&repo_root);
 
     GitSourceControlStatus {
         is_repo: true,
@@ -520,17 +535,6 @@ pub(crate) fn read_source_control(cwd: &Path) -> GitSourceControlStatus {
         changes,
         untracked,
     }
-}
-
-fn tracking_counts(repo_root: &Path) -> (Option<String>, u32, u32) {
-    let Ok(output) = git_output(repo_root, &["status", "-sb"]) else {
-        return (None, 0, 0);
-    };
-    let header = match output.lines().next() {
-        Some(line) if line.starts_with("## ") => &line[3..],
-        _ => return (None, 0, 0),
-    };
-    parse_tracking_header(header)
 }
 
 fn parse_tracking_header(header: &str) -> (Option<String>, u32, u32) {
@@ -560,18 +564,39 @@ fn parse_tracking_header(header: &str) -> (Option<String>, u32, u32) {
     (upstream, ahead, behind)
 }
 
-fn parse_porcelain_status(
-    repo_root: &Path,
-) -> (Vec<GitFileEntry>, Vec<GitFileEntry>, Vec<GitFileEntry>) {
-    let Ok(output) = git_output(repo_root, &["status", "--porcelain", "-z", "-uall"]) else {
-        return (vec![], vec![], vec![]);
+#[derive(Default)]
+struct ParsedPorcelainStatus {
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+    staged: Vec<GitFileEntry>,
+    changes: Vec<GitFileEntry>,
+    untracked: Vec<GitFileEntry>,
+}
+
+fn parse_porcelain_status(repo_root: &Path) -> ParsedPorcelainStatus {
+    let Ok(output) = git_output(repo_root, &["status", "--porcelain", "-z", "-b", "-uall"]) else {
+        return ParsedPorcelainStatus::default();
     };
 
     let mut staged = Vec::new();
     let mut changes = Vec::new();
     let mut untracked = Vec::new();
 
-    for entry in output.split('\0').filter(|part| !part.is_empty()) {
+    let mut parts = output
+        .split('\0')
+        .filter(|part| !part.is_empty())
+        .peekable();
+    let (upstream, ahead, behind) =
+        if let Some(header) = parts.peek().and_then(|first| first.strip_prefix("## ")) {
+            let parsed = parse_tracking_header(header);
+            parts.next();
+            parsed
+        } else {
+            (None, 0, 0)
+        };
+
+    for entry in parts {
         if entry.len() < 3 {
             continue;
         }
@@ -615,7 +640,14 @@ fn parse_porcelain_status(
         }
     }
 
-    (staged, changes, untracked)
+    ParsedPorcelainStatus {
+        upstream,
+        ahead,
+        behind,
+        staged,
+        changes,
+        untracked,
+    }
 }
 
 fn status_label(index: u8, worktree: u8, staged: bool) -> String {
@@ -794,46 +826,18 @@ pub(crate) fn read_file_diff(
     })
 }
 
-fn diff_stats(repo_root: &Path) -> (u32, u32) {
-    let mut additions = 0u32;
-    let mut deletions = 0u32;
-
-    for args in [
-        &["diff", "--numstat"] as &[&str],
-        &["diff", "--cached", "--numstat"],
-    ] {
-        let Ok(output) = git_output(repo_root, args) else {
-            continue;
-        };
-
-        for line in output.lines() {
-            if let Some((add, del)) = parse_numstat_counts(line) {
-                additions += add;
-                deletions += del;
-            }
-        }
-    }
-
-    (additions, deletions)
-}
-
-fn parse_numstat_counts(line: &str) -> Option<(u32, u32)> {
-    let mut parts = line.split('\t');
-    let add = parts.next()?.parse::<u32>().ok()?;
-    let del = parts.next()?.parse::<u32>().ok()?;
-    Some((add, del))
-}
-
 fn normalize_numstat_path(path: &str) -> String {
     path.rsplit(" => ").next().unwrap_or(path).to_string()
 }
 
-fn numstat_map(repo_root: &Path, args: &[&str]) -> HashMap<String, (u32, u32)> {
+fn numstat_map(repo_root: &Path, args: &[&str]) -> (HashMap<String, (u32, u32)>, u32, u32) {
     let Ok(output) = git_output(repo_root, args) else {
-        return HashMap::new();
+        return (HashMap::new(), 0, 0);
     };
 
     let mut map = HashMap::new();
+    let mut total_additions = 0u32;
+    let mut total_deletions = 0u32;
     for line in output.lines() {
         let mut parts = line.split('\t');
         let Some(add_raw) = parts.next() else {
@@ -851,10 +855,12 @@ fn numstat_map(repo_root: &Path, args: &[&str]) -> HashMap<String, (u32, u32)> {
         let Ok(deletions) = del_raw.parse::<u32>() else {
             continue;
         };
+        total_additions += additions;
+        total_deletions += deletions;
         let path = normalize_numstat_path(path_raw);
         map.insert(path, (additions, deletions));
     }
-    map
+    (map, total_additions, total_deletions)
 }
 
 fn lookup_file_stats(map: &HashMap<String, (u32, u32)>, path: &str) -> (u32, u32) {
@@ -883,9 +889,19 @@ fn apply_file_stats(
     staged: &mut [GitFileEntry],
     changes: &mut [GitFileEntry],
     untracked: &mut [GitFileEntry],
-) {
-    let staged_stats = numstat_map(repo_root, &["diff", "--cached", "--numstat"]);
-    let unstaged_stats = numstat_map(repo_root, &["diff", "--numstat"]);
+    include_untracked_stats: bool,
+) -> (u32, u32) {
+    // Skip numstat subprocesses when porcelain status reports no entries in that section.
+    let (staged_stats, staged_add, staged_del) = if staged.is_empty() {
+        (HashMap::new(), 0, 0)
+    } else {
+        numstat_map(repo_root, &["diff", "--cached", "--numstat"])
+    };
+    let (unstaged_stats, unstaged_add, unstaged_del) = if changes.is_empty() {
+        (HashMap::new(), 0, 0)
+    } else {
+        numstat_map(repo_root, &["diff", "--numstat"])
+    };
 
     for entry in staged.iter_mut() {
         let (additions, deletions) = lookup_file_stats(&staged_stats, &entry.path);
@@ -899,11 +915,15 @@ fn apply_file_stats(
         entry.deletions = deletions;
     }
 
-    for entry in untracked.iter_mut() {
-        let (additions, deletions) = untracked_line_stats(repo_root, &entry.path);
-        entry.additions = additions;
-        entry.deletions = deletions;
+    if include_untracked_stats {
+        for entry in untracked.iter_mut() {
+            let (additions, deletions) = untracked_line_stats(repo_root, &entry.path);
+            entry.additions = additions;
+            entry.deletions = deletions;
+        }
     }
+
+    (staged_add + unstaged_add, staged_del + unstaged_del)
 }
 
 pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -1116,5 +1136,110 @@ mod tests {
         assert_eq!(resolved_wt.as_deref(), Some(main_repo.as_path()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_source_control_and_git_status_cover_tracking_and_mixed_changes() {
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("oterm-git-sc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let origin = base.join("origin.git");
+        let repo = base.join("repo");
+        fs::create_dir_all(&origin).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git_run(&origin, &["init", "--bare"]).unwrap();
+        git_run(&repo, &["init"]).unwrap();
+        git_run(&repo, &["config", "user.email", "t@example.com"]).unwrap();
+        git_run(&repo, &["config", "user.name", "test"]).unwrap();
+
+        fs::write(repo.join("tracked.txt"), "one\ntwo\nthree\n").unwrap();
+        git_run(&repo, &["add", "tracked.txt"]).unwrap();
+        git_run(&repo, &["commit", "-m", "init"]).unwrap();
+        git_run(&repo, &["branch", "-M", "main"]).unwrap();
+        git_run(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        git_run(&repo, &["push", "-u", "origin", "main"]).unwrap();
+
+        let clean_status = read_git_status(&repo);
+        assert_eq!(clean_status.branch.as_deref(), Some("main"));
+        assert_eq!(clean_status.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(clean_status.ahead, 0);
+        assert_eq!(clean_status.behind, 0);
+        assert_eq!(clean_status.changed_files, 0);
+        assert_eq!(clean_status.additions, 0);
+        assert_eq!(clean_status.deletions, 0);
+
+        fs::write(repo.join("tracked.txt"), "one\ntwo_v2\n").unwrap();
+        git_run(&repo, &["commit", "-am", "ahead"]).unwrap();
+
+        fs::write(repo.join("staged.txt"), "s1\ns2\n").unwrap();
+        git_run(&repo, &["add", "staged.txt"]).unwrap();
+        fs::write(repo.join("tracked.txt"), "one\nchanged\n").unwrap();
+        fs::write(repo.join("## notes.txt"), "u1\nu2\nu3\n").unwrap();
+
+        let sc = read_source_control(&repo);
+        let summary = read_git_status(&repo);
+
+        assert_eq!(sc.branch.as_deref(), Some("main"));
+        assert_eq!(sc.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(sc.ahead, 1);
+        assert_eq!(sc.behind, 0);
+        assert_eq!(sc.changed_files, 3);
+        assert_eq!(sc.additions, 3);
+        assert_eq!(sc.deletions, 1);
+        assert_eq!(sc.staged.len(), 1);
+        assert_eq!(sc.staged[0].path, "staged.txt");
+        assert_eq!(sc.staged[0].additions, 2);
+        assert_eq!(sc.changes.len(), 1);
+        assert_eq!(sc.changes[0].path, "tracked.txt");
+        assert_eq!((sc.changes[0].additions, sc.changes[0].deletions), (1, 1));
+        assert_eq!(sc.untracked.len(), 1);
+        assert_eq!(sc.untracked[0].path, "## notes.txt");
+        assert_eq!(sc.untracked[0].additions, 3);
+
+        assert_eq!(summary.branch, sc.branch);
+        assert_eq!(summary.upstream, sc.upstream);
+        assert_eq!(summary.ahead, sc.ahead);
+        assert_eq!(summary.behind, sc.behind);
+        assert_eq!(summary.changed_files, sc.changed_files);
+        assert_eq!(summary.additions, sc.additions);
+        assert_eq!(summary.deletions, sc.deletions);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_status_handles_unborn_and_untracked_only_repos() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("oterm-git-unborn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git_run(&dir, &["init"]).unwrap();
+        git_run(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+        fs::write(dir.join("new.txt"), "a\nb\n").unwrap();
+
+        let sc = read_source_control(&dir);
+        let summary = read_git_status(&dir);
+
+        assert!(sc.is_repo);
+        assert_eq!(sc.branch.as_deref(), Some("main"));
+        assert_eq!(sc.upstream, None);
+        assert_eq!(sc.changed_files, 1);
+        assert_eq!(sc.additions, 0);
+        assert_eq!(sc.deletions, 0);
+        assert_eq!(sc.untracked.len(), 1);
+        assert_eq!(sc.untracked[0].additions, 2);
+
+        assert_eq!(summary.branch, sc.branch);
+        assert_eq!(summary.changed_files, 1);
+        assert_eq!(summary.additions, 0);
+        assert_eq!(summary.deletions, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
