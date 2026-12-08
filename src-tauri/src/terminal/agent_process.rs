@@ -1,6 +1,13 @@
 //! Process-tree agent detection. Cases are shared with terminalAgentMode.fixtures.json.
 use std::collections::{HashMap, HashSet, VecDeque};
-use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, UpdateKind};
+use sysinfo::{Pid, System};
+
+#[cfg(not(windows))]
+use sysinfo::{ProcessRefreshKind, RefreshKind, UpdateKind};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::refresh_process_descendants;
 struct AgentDef {
     id: &'static str,
     prefixes: &'static [&'static str],
@@ -286,7 +293,8 @@ pub fn match_agent_from_process(name: &str, cmd: &[String]) -> Option<&'static s
     detect_tokens(&tokens)
 }
 
-pub fn refresh_processes(system: &mut System) {
+#[cfg(not(windows))]
+pub(super) fn refresh_processes(system: &mut System) {
     system.refresh_specifics(
         RefreshKind::nothing()
             .with_processes(ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet)),
@@ -380,9 +388,16 @@ impl<'a> ProcessTree<'a> {
         })
     }
 }
-pub fn detect_agent_in_tree(system: &mut System, root_pid: u32) -> Option<String> {
-    refresh_processes(system);
-    ProcessTree::new(system).detect_agent(root_pid)
+pub(super) fn detect_agent_in_tree(root_pid: u32) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    let system = refresh_process_descendants([root_pid])?;
+    #[cfg(not(windows))]
+    let system = {
+        let mut system = System::new().map_err(|err| err.to_string())?;
+        refresh_processes(&mut system);
+        system
+    };
+    Ok(ProcessTree::new(&system).detect_agent(root_pid))
 }
 const IGNORED_PROCESSES: &[&str] = &[
     "conhost",

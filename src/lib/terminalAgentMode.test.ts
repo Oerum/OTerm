@@ -12,6 +12,7 @@ import {
   detectCliAgent,
   isAgentExitCommand,
   isAgentLaunchCommand,
+  readAgyLaunchLiteral,
   type CliAgentId,
 } from "./terminalAgentMode";
 import { parseCodexMcpLaunchInfo } from "./terminalMcpApi";
@@ -404,5 +405,48 @@ describe("commandHasAgentPromptArg (R1-05 provider-aware CLI parser)", () => {
     ]) {
       expect(commandHasAgentPromptArg(cmd), cmd).toBe(true);
     }
+  });
+
+  it("extracts only unambiguous Agy and Gemini launch literals and preserves their exact whitespace", () => {
+    expect(readAgyLaunchLiteral('agy --sandbox --prompt-interactive="Echo  this."')).toBe("Echo  this.");
+    expect(readAgyLaunchLiteral("agy -i 'Echo this.'")).toBe("Echo this.");
+    expect(readAgyLaunchLiteral('gemini "Echo this."')).toBe("Echo this.");
+    expect(readAgyLaunchLiteral('gemini -i "Echo this."')).toBe("Echo this.");
+    for (const command of [
+      'agy -i "Echo this.',
+      'agy -i "A""B"',
+      'agy -i "A"suffix',
+      'agy -i "$variable"',
+      'agy -i "one" --prompt-interactive="two"',
+      'npx @google/antigravity -i "Echo this."',
+      'agy --unknown -i "Echo this."',
+      'agy -i "trailing "',
+      'gemini -i "one" -i "two"',
+    ]) expect(readAgyLaunchLiteral(command), command).toBeNull();
+    expect(commandHasAgentPromptArg('agy -i "one" --prompt-interactive="two"')).toBe(true);
+  });
+
+  it.each(["?", "[]", "&", "*", "#", "~", "{}", "()", "<>", ";", "|", "^", "^&"])(
+    "keeps %s literal inside a closed double-quoted Agy prompt only", (punctuation) => {
+      expect(readAgyLaunchLiteral(`agy -i "Keep  ${punctuation} unchanged."`)).toBe(`Keep  ${punctuation} unchanged.`);
+      expect(readAgyLaunchLiteral(`agy -i ${punctuation}`)).toBeNull();
+      expect(readAgyLaunchLiteral(`agy -i 'Keep ${punctuation} unchanged.'`)).toBeNull();
+    },
+  );
+
+  it.each(['$variable', '%PROMPT%', '!PROMPT!', '`literal', '\\literal', '"embedded"'])(
+    "fails closed on expansion or quote ambiguity inside a double-quoted Agy prompt: %s", (text) => {
+      expect(readAgyLaunchLiteral(`agy -i "Ask ${text}?"`)).toBeNull();
+    },
+  );
+
+  it.each(["agy", "gemini"])("rejects raw PowerShell splats without changing %s literal or launch detection", (agent) => {
+    const command = `${agent} -i @FixturePrompt`;
+    expect(commandHasAgentPromptArg(command)).toBe(true);
+    expect(readAgyLaunchLiteral(command)).toBeNull();
+    expect(readAgyLaunchLiteral(`${agent} -i "@FixturePrompt"`)).toBe("@FixturePrompt");
+    expect(readAgyLaunchLiteral(`${agent} -i mail@name`)).toBe("mail@name");
+    expect(readAgyLaunchLiteral(`${agent} --prompt=@FixturePrompt`)).toBe("@FixturePrompt");
+    expect(readAgyLaunchLiteral(`${agent} --prompt="@FixturePrompt"`)).toBe("@FixturePrompt");
   });
 });
