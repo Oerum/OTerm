@@ -246,4 +246,163 @@ describe("buildTerminalLaunchCommand", () => {
     expect(cmd).not.toContain("-p 2222 --");
     expect(cmd).toContain("-- '-oProxyCommand=calc@example.com'");
   });
+
+  it("escapes percent tokens in proxy host to prevent ProxyCommand expansion while preserving IPv6 zone IDs", () => {
+    const socksEndpoint = defaultSshEndpoint({
+      id: "proxy-pct-socks",
+      host: "example.com",
+      username: ";echo injected;",
+      auth: { method: "agent" },
+      proxy: {
+        type: "socks5",
+        host: "fe80::1%eth0%r",
+        port: 1080,
+      },
+    });
+    const httpEndpoint = defaultSshEndpoint({
+      id: "proxy-pct-http",
+      host: "example.com",
+      username: "alice",
+      auth: { method: "agent" },
+      proxy: {
+        type: "http",
+        host: "127.0.0.1%r",
+        port: 8080,
+      },
+    });
+    expect(buildTerminalLaunchCommand(socksEndpoint, mockLibrary)).toContain(
+      "ProxyCommand=connect -S fe80::1%%eth0%%r:1080 %h %p",
+    );
+    expect(buildTerminalLaunchCommand(httpEndpoint, mockLibrary)).toContain(
+      "ProxyCommand=nc -X connect -x 127.0.0.1%%r:8080 %h %p",
+    );
+  });
+
+  it("rejects leading hyphens in target, jump, and proxy hostnames", () => {
+    const targetLeadDash = defaultSshEndpoint({
+      id: "dash-target",
+      host: "-oProxyCommand=calc",
+      username: "root",
+      auth: { method: "agent" },
+    });
+    expect(() => buildTerminalLaunchCommand(targetLeadDash, mockLibrary)).toThrow(
+      "Invalid characters in target host",
+    );
+
+    const proxyLeadDash = defaultSshEndpoint({
+      id: "dash-proxy",
+      host: "example.com",
+      username: "root",
+      auth: { method: "agent" },
+      proxy: { type: "socks5", host: "-evil", port: 1080 },
+    });
+    expect(() => buildTerminalLaunchCommand(proxyLeadDash, mockLibrary)).toThrow(
+      "Invalid characters in proxy host",
+    );
+
+    const jump = defaultSshEndpoint({
+      id: "jump-dash",
+      host: "-evil",
+      username: "",
+      auth: { method: "agent" },
+    });
+    const viaJump = defaultSshEndpoint({
+      id: "via-jump-dash",
+      host: "example.com",
+      username: "root",
+      jumpHostId: "jump-dash",
+      auth: { method: "agent" },
+    });
+    expect(() =>
+      buildTerminalLaunchCommand(viaJump, { ...mockLibrary, endpoints: [jump] }),
+    ).toThrow("Invalid characters in jump host");
+  });
+
+  it("rejects newlines and control characters in username, jump username, keyPath, and startupSnippet", () => {
+    for (const shellId of ["bash", "pwsh", "cmd"]) {
+      const badUser = defaultSshEndpoint({
+        id: "bad-user",
+        host: "example.com",
+        username: "root'\nid\n'",
+        auth: { method: "agent" },
+      });
+      expect(() => buildTerminalLaunchCommand(badUser, mockLibrary, shellId)).toThrow(
+        "Invalid control characters in username",
+      );
+
+      const badMoshUser = defaultSshEndpoint({
+        id: "bad-mosh-user",
+        connectionType: "mosh",
+        host: "example.com",
+        username: "root\rcalc",
+        auth: { method: "agent" },
+      });
+      expect(() => buildTerminalLaunchCommand(badMoshUser, mockLibrary, shellId)).toThrow(
+        "Invalid control characters in username",
+      );
+
+      const badKey = defaultSshEndpoint({
+        id: "bad-key",
+        host: "example.com",
+        username: "root",
+        auth: { method: "publicKey", keyPath: "/tmp/id\nid" },
+      });
+      expect(() => buildTerminalLaunchCommand(badKey, mockLibrary, shellId)).toThrow(
+        "Invalid control characters in identity key path",
+      );
+
+      const badSnippet = defaultSshEndpoint({
+        id: "bad-snippet",
+        host: "example.com",
+        username: "root",
+        auth: { method: "agent" },
+        startupSnippet: "echo ok\nid",
+      });
+      expect(() => buildTerminalLaunchCommand(badSnippet, mockLibrary, shellId)).toThrow(
+        "Invalid control characters in startup snippet",
+      );
+    }
+
+    const badJump = defaultSshEndpoint({
+      id: "jump-bad-user",
+      host: "bastion.example.com",
+      username: "admin,evil",
+      auth: { method: "agent" },
+    });
+    const viaBadJump = defaultSshEndpoint({
+      id: "via-bad-jump",
+      host: "example.com",
+      username: "root",
+      jumpHostId: "jump-bad-user",
+      auth: { method: "agent" },
+    });
+    expect(() =>
+      buildTerminalLaunchCommand(viaBadJump, { ...mockLibrary, endpoints: [badJump] }),
+    ).toThrow("Invalid characters in jump host username");
+  });
+
+  it("rejects invalid target and jump ports and strips non-newline control chars in env values", () => {
+    const badPort = defaultSshEndpoint({
+      id: "bad-port",
+      host: "example.com",
+      port: 70000,
+      username: "root",
+      auth: { method: "agent" },
+    });
+    expect(() => buildTerminalLaunchCommand(badPort, mockLibrary)).toThrow(
+      "Invalid target port",
+    );
+
+    const badEnv = defaultSshEndpoint({
+      id: "bad-env",
+      host: "example.com",
+      username: "root",
+      auth: { method: "agent" },
+      environment: {
+        TOKEN: "abc\x03\x1bdef",
+      },
+    });
+    const cmd = buildTerminalLaunchCommand(badEnv, mockLibrary);
+    expect(cmd).toContain("TOKEN=abcdef");
+  });
 });
