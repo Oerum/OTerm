@@ -106,11 +106,11 @@ fn read_status(repo_root: &Path, detail: bool) -> GitSourceControlStatus {
         is_worktree: repo_root.join(".git").is_file(),
         ..Default::default()
     };
-    if let Ok(output) = git_output(
+    let (has_staged, has_unstaged) = if let Ok(output) = git_output(
         repo_root,
         &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
     ) {
-        parse_porcelain(&output, &mut status, detail);
+        let flags = parse_porcelain(&output, &mut status, detail);
         if status.branch.as_deref() == Some("(detached)") {
             // A legal branch name can collide with porcelain's detached HEAD marker.
             status.branch = git_metadata_dir(repo_root)
@@ -118,14 +118,24 @@ fn read_status(repo_root: &Path, detail: bool) -> GitSourceControlStatus {
                 .filter(|head| head.trim_end() == "ref: refs/heads/(detached)")
                 .map(|_| "(detached)".into());
         }
-    }
-    let (staged_add, staged_del) = apply_numstat(
-        repo_root,
-        &["diff", "--cached", "--numstat", "-z"],
-        &mut status.staged,
-    );
-    let (unstaged_add, unstaged_del) =
-        apply_numstat(repo_root, &["diff", "--numstat", "-z"], &mut status.changes);
+        flags
+    } else {
+        (false, false)
+    };
+    let (staged_add, staged_del) = if has_staged {
+        apply_numstat(
+            repo_root,
+            &["diff", "--cached", "--numstat", "-z"],
+            &mut status.staged,
+        )
+    } else {
+        (0, 0)
+    };
+    let (unstaged_add, unstaged_del) = if has_unstaged {
+        apply_numstat(repo_root, &["diff", "--numstat", "-z"], &mut status.changes)
+    } else {
+        (0, 0)
+    };
     status.additions = staged_add.saturating_add(unstaged_add);
     status.deletions = staged_del.saturating_add(unstaged_del);
     for entry in &mut status.untracked {
@@ -136,7 +146,12 @@ fn read_status(repo_root: &Path, detail: bool) -> GitSourceControlStatus {
     status
 }
 
-fn parse_porcelain(output: &str, status: &mut GitSourceControlStatus, detail: bool) {
+fn parse_porcelain(
+    output: &str,
+    status: &mut GitSourceControlStatus,
+    detail: bool,
+) -> (bool, bool) {
+    let (mut has_staged, mut has_unstaged) = (false, false);
     let mut records = output.split_terminator('\0');
     while let Some(record) = records.next() {
         let Some((kind, fields)) = record.split_once(' ') else {
@@ -171,11 +186,12 @@ fn parse_porcelain(output: &str, status: &mut GitSourceControlStatus, detail: bo
         let Some(path) = fields.nth(field_count - 2) else {
             continue;
         };
-        for (&code, staged, entries) in [
-            (index, true, &mut status.staged),
-            (worktree, false, &mut status.changes),
+        for (&code, staged, flag, entries) in [
+            (index, true, &mut has_staged, &mut status.staged),
+            (worktree, false, &mut has_unstaged, &mut status.changes),
         ] {
             if code != b'.' {
+                *flag = true;
                 status.changed_files += 1;
                 if detail {
                     entries.push(file_entry(
@@ -188,6 +204,7 @@ fn parse_porcelain(output: &str, status: &mut GitSourceControlStatus, detail: bo
             }
         }
     }
+    (has_staged, has_unstaged)
 }
 
 fn parse_branch_header(fields: &str, status: &mut GitSourceControlStatus) {
@@ -380,5 +397,147 @@ mod tests {
         assert_eq!(staged.staged[0].additions, 1);
         assert!(staged.changes.is_empty());
         assert_eq!(detached.branch, None);
+    }
+
+    #[test]
+    fn parse_porcelain_reports_staged_and_unstaged_presence_for_both_modes() {
+        let cases = [
+            ("# branch.head main\0", (false, false)),
+            ("# branch.head main\0? untracked.txt\0", (false, false)),
+            (
+                "1 A. N... 000000 100644 100644 0 0 staged.txt\0",
+                (true, false),
+            ),
+            (
+                "1 .M N... 100644 100644 100644 0 0 dirty.txt\0",
+                (false, true),
+            ),
+            (
+                "2 R. N... 100644 100644 100644 0 0 R100 new.txt\0old.txt\0",
+                (true, false),
+            ),
+            (
+                "u UU N... 100644 100644 100644 100644 0 0 0 conflict.txt\0",
+                (true, true),
+            ),
+        ];
+
+        for (output, expected) in cases {
+            for detail in [false, true] {
+                let mut status = GitSourceControlStatus::default();
+                assert_eq!(parse_porcelain(output, &mut status, detail), expected);
+                if !detail {
+                    assert!(status.staged.is_empty());
+                    assert!(status.changes.is_empty());
+                    assert!(status.untracked.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_source_control_and_git_status_cover_tracking_and_unborn_repos() {
+        let base = std::env::temp_dir().join(format!("oterm-git-sc-{}", uuid::Uuid::new_v4()));
+        let origin = base.join("origin.git");
+        let repo = base.join("repo");
+        let unborn = base.join("unborn");
+        fs::create_dir_all(&origin).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&unborn).unwrap();
+
+        git_run(&origin, &["init", "--bare"]).unwrap();
+        git_run(&repo, &["init", "--initial-branch=main"]).unwrap();
+        git_run(&repo, &["config", "user.email", "t@example.com"]).unwrap();
+        git_run(&repo, &["config", "user.name", "test"]).unwrap();
+        fs::write(repo.join("tracked.txt"), "one\ntwo\nthree\n").unwrap();
+        git_run(&repo, &["add", "tracked.txt"]).unwrap();
+        git_run(&repo, &["commit", "-m", "init"]).unwrap();
+        git_run(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        git_run(&repo, &["push", "-u", "origin", "main"]).unwrap();
+
+        let clean = read_git_status(&repo);
+        assert_eq!(clean.branch.as_deref(), Some("main"));
+        assert_eq!(clean.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(
+            (
+                clean.ahead,
+                clean.behind,
+                clean.changed_files,
+                clean.additions,
+                clean.deletions
+            ),
+            (0, 0, 0, 0, 0)
+        );
+
+        fs::write(repo.join("tracked.txt"), "one\ntwo_v2\n").unwrap();
+        git_run(&repo, &["commit", "-am", "ahead"]).unwrap();
+        fs::write(repo.join("staged.txt"), "s1\ns2\n").unwrap();
+        git_run(&repo, &["add", "staged.txt"]).unwrap();
+        let staged_only = read_git_status(&repo);
+        assert_eq!(
+            (
+                staged_only.changed_files,
+                staged_only.additions,
+                staged_only.deletions
+            ),
+            (1, 2, 0)
+        );
+
+        fs::write(repo.join("tracked.txt"), "one\nchanged\n").unwrap();
+        fs::write(repo.join("## notes.txt"), "u1\nu2\nu3\n").unwrap();
+        let sc = read_source_control(&repo);
+        let summary = read_git_status(&repo);
+        assert_eq!(
+            (
+                sc.ahead,
+                sc.behind,
+                sc.changed_files,
+                sc.additions,
+                sc.deletions
+            ),
+            (1, 0, 3, 3, 1)
+        );
+        assert_eq!(sc.untracked[0].path, "## notes.txt");
+        assert_eq!(sc.untracked[0].additions, 3);
+        assert_eq!(
+            (
+                summary.changed_files,
+                summary.additions,
+                summary.deletions,
+                summary.ahead,
+                summary.behind
+            ),
+            (3, 3, 1, 1, 0)
+        );
+
+        git_run(&unborn, &["init", "--initial-branch=main"]).unwrap();
+        fs::write(unborn.join("new.txt"), "a\nb\n").unwrap();
+        let unborn_sc = read_source_control(&unborn);
+        let unborn_summary = read_git_status(&unborn);
+        assert_eq!(unborn_sc.branch.as_deref(), Some("main"));
+        assert_eq!(unborn_sc.upstream, None);
+        assert_eq!(
+            (
+                unborn_sc.changed_files,
+                unborn_sc.additions,
+                unborn_sc.deletions
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(unborn_sc.untracked[0].additions, 2);
+        assert_eq!(
+            (
+                unborn_summary.changed_files,
+                unborn_summary.additions,
+                unborn_summary.deletions
+            ),
+            (1, 0, 0)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
