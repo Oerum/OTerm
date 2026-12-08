@@ -38,7 +38,11 @@ const OSC_SEQUENCE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const CSI_SEQUENCE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 export function stripAnsiForPrompt(text: string): string {
-  return text.replace(OSC_SEQUENCE, "").replace(CSI_SEQUENCE, "").replace(/\r/g, "");
+  if (!text.includes("\x1b")) {
+    return text.includes("\r") ? text.replace(/\r/g, "") : text;
+  }
+  const stripped = text.replace(OSC_SEQUENCE, "").replace(CSI_SEQUENCE, "");
+  return stripped.includes("\r") ? stripped.replace(/\r/g, "") : stripped;
 }
 
 /** Private-mode CSI leftovers after ESC was dropped (e.g. `[?2004h`, trailing `[?`). */
@@ -156,14 +160,35 @@ export function detectShellPrompt(text: string): { cwd: string } | null {
   return null;
 }
 
+function findTrailingPromptLine(text: string, stripped: boolean): { cwd: string } | null {
+  let end = text.length;
+  while (end > 0) {
+    const lineStart = text.lastIndexOf("\n", end - 1) + 1;
+    const raw = lineStart < end ? text.slice(lineStart, end) : "";
+    const trimmed = (stripped ? raw : stripAnsiForPrompt(raw)).trim();
+    if (trimmed.length > 0) {
+      if (!stripped && lineStart > 1) {
+        const lastOsc = text.lastIndexOf("\x1b]", lineStart - 2);
+        if (lastOsc !== -1) {
+          const bel = text.indexOf("\x07", lastOsc + 2);
+          const esc = text.indexOf("\x1b", lastOsc + 2);
+          if ((bel === -1 || bel >= lineStart) && (esc === -1 || esc >= lineStart)) {
+            return findTrailingPromptLine(stripAnsiForPrompt(text), true);
+          }
+        }
+      }
+      return detectShellPrompt(trimmed);
+    }
+    end = lineStart - 1;
+  }
+  return null;
+}
+
 /** Match a shell prompt only on the last non-empty line of PTY output. */
 export function detectTrailingShellPrompt(text: string): { cwd: string } | null {
-  const lines = stripAnsiForPrompt(text)
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return null;
-  return detectShellPrompt(lines[lines.length - 1]!);
+  // Scan backwards line-by-line so rolling 8KB buffers avoid stripping and splitting earlier lines.
+  // Only OSC sequences (\x1b]...\x07|\x1b\\) can span \n; fall back if one crosses lineStart.
+  return findTrailingPromptLine(text, false);
 }
 
 const PROMPT_SCAN_MAX = 8192;

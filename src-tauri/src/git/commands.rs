@@ -23,14 +23,15 @@ use super::rebase::{get_rebase_todo, git_rebase_action, set_rebase_todo, RebaseT
 use super::stash::{
     git_stash_apply, git_stash_drop, git_stash_list, git_stash_pop, git_stash_save, StashInfo,
 };
+use super::status::{resolve_git_status, resolve_source_control};
 use super::sync::{capture_terminal_output, get_sync_state, update_gui_state, TerminalSyncState};
 use super::{
     checkout_branch, commit_changes, fetch_changes, list_branches, pull_changes, push_changes,
-    read_log, resolve_file_diff, resolve_git_status, resolve_read_working_file,
-    resolve_source_control, resolve_staged_diff, resolve_write_working_file, revert_hunk,
-    revert_tracked_paths, revert_untracked_paths, stage_hunk, stage_paths, sync_changes,
-    unstage_hunk, unstage_paths, GitBranchList, GitCommitEntry, GitFileDiff,
-    GitSourceControlStatus, GitStagedDiffContext, GitStatus, GitWorkingFile,
+    read_log, resolve_file_diff, resolve_read_working_file, resolve_staged_diff,
+    resolve_write_working_file, revert_hunk, revert_tracked_paths, revert_untracked_paths,
+    stage_hunk, stage_paths, sync_changes, unstage_hunk, unstage_paths, GitBranchList,
+    GitCommitEntry, GitFileDiff, GitSourceControlStatus, GitStagedDiffContext, GitStatus,
+    GitWorkingFile,
 };
 
 async fn blocking_git<T, F>(f: F) -> Result<T, String>
@@ -45,14 +46,14 @@ where
 
 #[tauri::command]
 pub async fn git_status(path: Option<String>) -> Result<GitStatus, String> {
-    blocking_git(move || resolve_git_status(path)).await
+    resolve_git_status(path).await
 }
 
 #[tauri::command]
 pub async fn git_source_control_status(
     path: Option<String>,
 ) -> Result<GitSourceControlStatus, String> {
-    blocking_git(move || resolve_source_control(path)).await
+    resolve_source_control(path).await
 }
 
 #[tauri::command]
