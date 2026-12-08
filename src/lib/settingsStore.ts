@@ -11,6 +11,8 @@ const MIGRATION_KEYS = [
 ] as const;
 
 const cache = new Map<string, string>();
+const latestWriteSeq = new Map<string, number>();
+let writeSeq = 0;
 let initPromise: Promise<void> | undefined;
 
 export async function initSettingsStore(): Promise<void> {
@@ -48,6 +50,7 @@ async function loadSettingsStore(): Promise<void> {
 
   const all = await invoke<Record<string, string>>("settings_get_all");
   cache.clear();
+  latestWriteSeq.clear();
   for (const [key, value] of Object.entries(all)) {
     cache.set(key, value);
   }
@@ -58,8 +61,27 @@ export function getSetting(key: string): string | null {
 }
 
 export async function setSetting(key: string, value: string): Promise<void> {
+  const seq = ++writeSeq;
+  const hadPrevious = cache.has(key);
+  const previous = cache.get(key);
+  latestWriteSeq.set(key, seq);
   cache.set(key, value);
-  await invoke("settings_set", { key, value });
+  try {
+    await invoke("settings_set", { key, value });
+  } catch (error) {
+    if (latestWriteSeq.get(key) === seq) {
+      if (hadPrevious && previous !== undefined) {
+        cache.set(key, previous);
+      } else {
+        cache.delete(key);
+      }
+    }
+    throw error;
+  } finally {
+    if (latestWriteSeq.get(key) === seq) {
+      latestWriteSeq.delete(key);
+    }
+  }
 }
 
 export interface PersistedSettingsOptions<T> {

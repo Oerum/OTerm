@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, onUnmounted } from "vue";
 import {
   ALL_KEYBIND_ACTIONS,
   type KeybindAction,
@@ -84,6 +84,7 @@ const groups = [
 ];
 
 const searchQuery = ref("");
+const searchInputRef = ref<HTMLInputElement | null>(null);
 const recordingAction = ref<KeybindAction | null>(null);
 
 const currentBindings = ref<Record<KeybindAction, Keybind>>(
@@ -113,6 +114,11 @@ const filteredGroups = computed(() => {
 });
 
 function startRecording(action: KeybindAction) {
+  if (recordingAction.value === action) {
+    stopRecording();
+    return;
+  }
+  stopRecording();
   recordingAction.value = action;
   window.addEventListener("keydown", handleKeydown, true);
 }
@@ -121,6 +127,13 @@ function stopRecording() {
   recordingAction.value = null;
   window.removeEventListener("keydown", handleKeydown, true);
 }
+
+function clearSearch() {
+  searchQuery.value = "";
+  searchInputRef.value?.focus();
+}
+
+onUnmounted(stopRecording);
 
 async function handleKeydown(event: KeyboardEvent) {
   if (!recordingAction.value) return;
@@ -136,10 +149,20 @@ async function handleKeydown(event: KeyboardEvent) {
   const newBind = parseKeyboardEventToKeybind(event);
   if (newBind) {
     const action = recordingAction.value;
-    currentBindings.value[action] = newBind;
-    await setKeybind(action, newBind);
-    pushAppToast(`Shortcut for "${actionLabels[action]}" updated`, "success");
     stopRecording();
+    try {
+      await setKeybind(action, newBind);
+      currentBindings.value[action] = newBind;
+      pushAppToast(`Shortcut for "${actionLabels[action]}" updated`, "success");
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string" && error.trim()
+            ? error
+            : "Failed to save shortcut";
+      pushAppToast(message, "error");
+    }
   }
 }
 </script>
@@ -156,23 +179,31 @@ async function handleKeydown(event: KeyboardEvent) {
 
       <div class="relative w-full sm:w-64">
         <input
+          ref="searchInputRef"
           v-model="searchQuery"
           type="text"
           placeholder="Search shortcuts..."
+          aria-label="Search shortcuts"
           class="w-full rounded-md border border-[var(--oterm-border)] bg-[var(--oterm-bg)] py-1.5 pl-3 pr-8 text-sm text-[var(--oterm-text)] placeholder-[var(--oterm-muted)] focus:border-[var(--oterm-accent)] focus:outline-none"
+          @focus="stopRecording"
         />
         <button
           v-if="searchQuery"
-          class="absolute right-2.5 top-2 text-[var(--oterm-muted)] hover:text-[var(--oterm-text)]"
+          type="button"
+          class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--oterm-muted)] hover:text-[var(--oterm-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-bg)]"
           aria-label="Clear search"
-          @click="searchQuery = ''"
+          @click="clearSearch"
         >
-          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
           </svg>
         </button>
       </div>
     </div>
+
+    <p class="sr-only" aria-live="polite">
+      {{ recordingAction ? `Recording shortcut for ${actionLabels[recordingAction]}. Press keys or Escape to cancel.` : "" }}
+    </p>
 
     <div v-if="filteredGroups.length === 0" class="rounded-lg border border-[var(--oterm-border)] p-8 text-center text-sm text-[var(--oterm-muted)]">
       No shortcuts matching "{{ searchQuery }}"
@@ -198,16 +229,24 @@ async function handleKeydown(event: KeyboardEvent) {
               {{ actionLabels[action] }}
             </div>
             <button
-              class="min-w-[120px] rounded-md border border-[var(--oterm-border)] px-3 py-1.5 text-sm transition focus:outline-none"
+              type="button"
+              class="min-w-[120px] rounded-md border border-[var(--oterm-border)] px-3 py-1.5 text-sm transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-panel)]"
               :class="
                 recordingAction === action
                   ? 'bg-[var(--oterm-accent)] text-black border-transparent shadow-[0_0_0_2px_rgba(0,229,186,0.3)] font-medium'
                   : 'bg-white/5 hover:bg-white/10 text-[var(--oterm-text)]'
               "
+              :aria-pressed="recordingAction === action"
+              :aria-label="
+                recordingAction === action
+                  ? `Recording shortcut for ${actionLabels[action]}. Press keys or Escape to cancel.`
+                  : `Change shortcut for ${actionLabels[action]}: ${formatKeybind(currentBindings[action])}`
+              "
               @click="startRecording(action)"
+              @blur="recordingAction === action && stopRecording()"
             >
               <template v-if="recordingAction === action">
-                Recording...
+                Press keys… (Esc)
               </template>
               <template v-else>
                 {{ formatKeybind(currentBindings[action]) }}
