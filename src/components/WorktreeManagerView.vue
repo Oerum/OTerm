@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef, watch } from "vue";
+import { nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import {
   listGitWorktrees,
   removeGitWorktree,
@@ -26,10 +26,36 @@ const statuses = ref<Record<string, GitSourceControlStatus>>({});
 const loading = ref(true);
 const error = ref<string | null>(null);
 const busy = ref(false);
+const expandedRemovePath = ref<string | null>(null);
+const removeRefs = new Map<string, HTMLElement>();
+let switchingRemoveFocus = false;
+
+function setRemoveRef(key: string, el: unknown) {
+  if (el && typeof (el as HTMLElement).focus === "function") removeRefs.set(key, el as HTMLElement);
+  else removeRefs.delete(key);
+}
+
+async function setRemoveExpanded(path: string | null, focusKey?: string) {
+  if (path && busy.value) return;
+  switchingRemoveFocus = true;
+  expandedRemovePath.value = path;
+  await nextTick();
+  if (focusKey && expandedRemovePath.value === path) removeRefs.get(focusKey)?.focus();
+  switchingRemoveFocus = false;
+}
+
+function onRemoveFocusOut(event: FocusEvent, path: string) {
+  if (switchingRemoveFocus || expandedRemovePath.value !== path) return;
+  const container = event.currentTarget as HTMLElement | null;
+  const next = event.relatedTarget as Node | null;
+  if (container && next && typeof container.contains === "function" && container.contains(next)) return;
+  expandedRemovePath.value = null;
+}
 
 async function loadWorktrees() {
   loading.value = true;
   error.value = null;
+  expandedRemovePath.value = null;
   try {
     worktrees.value = await listGitWorktrees(props.repoRoot);
     for (const wt of worktrees.value) {
@@ -74,6 +100,7 @@ async function deleteWorktree(worktree: GitWorktreeInfo, forceBranch: boolean) {
     ? `Are you sure you want to remove the worktree at ${worktree.path} AND delete its branch '${worktree.branch}'?`
     : `Are you sure you want to remove the worktree at ${worktree.path}?`;
   if (!confirm(msg)) return;
+  expandedRemovePath.value = null;
   busy.value = true;
   try {
     try {
@@ -224,35 +251,43 @@ async function deleteWorktree(worktree: GitWorktreeInfo, forceBranch: boolean) {
           <div class="flex items-center gap-1 border-t border-[var(--oterm-border)] bg-[var(--oterm-bg)] p-1.5">
             <button
               type="button"
-              class="flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium text-[var(--oterm-text)] hover:bg-white/5 focus:bg-white/5 focus:outline-none disabled:opacity-40"
+              class="flex flex-1 items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium text-[var(--oterm-text)] hover:bg-white/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-bg)] disabled:opacity-40"
               :disabled="busy"
               title="Open terminal in this worktree"
+              :aria-label="`Open terminal in ${getFolderName(wt.path)}`"
               @click="openTerminal(wt)"
             >
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
                 <path d="M2.5 4.5l3.5 3.5-3.5 3.5M7.5 11.5h6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
               Terminal
             </button>
             <div v-if="!wt.isMain" class="h-3 w-px bg-[var(--oterm-border)] shrink-0" aria-hidden="true" />
-            <div v-if="!wt.isMain" class="group/remove relative flex flex-1">
+            <div v-if="!wt.isMain" class="group/remove relative flex flex-1" @focusout="onRemoveFocusOut($event, wt.path)">
               <button
+                :ref="(el) => setRemoveRef(`trigger:${wt.path}`, el)"
                 type="button"
-                class="flex w-full items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium text-red-400 hover:bg-red-400/10 focus:bg-red-400/10 focus:outline-none disabled:opacity-40 group-hover/remove:hidden"
+                class="flex w-full items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium text-red-400 hover:bg-red-400/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-bg)] disabled:opacity-40"
+                :class="expandedRemovePath === wt.path ? 'hidden' : 'group-hover/remove:hidden'"
                 :disabled="busy"
                 title="Remove worktree"
+                :aria-label="`Remove worktree ${getFolderName(wt.path)}`"
+                :aria-expanded="expandedRemovePath === wt.path"
+                @click="setRemoveExpanded(wt.path, `primary:${wt.path}`)"
               >
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
                   <path d="M3 4h10M5.5 4v-1.5h5V4M6.5 7v5M9.5 7v5M4.5 4l1 9.5a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1l1-9.5" stroke-width="1.2" stroke-linecap="round" />
                 </svg>
                 Remove
               </button>
-              <div class="hidden w-full items-center gap-1 group-hover/remove:flex">
+              <div class="w-full items-center gap-1" :class="expandedRemovePath === wt.path ? 'flex' : 'hidden group-hover/remove:flex'">
                 <button
+                  :ref="(el) => setRemoveRef(`primary:${wt.path}`, el)"
                   type="button"
-                  class="flex flex-1 items-center justify-center rounded-md py-1.5 text-xs font-medium text-red-400 hover:bg-red-400/20 focus:bg-red-400/20 focus:outline-none disabled:opacity-40"
+                  class="flex flex-1 items-center justify-center rounded-md py-1.5 text-xs font-medium text-red-400 hover:bg-red-400/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-bg)] disabled:opacity-40"
                   :disabled="busy"
                   title="Remove worktree only"
+                  :aria-label="`Remove worktree ${getFolderName(wt.path)}`"
                   @click="deleteWorktree(wt, false)"
                 >
                   Worktree
@@ -261,12 +296,24 @@ async function deleteWorktree(worktree: GitWorktreeInfo, forceBranch: boolean) {
                 <button
                   v-if="wt.branch"
                   type="button"
-                  class="flex flex-1 items-center justify-center rounded-md py-1.5 text-xs font-medium text-red-400 hover:bg-red-400/20 focus:bg-red-400/20 focus:outline-none disabled:opacity-40"
+                  class="flex flex-1 items-center justify-center rounded-md py-1.5 text-xs font-medium text-red-400 hover:bg-red-400/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-bg)] disabled:opacity-40"
                   :disabled="busy"
                   title="Remove worktree and delete its branch"
+                  :aria-label="`Remove worktree ${getFolderName(wt.path)} and delete branch ${wt.branch}`"
                   @click="deleteWorktree(wt, true)"
                 >
                   + Branch
+                </button>
+                <button
+                  v-if="expandedRemovePath === wt.path"
+                  type="button"
+                  class="flex shrink-0 items-center justify-center rounded-md px-1.5 py-1.5 text-xs text-[var(--oterm-muted)] hover:bg-white/5 hover:text-[var(--oterm-text)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--oterm-accent)]/50 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--oterm-bg)] disabled:opacity-40"
+                  :disabled="busy"
+                  title="Cancel"
+                  aria-label="Cancel worktree removal"
+                  @click="setRemoveExpanded(null, `trigger:${wt.path}`)"
+                >
+                  ×
                 </button>
               </div>
             </div>

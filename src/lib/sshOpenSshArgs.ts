@@ -7,9 +7,26 @@ import {
 } from "../types/sshSftp";
 import { shellQuote, quoteForShell } from "./shellQuote";
 
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f]/g;
+
 function assertValidHostname(host: string, label: string = "Hostname"): void {
-  if (!host || !/^[\w.:\[\]%-]+$/.test(host.trim())) {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed.startsWith("-") || !/^[\w.:\[\]%-]+$/.test(trimmed)) {
     throw new Error(`Invalid characters in ${label} to prevent shell injection.`);
+  }
+}
+
+function assertSafeArgValue(value: string, label: string): string {
+  if (CONTROL_CHARS_RE.test(value)) {
+    throw new Error(`Invalid control characters in ${label}.`);
+  }
+  return value;
+}
+
+function assertValidPort(port: number, label: string): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid ${label}.`);
   }
 }
 
@@ -18,8 +35,13 @@ function resolveJumpHost(endpoint: SshEndpoint, library: SshSftpLibrary): string
   const jump = library.endpoints.find((item) => item.id === endpoint.jumpHostId);
   if (!jump) return null;
   assertValidHostname(jump.host, "jump host");
+  assertValidPort(jump.port, "jump host port");
+  if (CONTROL_CHARS_RE.test(jump.username) || /[,\s@]/.test(jump.username)) {
+    throw new Error("Invalid characters in jump host username.");
+  }
   const port = jump.port === 22 ? "" : `:${jump.port}`;
-  return `${jump.username}@${jump.host.trim()}${port}`;
+  const userPrefix = jump.username ? `${jump.username}@` : "";
+  return `${userPrefix}${jump.host.trim()}${port}`;
 }
 
 function backspaceSnippet(mode: SshEndpoint["backspace"]): string | null {
@@ -38,6 +60,7 @@ const VALID_ENV_KEY = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
 function buildOpenSshOptions(endpoint: SshEndpoint, library: SshSftpLibrary): string[] {
   const args: string[] = [];
+  assertValidPort(endpoint.port, "target port");
   if (endpoint.port !== 22) args.push("-p", String(endpoint.port));
   if (endpoint.agentForwarding) args.push("-A");
 
@@ -46,10 +69,11 @@ function buildOpenSshOptions(endpoint: SshEndpoint, library: SshSftpLibrary): st
 
   if (endpoint.proxy.type !== "none" && endpoint.proxy.host.trim()) {
     assertValidHostname(endpoint.proxy.host, "proxy host");
-    const proxyHost = endpoint.proxy.host.trim();
+    // Escape '%' as '%%' so OpenSSH does not expand tokens like '%r' inside ProxyCommand.
+    const proxyHost = endpoint.proxy.host.trim().replace(/%/g, "%%");
     if (proxyHost) {
       const parsedPort = Number(endpoint.proxy.port);
-      const proxyPort = Number.isInteger(parsedPort) && parsedPort > 0
+      const proxyPort = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
         ? parsedPort
         : (endpoint.proxy.type === "http" ? 8080 : 1080);
       if (endpoint.proxy.type === "socks5") {
@@ -68,11 +92,12 @@ function buildOpenSshOptions(endpoint: SshEndpoint, library: SshSftpLibrary): st
   }
 
   const auth = endpointAuthMethod(endpoint);
-  const keyPath = endpointKeyPath(endpoint, library.identities);
-  if (auth !== "password" && auth !== "agent" && keyPath?.trim()) {
-    args.push("-i", keyPath.trim());
+  const keyPath = endpointKeyPath(endpoint, library.identities)?.trim();
+  if (auth !== "password" && auth !== "agent" && keyPath) {
+    assertSafeArgValue(keyPath, "identity key path");
+    args.push("-i", keyPath);
   }
-  if (auth === "fido2" && keyPath?.trim()) {
+  if (auth === "fido2" && keyPath) {
     args.push("-o", "IdentitiesOnly=yes");
   }
 
@@ -85,10 +110,10 @@ function buildEnvPrefix(
 ): string {
   const usePowerShell = shellId === "pwsh" || shellId === "powershell";
 
-  // Sanitize keys and strip newlines from values to prevent command injection in terminal payloads
+  // Sanitize keys and strip control chars from values to prevent command injection in terminal payloads
   const validEntries = Object.entries(env)
     .filter(([key]) => VALID_ENV_KEY.test(key))
-    .map(([key, value]) => [key, value.replace(/[\r\n]/g, "")] as const);
+    .map(([key, value]) => [key, value.replace(CONTROL_CHARS_GLOBAL_RE, "")] as const);
 
   if (usePowerShell) {
     const parts = validEntries.map(
@@ -117,9 +142,13 @@ function buildOpenSshCommand(
   const env = { ...encodingEnv(endpoint.encoding), ...endpoint.environment };
   const envPrefix = buildEnvPrefix(env, shellId);
 
+  const startupSnippet = endpoint.startupSnippet.trim();
+  if (startupSnippet) {
+    assertSafeArgValue(startupSnippet, "startup snippet");
+  }
   const snippets = [
     backspaceSnippet(endpoint.backspace),
-    endpoint.startupSnippet.trim() || null,
+    startupSnippet || null,
   ].filter(Boolean);
 
   if (snippets.length) {
@@ -163,6 +192,7 @@ export function buildTerminalLaunchCommand(
   shellId?: string,
 ): string {
   assertValidHostname(endpoint.host, "target host");
+  assertSafeArgValue(endpoint.username, "username");
   if (endpoint.connectionType === "mosh") {
     return buildMoshCommand(endpoint, library, shellId);
   }
