@@ -8,6 +8,7 @@ import {
   type DragGroupSectionTarget,
 } from "../composables/useTerminalTabDragReorder";
 import { getGitStatus } from "../lib/gitApi";
+import { createGitRefreshQueue } from "../lib/gitRefreshQueue";
 import {
   buildFeatureEntries,
   buildTerminalEntries,
@@ -47,6 +48,8 @@ const props = defineProps<{
   defaultShellId: string;
   canReopenClosed: boolean;
   gitRefreshToken?: number;
+  gitExplicitRefreshToken?: number;
+  gitPollingEnabled?: boolean;
   activePaneGit?: {
     paneId: string;
     branch: string | null;
@@ -320,79 +323,84 @@ async function fetchPaneGit(cwd: string): Promise<PaneGitInfo> {
   }
 }
 
-async function refreshGitForPane(paneId: string, cwd: string) {
+const paneCwds = computed(() => {
+  const cwds = new Map<string, string>();
+  for (const tab of props.tabs) {
+    if (!isTerminalTab(tab)) continue;
+    for (const pane of tab.panes) {
+      if (pane.cwd) cwds.set(pane.id, pane.cwd);
+    }
+  }
+  return cwds;
+});
+
+let gitGeneration = 0;
+let menuCwds = new Set<string>();
+const gitRefresh = createGitRefreshQueue(async ({ full: allPanes, explicit }) => {
+  if (!explicit && props.gitPollingEnabled === false) return;
+  const generation = gitGeneration;
+  const panes = paneCwds.value;
+  const selected = menuCwds;
+  menuCwds = new Set();
+  const cwds = new Set([...panes.values()].filter((cwd) => allPanes || selected.has(cwd)));
+  if (!cwds.size) return;
+  const results = new Map(await Promise.all([...cwds].map(async (cwd) => (
+    [cwd, await fetchPaneGit(cwd)] as const
+  ))));
+  if (generation !== gitGeneration) return;
+
   const next = new Map(gitByPane.value);
-  next.set(paneId, await fetchPaneGit(cwd));
-  gitByPane.value = next;
-}
-
-async function refreshGitForAllPanes() {
-  const cwds = new Set<string>();
-  for (const tab of props.tabs) {
-    if (!isTerminalTab(tab)) continue;
-    for (const pane of tab.panes) {
-      if (pane.cwd) cwds.add(pane.cwd);
-    }
-  }
-
-  const results = new Map<string, PaneGitInfo>();
-  await Promise.all(
-    Array.from(cwds).map(async (cwd) => {
-      results.set(cwd, await fetchPaneGit(cwd));
-    }),
-  );
-
-  const next = new Map(gitByPane.value);
-  for (const tab of props.tabs) {
-    if (!isTerminalTab(tab)) continue;
-    for (const pane of tab.panes) {
-      const res = results.get(pane.cwd);
-      if (res) next.set(pane.id, res);
-    }
+  for (const [paneId, cwd] of panes) {
+    const res = results.get(cwd);
+    if (res) next.set(paneId, res);
   }
   gitByPane.value = next;
-}
-
-// ⚡ Bolt Optimization: Use single-pass string building for pane signature
-// Prevents array allocation for intermediate arrays on every computed re-evaluation.
-const paneCwdSignature = computed(() => {
-  let sig = "";
-  for (const tab of props.tabs) {
-    if (!isTerminalTab(tab)) continue;
-    for (const pane of tab.panes) {
-      if (sig) sig += "|";
-      sig += `${pane.id}:${pane.cwd}`;
-    }
-  }
-  return sig;
 });
 
 let gitRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let pollingInterval: number | undefined;
 
-function scheduleGitRefresh() {
+watch(paneCwds, (current, previous) => {
+  if (previous && current.size === previous.size && [...current].every(([id, cwd]) => previous.get(id) === cwd)) {
+    return;
+  }
+  gitGeneration += 1;
+  if (previous && gitByPane.value.size) {
+    gitByPane.value = new Map([...gitByPane.value].filter(([id]) => (
+      current.has(id) && previous.get(id) === current.get(id)
+    )));
+  }
   if (gitRefreshTimer) clearTimeout(gitRefreshTimer);
+  gitRefreshTimer = null;
+  if (props.gitPollingEnabled === false) return;
   gitRefreshTimer = setTimeout(() => {
-    void refreshGitForAllPanes();
+    gitRefreshTimer = null;
+    if (props.gitPollingEnabled !== false) void gitRefresh.refresh(true);
   }, 300);
-}
-
-watch(paneCwdSignature, scheduleGitRefresh, { immediate: true });
+}, { immediate: true, flush: "sync" });
 
 watch(
-  () => props.gitRefreshToken,
-  () => {
-    void refreshGitForAllPanes();
+  [() => props.gitRefreshToken, () => props.gitExplicitRefreshToken],
+  ([, explicitToken], [, previousExplicitToken]) => {
+    const explicit = explicitToken !== previousExplicitToken;
+    if (!explicit && props.gitPollingEnabled === false) return;
+    if (gitRefreshTimer) clearTimeout(gitRefreshTimer);
+    gitRefreshTimer = null;
+    void gitRefresh.refresh(true, explicit);
   },
 );
 
 onMounted(() => {
   pollingInterval = window.setInterval(() => {
-    void refreshGitForAllPanes();
+    if (props.gitPollingEnabled !== false && !gitRefreshTimer && !gitRefresh.busy()) {
+      void gitRefresh.refresh(true);
+    }
   }, 10000);
 });
 
 onBeforeUnmount(() => {
+  gitGeneration += 1;
+  gitRefresh.dispose();
   if (gitRefreshTimer) clearTimeout(gitRefreshTimer);
   window.clearInterval(pollingInterval);
 });
@@ -404,7 +412,10 @@ function selectFeatureTab(tabId: string) {
 watch(openMenuEntryId, (entryId) => {
   if (!entryId) return;
   const entry = terminalEntries.value.find((item) => item.entryId === entryId);
-  if (entry) void refreshGitForPane(entry.paneId, entry.cwd);
+  if (entry) {
+    menuCwds.add(entry.cwd);
+    void gitRefresh.refresh(false, true);
+  }
 });
 
 function toggleNewMenu() {

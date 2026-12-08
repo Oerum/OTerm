@@ -18,10 +18,33 @@ interface EditableComposerSpan {
   isMultiline: boolean;
 }
 
+interface AcknowledgedMenuContext {
+  span: EditableComposerSpan;
+  physicalEnd: number | null;
+  fencedHeadings: ReadonlySet<number>;
+  isSubmittedHeading?: SubmittedHeadingTest;
+}
+
+export type SubmittedHeadingTest = (
+  rows: readonly StructuralMenuRow[], headerIdx: number, firstSelectableIdx: number, acknowledgedHeadIdx: number,
+) => boolean;
+
+interface MenuDisplayRoles {
+  kind: ParsedChoiceOption["kind"] | "flat";
+  first: number;
+  last: number;
+  selected: number;
+  footer: number;
+  bareDots?: boolean;
+  commonBarDots?: boolean;
+}
+
 export interface LiveViewportMenuAnalysis {
   editableSpan: EditableComposerSpan | null;
   fencedIndices: ReadonlySet<number>;
   menu: StructuralMenuMatch | null;
+  /** Private display comparison facts, in the chosen projection's logical row coordinates. */
+  displayRoles?: MenuDisplayRoles;
   /**
    * True when a tall headerless choice run (numbered, checkbox, or radio) reaches the physical top
    * edge of a scrolled viewport (`isTopClipped && count >= 3`) in an ambiguous state — produces no
@@ -41,7 +64,19 @@ export const HOOKS_REVIEW_HEADER_RE =
   /^\s*[│┃]?\s*(?:hooks?\s+need\s+review|\d+\s+hooks?\s+(?:are|is)\s+(?:new|changed|new\s+or\s+changed)\b|hooks?\s+can\s+run\s+outside\s+the\s+sandbox\s+after\s+you\s+trust\s+them)\b/i;
 
 export const APPROVAL_PROMPT_RE =
-  /\b(?:do\s+you\s+want\s+to\s+(?:run|execute|create|edit|modify|delete|write|proceed|allow|make|use)|would\s+you\s+like\s+to\s+(?:run|execute|make|apply|allow|approve|proceed)|allow\s+(?:this\s+)?(?:command|tool|edit|action|write|access|mcp|bash|shell|powershell|execution|claude|codex|agy)|approve\s+(?:this\s+)?(?:command|tool|edit|patch|action|execution|changes)|run\s+(?:this\s+)?command\?|permission\s+(?:required|needed|requested)|approval\s+(?:required|requested|needed)|quick\s+safety\s+check|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|do\s+you\s+trust\s+(?:the\s+files\s+in\s+)?this\s+(?:folder|workspace|directory|project))\b/i;
+  /\b(?:run\s+(?:this\s+)?command\?(?!\w)|(?:do\s+you\s+want\s+to\s+(?:run|execute|create|edit|modify|delete|write|proceed|allow|make|use)|would\s+you\s+like\s+to\s+(?:run|execute|make|apply|allow|approve|proceed)|allow\s+(?:this\s+)?(?:command|tool|edit|action|write|access|mcp|bash|shell|powershell|execution|claude|codex|agy)|approve\s+(?:this\s+)?(?:command|tool|edit|patch|action|execution|changes)|permission\s+(?:required|needed|requested)|approval\s+(?:required|requested|needed)|quick\s+safety\s+check|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|do\s+you\s+trust\s+(?:the\s+files\s+in\s+)?this\s+(?:folder|workspace|directory|project))\b)/i;
+
+export function isQuotedApprovalPhrase(line: string): boolean {
+  const match = APPROVAL_PROMPT_RE.exec(line);
+  if (!match) return false;
+  const before = line.slice(0, match.index);
+  if (/["'`]\s*$/.test(before)) return true;
+  let doubleQuotes = 0;
+  for (let i = 0; i < before.length; i += 1) {
+    if (before[i] === '"') doubleQuotes += 1;
+  }
+  return doubleQuotes % 2 === 1;
+}
 
 export const PICKER_CONTROL_HINT_RE =
   /(?:(?:↑\/↓|▲\/▼)(?!\s*(?:(?:for|to\s+browse|to\s+cycle|to\s+recall|to\s+navigate)\s+)?history\b)|(?:[↑↓▲▼]|up\/down)\s*(?:to\s+)?(?:navigate|move|select|choose)(?!\s+history\b)|\b(?:enter\s+(?:to\s+)?(?:select|submit|confirm)|up\/down(?!\s*(?:(?:for|to\s+browse|to\s+cycle|to\s+recall|to\s+navigate)\s+)?history\b)|space\s+to\s+toggle|submit\s+answers?|type\s+something|type\s+your\s+answer|select\s+an\s+option|question\s+\d+\s*\/\s*\d+|esc\s+(?:to\s+)?skip)\b|\[\s*(?:Next|Previous|Done)\s*\])/i;
@@ -57,6 +92,7 @@ const SELECTION_OR_CONFIRM_FOOTER_RE =
 
 export const CHOICE_VERB_HEADER_RE =
   /^(?:step\s+\d+(?:\s*(?:of|\/)\s*\d+)?\s*[:·—–-]\s*)?(?:please\s+)?(?:select|choose|pick)\s+(?:an?\s+|the\s+|your\s+)?[a-z][a-z0-9\s/_-]{1,48}[:?]?$/i;
+export const MAX_CHOICE_HEADING_LENGTH = 140;
 
 export const NON_EDITABLE_SELECTOR_ROW_RE = /^\s*[│┃]?\s*[▸▶●]\s*\S/;
 
@@ -197,7 +233,8 @@ function parseStandaloneIdleComposerFooter(text: string): ParsedIdleComposerFoot
         hasBareMode = true;
       } else if (
         STANDALONE_IDLE_FOOTER_COMPANION_RE.test(seg) ||
-        STANDALONE_IDLE_FOOTER_MODEL_SEGMENT_RE.test(seg)
+        STANDALONE_IDLE_FOOTER_MODEL_SEGMENT_RE.test(seg) ||
+        /^gemini 4 (?:neon|carbon)$/i.test(seg)
       ) {
         hasCompanion = true;
       } else {
@@ -228,6 +265,8 @@ const PASSIVE_STATUS_BAR_RE =
   /^\s{1,4}(?:[│┃]\s*)?[a-z0-9][a-z0-9._\s/-]{1,40}\s+[·•|]\s+(?:[^·•|\r\n]{1,32}\s+[·•|]\s+)?(?:[~./\\]|[a-z]:\\|\S*(?:\/|\\)\S*)/i;
 const MARKDOWN_FENCE_OPEN_RE = /^\s*(?:[│┃]\s*)?(`{3,})[^`]*$/;
 const MARKDOWN_FENCE_CLOSE_RE = /^\s*(?:[│┃]\s*)?(`{3,})\s*(?:[│┃]\s*)?$/;
+const TILDE_FENCE_OPEN_RE = /^\s*(?:[│┃]\s*)?(~{3,})[^~]*$/;
+const TILDE_FENCE_CLOSE_RE = /^\s*(?:[│┃]\s*)?(~{3,})\s*(?:[│┃]\s*)?$/;
 const BOX_RULE_RE = /^[\s─━═╭╮╰╯┌┐└┘├┤┬┴┼]+$/;
 const QUOTED_OR_TOOL_OUTPUT_RE =
   /^\s*(?:[+-](?!\s*\d+\.)\s|@@\s|```|"[a-zA-Z0-9_-]+"\s*:|[\[{},]\s*$|⎿|expect\(|assert\b|console\.|logger\.|(?:INFO|WARN|ERROR|DEBUG|TRACE)\b)/;
@@ -276,7 +315,7 @@ export function isExplicitChoiceHeaderLine(inner: string): {
   isHeader: boolean;
   hasQuestionCounter: boolean;
 } {
-  if (!inner || inner.length > 140) {
+  if (!inner || inner.length > MAX_CHOICE_HEADING_LENGTH) {
     return { isHeader: false, hasQuestionCounter: false };
   }
   if (QUESTION_COUNTER_RE.test(inner)) {
@@ -294,12 +333,17 @@ interface ParsedChoiceOption {
   ordinal: number | null;
   hasActiveSelector: boolean;
   bodyCol: number;
+  stateEnd: number;
 }
 
 interface StructuralMenuContext {
   isWorkingLine: (line: string) => boolean;
   isBorderedCancelFooter: (rows: readonly StructuralMenuRow[], idx: number) => boolean;
+  isExactCancelFooter?: (row: StructuralMenuRow) => boolean;
 }
+
+const FLAT_ACTIVE_SELECTOR_RE = /^(?:[❯›▸▶●]\s*\S|>\s+\S)/;
+const HOLLOW_MENU_SELECTOR_RE = /^○\s+\S/;
 
 function parseChoiceOptionRow(row: StructuralMenuRow): ParsedChoiceOption | null {
   if (
@@ -324,7 +368,7 @@ function parseChoiceOptionRow(row: StructuralMenuRow): ParsedChoiceOption | null
   if (activeMatch) {
     hasActiveSelector = true;
     body = (activeMatch[2] ?? activeMatch[4] ?? "").trim();
-  } else if (/^○\s+\S/.test(inner)) {
+  } else if (HOLLOW_MENU_SELECTOR_RE.test(inner)) {
     body = inner.replace(/^○\s+/, "");
   }
 
@@ -333,15 +377,205 @@ function parseChoiceOptionRow(row: StructuralMenuRow): ParsedChoiceOption | null
 
   const numbered = /^(\d+)\.\s+\S/.exec(body);
   if (numbered) {
-    return { kind: "numbered", ordinal: Number(numbered[1]), hasActiveSelector, bodyCol };
+    return { kind: "numbered", ordinal: Number(numbered[1]), hasActiveSelector, bodyCol, stateEnd: 0 };
   }
   if (/^(?:\[[ xX✓✔●]\]|[☐☑☒])\s+\S/.test(body)) {
-    return { kind: "checkbox", ordinal: null, hasActiveSelector, bodyCol };
+    return { kind: "checkbox", ordinal: null, hasActiveSelector, bodyCol, stateEnd: body[0] === "[" ? 3 : 1 };
   }
   if (/^\([ ●xX✓✔]\)\s+\S/.test(body)) {
-    return { kind: "radio", ordinal: null, hasActiveSelector, bodyCol };
+    return { kind: "radio", ordinal: null, hasActiveSelector, bodyCol, stateEnd: 3 };
   }
   return null;
+}
+
+const MENU_DISPLAY_RAIL_RE = /^[│┃]$/;
+// Measure a right column only when every captured character has a known single-cell width.
+export const MENU_DISPLAY_CELL_TEXT_RE = /^[ -~│┃─━═╭╮╰╯┌┐└┘├┤┬┴┼❯›▸▶●○☐☑☒✓✔·↑↓▲▼]+$/;
+const BARRED_DOT_CONTROL_RE = /^\s*[│┃]\s*([●○])\s+\S/;
+
+function readMenuDisplayRight(row: StructuralMenuRow, measuredRight?: (row: StructuralMenuRow) => number): number {
+  if (row.startsWrapped || row.startRawIdx !== row.endRawIdx) return -1;
+  return MENU_DISPLAY_CELL_TEXT_RE.test(row.text) ? row.text.length - 1 : measuredRight?.(row) ?? -1;
+}
+
+function readMenuDisplayOption(row: StructuralMenuRow, idx: number, roles: MenuDisplayRoles, provedLeft = false) {
+  if (idx < roles.first || idx > roles.last) return null;
+  // The marked pass can span descriptions, but only parsed choices own control slots.
+  const choice = roles.kind === "flat" ? null : parseChoiceOptionRow(row);
+  const selected = idx === roles.selected;
+  if (roles.kind !== "flat" && (choice?.kind !== roles.kind || choice.hasActiveSelector !== selected)) return null;
+
+  const raw = row.text;
+  const firstInk = raw.search(/\S|$/);
+  const hasRail = MENU_DISPLAY_RAIL_RE.test(raw[firstInk] ?? "");
+  const left = hasRail && firstInk === leadingSpaceCount(raw) ? firstInk : -1;
+  const start = hasRail ? firstInk + 1 + raw.slice(firstInk + 1).search(/\S|$/) : firstInk;
+  const inner = raw.slice(start);
+  const active = selected && FLAT_ACTIVE_SELECTOR_RE.test(inner);
+  const passive = !selected && (choice || (roles.bareDots && (!hasRail || provedLeft || roles.commonBarDots))) &&
+    HOLLOW_MENU_SELECTOR_RE.test(inner);
+  const selector = active || passive ? start : -1;
+  const marker = selector < 0 ? start : selector + 1 + raw.slice(selector + 1).search(/\S|$/);
+  const stateEnd = choice?.stateEnd ? marker + choice.stateEnd : marker;
+  return { left, selector, marker, stateEnd };
+}
+
+interface MenuDisplaySide {
+  column: number;
+  first: number;
+  last: number;
+}
+
+/** Prove decoration only in the covered portion of the final winning menu. */
+export function observeMenuDisplayFrame(
+  rows: readonly StructuralMenuRow[], startIdx: number, analysis: LiveViewportMenuAnalysis,
+  measuredRight?: (row: StructuralMenuRow) => number,
+  screen?: { readonly lines: readonly string[]; readonly wrappedLines?: readonly boolean[] },
+) {
+  const { menu, displayRoles: roles } = analysis;
+  if (!menu || !roles) return null;
+  const headingIdx = menu.hasHeader ? menu.startIdx : -1;
+  const footerIdx = roles.footer;
+  let left = -1;
+  let right = -1;
+  let count = 0;
+  for (let idx = roles.first; idx <= roles.last; idx += 1) {
+    const row = rows[idx]!;
+    const option = readMenuDisplayOption(row, idx, roles);
+    if (!option) continue;
+    const optionRight = MENU_DISPLAY_RAIL_RE.test(row.text[row.text.length - 1] ?? "")
+      ? readMenuDisplayRight(row, measuredRight) : -1;
+    if (count === 0) {
+      left = option.left;
+      right = optionRight;
+    } else {
+      if (left !== option.left) left = -1;
+      if (right !== optionRight) right = -1;
+    }
+    count += 1;
+  }
+  const selectedSingleton = count === 1 && roles.kind === "flat" && roles.first === roles.last && roles.first === roles.selected;
+  if ((!selectedSingleton && count < 2) || (left < 0 && right < 0)) return null;
+
+  let segmenter: { segment(line: string): { containing(index: number): { segment: string } | undefined } } | undefined;
+  function hasBareRail(line: string, column: number): boolean {
+    const rail = line[column] ?? "";
+    if (!MENU_DISPLAY_RAIL_RE.test(rail)) return false;
+    if (column + 1 === line.length || line.charCodeAt(column + 1) <= 0x7e) return true;
+    // A captured cell can start with a rail glyph and still contain an attached modifier.
+    const Segmenter = (Intl as typeof Intl & {
+      Segmenter?: new (locale?: string, options?: { granularity: "grapheme" }) => NonNullable<typeof segmenter>;
+    }).Segmenter;
+    return Segmenter !== undefined &&
+      (segmenter ??= new Segmenter(undefined, { granularity: "grapheme" })).segment(line).containing(column)?.segment === rail;
+  }
+
+  function hasContinuousPhysicalLeft(row: StructuralMenuRow, column: number): boolean {
+    const { startRawIdx, endRawIdx } = row;
+    if (!screen || !Number.isInteger(startRawIdx) || !Number.isInteger(endRawIdx) ||
+        startRawIdx < 0 || endRawIdx >= screen.lines.length || startRawIdx > endRawIdx) return false;
+    let offset = 0;
+    for (let raw = startRawIdx; raw <= endRawIdx; raw += 1) {
+      const line = screen.lines[raw];
+      if (typeof line !== "string" || screen.wrappedLines?.[raw] !== (raw > startRawIdx) ||
+          leadingSpaceCount(line) !== column || !hasBareRail(line, column)) return false;
+      const fragment = raw === endRawIdx ? line.trimEnd() : line;
+      if (!row.text.startsWith(fragment, offset)) return false;
+      offset += fragment.length;
+    }
+    return offset === row.text.length;
+  }
+
+  function proveSide(column: number, isRight: boolean, leftSide?: MenuDisplaySide | null): MenuDisplaySide | null {
+    if (column < 0 || !roles || !menu) return null;
+    let supported = false;
+    function inspect(idx: number, direction: -1 | 0 | 1): "edge" | "rail" | null {
+      const row = rows[idx]!;
+      if (row.startsWrapped || isRowInEditableOrFence(idx, analysis) ||
+          (direction < 0 && row.endRawIdx + 1 !== rows[idx + 1]!.startRawIdx) ||
+          (direction > 0 && row.startRawIdx !== rows[idx - 1]!.endRawIdx + 1)) return null;
+      if (column !== (isRight ? readMenuDisplayRight(row, measuredRight) : leadingSpaceCount(row.text))) return null;
+      if (row.startRawIdx !== row.endRawIdx && (isRight || !hasContinuousPhysicalLeft(row, column))) return null;
+      const last = row.text.length - 1;
+      const edge = row.text[isRight ? last : column] ?? "";
+      if (isStructuralFrameBoxRule(row.text)) {
+        const opening = /[╭╮┌┐]/.test(row.text);
+        const closing = /[╰╯└┘]/.test(row.text);
+        if ((direction < 0 && closing) || (direction > 0 && opening)) return null;
+        if ((isRight ? /^[╮┐┤╯┘]$/ : /^[╭┌├╰└]$/).test(edge)) supported = true;
+        return opening || closing ? "edge" : "rail";
+      }
+      if (!isRight && row.startRawIdx === row.endRawIdx ? !hasBareRail(row.text, column) : !MENU_DISPLAY_RAIL_RE.test(edge)) return null;
+      if (idx === headingIdx || idx === footerIdx) {
+        if ((!isRight && idx === headingIdx) || (left >= 0 && right >= 0 &&
+            (!isRight || (leftSide && idx >= leftSide.first && idx <= leftSide.last)) &&
+            left === leadingSpaceCount(row.text) && right === readMenuDisplayRight(row, measuredRight) &&
+            MENU_DISPLAY_RAIL_RE.test(row.text[left] ?? "") && MENU_DISPLAY_RAIL_RE.test(row.text[last] ?? ""))) supported = true;
+      } else if (direction !== 0 && isTranscriptOrProseBoundary(row.text)) {
+        return null;
+      }
+      return "rail";
+    }
+
+    for (let idx = roles.first; idx <= roles.last; idx += 1) {
+      // Check physical continuity without letting an option's literal text serve as a boundary.
+      if ((idx > roles.first && rows[idx - 1]!.endRawIdx + 1 !== rows[idx]!.startRawIdx) || inspect(idx, 0) !== "rail") return null;
+    }
+    let first = roles.first;
+    let last = roles.last;
+    for (let idx = first - 1; idx >= startIdx; idx -= 1) {
+      const kind = inspect(idx, -1);
+      if (!kind) break;
+      first = idx;
+      if (kind === "edge") break;
+    }
+    for (let idx = last + 1; idx <= menu.endIdx; idx += 1) {
+      const kind = inspect(idx, 1);
+      if (!kind) break;
+      last = idx;
+      if (kind === "edge") break;
+    }
+    return supported ? { column, first, last } : null;
+  }
+  const leftSide = proveSide(left, false);
+  return { left: leftSide, right: proveSide(right, true, leftSide) };
+}
+
+/** Locate the existing winning control on a hard row whose leading rail stays in the body. */
+export function readMenuDisplayControlSlot(
+  row: StructuralMenuRow, idx: number, roles: NonNullable<LiveViewportMenuAnalysis["displayRoles"]>,
+  frame: ReturnType<typeof observeMenuDisplayFrame>,
+) {
+  const left = frame?.left;
+  if (row.startsWrapped || row.startRawIdx !== row.endRawIdx || (left && idx >= left.first && idx <= left.last)) return null;
+  const option = readMenuDisplayOption(row, idx, roles);
+  if (!option || option.left < 0) return null;
+  const { selector, marker } = option;
+  const start = option.left + 1;
+  for (let i = start; i < marker; i += 1) {
+    if (i !== selector && row.text.charCodeAt(i) !== 0x20) return null;
+  }
+  return { start, selector, marker };
+}
+
+export function readMenuDisplayBody(
+  row: StructuralMenuRow, idx: number, roles: LiveViewportMenuAnalysis["displayRoles"],
+  frame: ReturnType<typeof observeMenuDisplayFrame>,
+  projectedSlot?: { from: number; width: number },
+): string {
+  const left = frame?.left;
+  const right = frame?.right;
+  const raw = row.text;
+  const start = left && idx >= left.first && idx <= left.last ? left.column + 1 : 0;
+  const end = right && idx >= right.first && idx <= right.last ? raw.length - 1 : raw.length;
+  const option = roles && readMenuDisplayOption(row, idx, roles, start > 0);
+  if (!option) return raw.slice(start, end).trim();
+
+  const { selector, marker, stateEnd } = option;
+  const prefix = projectedSlot ? raw.slice(start, projectedSlot.from) + " ".repeat(projectedSlot.width)
+    : selector < 0 ? raw.slice(start, marker) : raw.slice(start, selector) + " " + raw.slice(selector + 1, marker);
+  const content = raw.slice(stateEnd, end);
+  return (prefix + (stateEnd > marker ? content.trimStart() : content)).trim();
 }
 
 function areCompatibleChoiceOptions(
@@ -621,11 +855,14 @@ function hasClosingFramedIdleFooterBelow(
   return false;
 }
 
+type AnchoredChoiceHeader = { headerIdx: number; hasQuestionCounter: boolean; qualified?: CompetingHeading };
+
 function findLocallyAnchoredHeaderAbove(
   rows: readonly StructuralMenuRow[],
   optionStartIdx: number,
   isIgnored?: (idx: number) => boolean,
-): { headerIdx: number; hasQuestionCounter: boolean } | null {
+  qualify?: (headerIdx: number, text: string) => CompetingHeading | null,
+): AnchoredChoiceHeader | null {
   let nonBlankNonRuleAbove = 0;
   let boxRulesCrossed = 0;
   let prevStartRawIdx = rows[optionStartIdx]!.startRawIdx;
@@ -673,9 +910,12 @@ function findLocallyAnchoredHeaderAbove(
     nonBlankNonRuleAbove += 1;
     prevStartRawIdx = row.startRawIdx;
 
-    const check = isExplicitChoiceHeaderLine(inner);
-    if (check.isHeader) {
-      return { headerIdx: i, hasQuestionCounter: check.hasQuestionCounter };
+    if (qualify) {
+      const qualified = qualify(i, inner);
+      if (qualified) return { headerIdx: i, hasQuestionCounter: qualified.counter, qualified };
+    } else {
+      const check = isExplicitChoiceHeaderLine(inner);
+      if (check.isHeader) return { headerIdx: i, hasQuestionCounter: check.hasQuestionCounter };
     }
   }
   return null;
@@ -686,15 +926,18 @@ function evaluateTrailingRowsAfterOptions(
   optionEndIdx: number,
   ctx: StructuralMenuContext,
   isIgnored?: (idx: number) => boolean,
+  isExactCancelFooter?: StructuralMenuContext["isExactCancelFooter"],
 ): {
   valid: boolean;
   footerIdx: number;
+  exactCancelIdx: number;
   hasIdleFooterAfter: boolean;
   onlySinglePassiveStatusBar: boolean;
   trailingNonRuleCount: number;
 } {
   let nonBlankNonRuleBelow = 0;
   let footerIdx = -1;
+  let exactCancelIdx = -1;
   let hasIdleFooterAfter = false;
   let lastTrailingText = "";
   let prevEndRawIdx = rows[optionEndIdx]!.endRawIdx;
@@ -717,6 +960,7 @@ function evaluateTrailingRowsAfterOptions(
       return {
         valid: false,
         footerIdx: -1,
+        exactCancelIdx: -1,
         hasIdleFooterAfter,
         onlySinglePassiveStatusBar: false,
         trailingNonRuleCount: nonBlankNonRuleBelow,
@@ -728,17 +972,15 @@ function evaluateTrailingRowsAfterOptions(
       return {
         valid: false,
         footerIdx: -1,
+        exactCancelIdx: -1,
         hasIdleFooterAfter,
         onlySinglePassiveStatusBar: false,
         trailingNonRuleCount: nonBlankNonRuleBelow,
       };
     }
-    if (
-      nonBlankNonRuleBelow <= 3 &&
-      row.startRawIdx - prevEndRawIdx <= 3 &&
-      isAnchoredMenuFooterLine(rows, j, true, ctx)
-    ) {
-      footerIdx = j;
+    if (nonBlankNonRuleBelow <= 3 && row.startRawIdx - prevEndRawIdx <= 3) {
+      if (isAnchoredMenuFooterLine(rows, j, true, ctx)) footerIdx = j;
+      else if (isExactCancelFooter?.(row)) exactCancelIdx = j;
     }
     if (isStandaloneIdleComposerFooter(row.text)) {
       hasIdleFooterAfter = true;
@@ -755,6 +997,7 @@ function evaluateTrailingRowsAfterOptions(
   return {
     valid: true,
     footerIdx,
+    exactCancelIdx,
     hasIdleFooterAfter,
     onlySinglePassiveStatusBar,
     trailingNonRuleCount: nonBlankNonRuleBelow,
@@ -797,6 +1040,15 @@ function matchEditablePromptHead(text: string): EditablePromptHeadMatch | null {
     boxBodyIndent,
     boxPromptGap,
   };
+}
+
+export function isOuterEditablePromptHead(text: string): boolean {
+  const head = matchEditablePromptHead(text);
+  return head !== null && isOuterDraftHead(head);
+}
+
+function isOuterDraftHead(head: EditablePromptHeadMatch): boolean {
+  return head.hasBoxBorder ? head.boxPromptGap < 2 : head.leadingSpaces === 0;
 }
 
 function findRowIndexAtRawY(rows: readonly StructuralMenuRow[], cy: number): number {
@@ -851,7 +1103,7 @@ function isDraftInternalHorizontalRule(
   return !/[╭╮╰╯┌┐└┘├┤┬┴┼]/.test(row.text);
 }
 
-function isStructuralFrameBoxRule(text: string): boolean {
+export function isStructuralFrameBoxRule(text: string): boolean {
   return isBoxRuleLine(text) && (leadingSpaceCount(text) < 2 || /[╭╮╰╯┌┐└┘├┤┬┴┼]/.test(text));
 }
 
@@ -864,28 +1116,39 @@ function updateFenceState(text: string, openTickLen: number): number {
   return close && close[1]!.length >= openTickLen ? 0 : openTickLen;
 }
 
-function computeBalancedFencedIndices(rows: readonly StructuralMenuRow[]): ReadonlySet<number> {
-  const fenced = new Set<number>();
+function computeMenuFences(rows: readonly StructuralMenuRow[], collectHeadingFences: boolean) {
+  const fencedIndices = new Set<number>();
+  const fencedHeadings = new Set<number>();
   let openIdx = -1;
   let openTickLen = 0;
+  let headingFence: string | null = null;
   for (let i = 0; i < rows.length; i += 1) {
     const text = rows[i]!.text;
+    const open: string | undefined = openIdx === -1 || (collectHeadingFences && headingFence === null)
+      ? MARKDOWN_FENCE_OPEN_RE.exec(text)?.[1] : undefined;
+    const close: string | undefined = openIdx !== -1 || headingFence?.[0] === "`"
+      ? MARKDOWN_FENCE_CLOSE_RE.exec(text)?.[1] : undefined;
     if (openIdx === -1) {
-      const open = MARKDOWN_FENCE_OPEN_RE.exec(text);
       if (open) {
         openIdx = i;
-        openTickLen = open[1]!.length;
+        openTickLen = open.length;
       }
+    } else if (close && close.length >= openTickLen) {
+      for (let k = openIdx; k <= i; k += 1) fencedIndices.add(k);
+      openIdx = -1;
+      openTickLen = 0;
+    }
+    if (!collectHeadingFences) continue;
+    if (headingFence === null) {
+      headingFence = open ?? TILDE_FENCE_OPEN_RE.exec(text)?.[1] ?? null;
+      if (headingFence) fencedHeadings.add(i);
     } else {
-      const close = MARKDOWN_FENCE_CLOSE_RE.exec(text);
-      if (close && close[1]!.length >= openTickLen) {
-        for (let k = openIdx; k <= i; k += 1) fenced.add(k);
-        openIdx = -1;
-        openTickLen = 0;
-      }
+      fencedHeadings.add(i);
+      const end = headingFence[0] === "`" ? close : TILDE_FENCE_CLOSE_RE.exec(text)?.[1];
+      if (end && end.length >= headingFence.length) headingFence = null;
     }
   }
-  return fenced;
+  return { fencedIndices, fencedHeadings };
 }
 
 function isComposerIndentedRow(text: string, minIndent: number, hasBoxBorder: boolean): boolean {
@@ -1867,21 +2130,19 @@ function compileExpectedDraftItems(
   const items: ExpectedDraftItem[] = [{ body: headBody, blanksBefore: 0 }];
   let pendingBlanks = 0;
   let maxInteriorBlanks = 0;
-  let hasNonEmptyContinuation = false;
   for (let i = 1; i < acknowledgedDraftLines.length; i += 1) {
     const body = acknowledgedDraftLines[i]!.trimEnd();
     if (body.length === 0) {
       pendingBlanks += 1;
       continue;
     }
-    hasNonEmptyContinuation = true;
     if (pendingBlanks > maxInteriorBlanks) {
       maxInteriorBlanks = pendingBlanks;
     }
     items.push({ body, blanksBefore: pendingBlanks });
     pendingBlanks = 0;
   }
-  if (!hasNonEmptyContinuation || items.length < 2) return null;
+  if (items.length === 1 && (!headBody.trim() || pendingBlanks === 0)) return null;
   return { items, trailingBlanks: pendingBlanks, maxInteriorBlanks };
 }
 
@@ -1928,7 +2189,8 @@ function matchAcknowledgedDraftSpan(
   cursorX: number,
   acknowledgedDraftLines: readonly string[] | null | undefined,
   ctx: StructuralMenuContext,
-): EditableComposerSpan | null {
+  rawRowCount?: number,
+): { span: EditableComposerSpan; physicalEnd: number | null } | null {
   const compiled = compileExpectedDraftItems(acknowledgedDraftLines);
   if (!compiled || compiled.items.length > rows.length) return null;
   if (!Number.isFinite(cursorRawY) || !Number.isFinite(cursorX) || cursorRawY < 0 || cursorX < 0) {
@@ -1959,7 +2221,7 @@ function matchAcknowledgedDraftSpan(
   }
   if (anchorIdx === -1) return null;
 
-  const verifyHeadAt = (headIdx: number, head: EditablePromptHeadMatch): EditableComposerSpan | null => {
+  const verifyHeadAt = (headIdx: number, head: EditablePromptHeadMatch) => {
     const endIdx = headIdx + items.length - 1;
     if (headIdx < 0 || endIdx >= rows.length) return null;
     const headRow = rows[headIdx]!;
@@ -1972,7 +2234,7 @@ function matchAcknowledgedDraftSpan(
     const lastExpected = items[items.length - 1]!;
     if (
       isStructuralFrameBoxRule(endRow.text) ||
-      extractExactDraftRowBody(endRow.text, head, false) !== lastExpected.body
+      extractExactDraftRowBody(endRow.text, head, headIdx === endIdx) !== lastExpected.body
     ) {
       return null;
     }
@@ -1986,14 +2248,18 @@ function matchAcknowledgedDraftSpan(
       if (extractExactDraftRowBody(row.text, head, false) !== items[k]!.body) return null;
     }
 
-    if (trailingBlanks > 0 && endIdx + 1 < rows.length) {
-      if (rows[endIdx + 1]!.startRawIdx - endRow.endRawIdx - 1 < trailingBlanks) {
-        return null;
-      }
+    let physicalEnd: number | null = endRow.endRawIdx;
+    if (trailingBlanks > 0) {
+      const next = rows[endIdx + 1];
+      const gap = next ? next.startRawIdx - endRow.endRawIdx - 1
+        : rawRowCount === undefined ? null : rawRowCount - endRow.endRawIdx - 1;
+      if (items.length === 1 && (!next || next.startsWrapped || !isStructuralFrameBoxRule(next.text) || gap !== trailingBlanks)) return null;
+      if (gap !== null && gap < trailingBlanks) return null;
+      physicalEnd = gap === null ? null : endRow.endRawIdx + trailingBlanks;
     }
 
     if (hasSupersedingRowAfter(rows, endIdx, ctx, true)) return null;
-    return { startIdx: headIdx, endIdx, isMultiline: endIdx > headIdx };
+    return { span: { startIdx: headIdx, endIdx, isMultiline: endIdx > headIdx }, physicalEnd };
   };
 
   // Single bounded upward walk from `anchorIdx` (at most `items.length - 1` logical rows):
@@ -2001,8 +2267,6 @@ function matchAcknowledgedDraftSpan(
   // indented continuation/blockquote, and stopping immediately at the first boxed or col-0 head).
   const minHeadIdx = Math.max(0, anchorIdx - (items.length - 1));
   const anchorRow = rows[anchorIdx]!;
-  const isOuterDraftHead = (h: EditablePromptHeadMatch): boolean =>
-    h.hasBoxBorder ? h.boxPromptGap < 2 : h.leadingSpaces === 0;
   const directHead = !anchorRow.startsWrapped ? matchEditablePromptHead(anchorRow.text) : null;
   if (directHead && isOuterDraftHead(directHead)) {
     return verifyHeadAt(anchorIdx, directHead);
@@ -2032,6 +2296,212 @@ function matchAcknowledgedDraftSpan(
   return indentedFallback ? verifyHeadAt(indentedFallback.idx, indentedFallback.head) : null;
 }
 
+export function unquotedHeadingText(text: string): { shadow: string; literalEnds: ReadonlyMap<number, number> | null } {
+  if (!/['"`]/.test(text)) return { shadow: text, literalEnds: null };
+  const chars = Array.from(text);
+  const isWord = (char: string | undefined) => char !== undefined && /[\p{L}\p{M}\p{N}\p{Pc}]/u.test(char);
+  const escaped: boolean[] = [];
+  const offsets = [0];
+  let backslash = false;
+  for (const char of chars) {
+    escaped.push(backslash);
+    backslash = char === "\\" && !backslash;
+    offsets.push(offsets[offsets.length - 1]! + char.length);
+  }
+  const nextTick = (i: number) => {
+    let end = i + 1;
+    while (chars[end] === "`") end += 1;
+    return end;
+  };
+  // Pair completed outside atoms for the provisional single-quote reading. Strict
+  // openers replace orphan openers of the same family. Each candidate is pushed
+  // and popped at most once, including tentative openers inside a completed atom.
+  const pairedEnds: number[] = [];
+  if (text.includes("'")) {
+    const active = new Map<number, number>();
+    const starts: { position: number; kind: number }[] = [];
+    for (let i = 0; i < chars.length;) {
+      const char = chars[i];
+      if (char !== "`" && (char !== '"' || escaped[i])) { i += 1; continue; }
+      const end = char === "`" ? nextTick(i) : i + 1;
+      const before = chars[i - 1], after = chars[end];
+      const leftSpace = before === undefined || /\s/.test(before);
+      const rightSpace = after === undefined || /\s/.test(after);
+      const canClose = leftSpace ? rightSpace : rightSpace || !isWord(after);
+      const canOpen = !isWord(before) && (!rightSpace || leftSpace);
+      const kind = char === '"' ? 0 : end - i;
+      const opener = active.get(kind);
+      if (canClose && opener !== undefined) {
+        pairedEnds[opener] = end;
+        while (starts.length && starts[starts.length - 1]!.position >= opener) {
+          const entry = starts.pop()!;
+          if (active.get(entry.kind) === entry.position) active.delete(entry.kind);
+        }
+      } else if (canOpen) {
+        const position = i + Number(Boolean(escaped[i]));
+        if (position < end) {
+          const key = char === '"' ? 0 : end - position;
+          active.set(key, position);
+          starts.push({ position, kind: key });
+        }
+      }
+      i = end;
+    }
+  }
+
+  // Suffix decisions preserve the shorter-item policy without scanning ahead at
+  // each plural apostrophe. Skipped atoms have already been resolved to the right.
+  const closer: boolean[] = [];
+  const hasSingle: boolean[] = [];
+  let nextContent = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const end = pairedEnds[i] ?? i + 1;
+    closer[i] = Boolean(closer[end]);
+    hasSingle[i] = Boolean(hasSingle[end]);
+    const before = chars[i - 1], after = chars[i + 1];
+    if (chars[i] === "'" && !escaped[i] && !(isWord(before) && isWord(after))) {
+      hasSingle[i] = true;
+      if (before === "s" || before === "S") {
+        closer[i] ||= nextContent === chars.length ||
+          (/[.,;:!?)}\]>·•|—–-]/.test(chars[nextContent]!) &&
+            (nextContent + 1 === chars.length || /\s/.test(chars[nextContent + 1]!)));
+      } else {
+        const opensItem = !isWord(before) && (isWord(after) || Boolean(
+          hasSingle[i + 1] && before && /[\s\p{Ps}\p{Pi}<:=/-]/u.test(before) && after && !/[\s,;:!?)}\]>]/.test(after) &&
+          (after !== "." || (chars[i + 2] !== undefined && !/\s/.test(chars[i + 2]!))),
+        ));
+        closer[i] = !opensItem;
+      }
+    }
+    if (!/\s/.test(chars[i]!)) nextContent = i;
+  }
+
+  const parts: string[] = [];
+  const literalEnds = new Map<number, number>();
+  let literalStart = 0;
+  let quote = "";
+  let ticks = 0;
+  for (let i = 0; i < chars.length; i += 1) {
+    const char = chars[i]!;
+    if (char === "`" && (ticks > 0 || (!quote && !escaped[i]))) {
+      const end = nextTick(i);
+      const length = end - i;
+      if (ticks === 0) {
+        ticks = length;
+        literalStart = offsets[i]!;
+      } else if (ticks === length) {
+        ticks = 0;
+        literalEnds.set(literalStart, offsets[end]!);
+      }
+      parts.push("\0".repeat(length));
+      i = end - 1;
+      continue;
+    }
+    if (!ticks && !escaped[i] && (char === "'" || char === '"')) {
+      const before = chars[i - 1];
+      const apostrophe = char === "'" && isWord(before) && (!quote || isWord(chars[i + 1]) ||
+        (quote === "'" && (before === "s" || before === "S") && closer[i + 1]));
+      if (!apostrophe && (!quote || quote === char)) {
+        if (quote) literalEnds.set(literalStart, offsets[i + 1]!);
+        else literalStart = offsets[i]!;
+        quote = quote ? "" : char;
+        parts.push("\0");
+        continue;
+      }
+    }
+    parts.push(quote || ticks ? "\0".repeat(char.length) : char);
+  }
+  return { shadow: parts.join(""), literalEnds };
+}
+
+type CompetingHeading = { approval: boolean; hooks: boolean; choice: boolean; answer: boolean; counter: boolean };
+const COMPETING_ANSWER_HEADER_RE =
+  /\b(?:waiting\s+for\s+(?:your\s+)?(?:answer|input|response)|type\s+your\s+answer|enter\s+your\s+(?:answer|response))\b/i;
+
+function readCompetingHeading(value: string): CompetingHeading | null {
+  if (!value || value.length > MAX_CHOICE_HEADING_LENGTH) return null;
+  const { shadow, literalEnds } = unquotedHeadingText(value);
+  const first = shadow.search(/[^\0\s]/);
+  if (first < 0) return null;
+  let last = shadow.length;
+  while (/[\0\s]/.test(shadow[last - 1]!)) last -= 1;
+  const text = shadow.slice(first, last);
+  const rawChoice = CHOICE_VERB_HEADER_RE.test(text);
+  let choice = rawChoice;
+  if (literalEnds) {
+    // Keep literal holes out of every fixed phrase. Only the variable subject
+    // advances across a whole closed literal, counting that extent as one unit.
+    const prefix = /^(?:step\s+\d+(?:\s*(?:of|\/)\s*\d+)?\s*[:·—–-]\s*)?(?:please\s+)?(?:select|choose|pick)\s+/i.exec(text);
+    choice = false;
+    if (prefix) {
+      let start = first + prefix[0].length;
+      const end = /[:?]/.test(shadow[last - 1]!) ? last - 1 : shadow.trimEnd().length;
+      const article = /^(?:an?|the|your)\s+/i.exec(shadow.slice(start, end));
+      if (article) start += article[0].length;
+      let units = 0;
+      let started = false;
+      let noun = false;
+      let valid = true;
+      for (let i = start; i < end;) {
+        const literalEnd = literalEnds.get(i);
+        if (literalEnd !== undefined && literalEnd <= end) {
+          if (/[a-z0-9]/i.test(shadow[i - 1] ?? "") || /[a-z0-9]/i.test(shadow[literalEnd] ?? "")) valid = false;
+          i = literalEnd;
+          units += 1;
+          started = true;
+        } else if ((started ? /[a-z0-9]/i : /[a-z]/i).test(shadow[i]!)) {
+          const wordStart = i;
+          let lastAlnumEnd = i;
+          let hasLetter = false;
+          while (i < end && /[a-z0-9/_-]/i.test(shadow[i]!)) {
+            const char = shadow[i]!;
+            if (/[a-z0-9]/i.test(char)) lastAlnumEnd = i + 1;
+            hasLetter ||= /[a-z]/i.test(char);
+            i += 1;
+          }
+          noun ||= hasLetter && !/^(?:an?|the|your)$/i.test(shadow.slice(wordStart, lastAlnumEnd));
+          units += i - wordStart;
+          started = true;
+        } else {
+          const char = shadow[i++]!;
+          if (!/\s/.test(char) && (!started || !/[0-9/_-]/.test(char))) valid = false;
+          units += 1;
+        }
+        if (!valid || units > 49) break;
+      }
+      choice = valid && noun && units >= 2 && units <= 49;
+    }
+  }
+  return {
+    approval: APPROVAL_PROMPT_RE.test(text), hooks: HOOKS_REVIEW_HEADER_RE.test(text), choice,
+    answer: COMPETING_ANSWER_HEADER_RE.test(text), counter: QUESTION_COUNTER_RE.test(text),
+  };
+}
+
+function qualifiesCompetingHeading(heading: CompetingHeading, exactCancel: boolean): boolean {
+  return heading.approval || (!heading.counter && (heading.choice || heading.hooks || (!exactCancel && heading.answer)));
+}
+
+function isOwnFreeTextChoiceRun(
+  rows: readonly StructuralMenuRow[],
+  optionStartIdx: number,
+  optionEndIdx: number,
+  explicitHeading: boolean,
+  footerInner: string,
+  span: EditableComposerSpan | null,
+): boolean {
+  if (span?.startIdx !== optionStartIdx || span.endIdx !== optionEndIdx ||
+      SELECTION_OR_CONFIRM_FOOTER_RE.test(footerInner)) return false;
+  if (explicitHeading) return false;
+  const text = rows[optionStartIdx]!.text;
+  const head = !NON_EDITABLE_SELECTOR_ROW_RE.test(text) ? matchEditablePromptHead(text) : null;
+  if (!head) return false;
+  for (let k = optionStartIdx + 1; k <= optionEndIdx; k += 1) {
+    if (!isComposerIndentedRow(rows[k]!.text, head.indentCols, head.hasBoxBorder)) return false;
+  }
+  return true;
+}
+
 function findAnchoredStructuralMenu(
   rows: readonly StructuralMenuRow[],
   ctx: StructuralMenuContext,
@@ -2039,13 +2509,46 @@ function findAnchoredStructuralMenu(
   topRawIdx: number,
   isTopClipped: boolean,
   tentativeEditableSpan: EditableComposerSpan | null = null,
-): { menu: StructuralMenuMatch | null; hasAmbiguousClippedMenu: boolean } {
+  acknowledged?: AcknowledgedMenuContext,
+): Pick<LiveViewportMenuAnalysis, "menu" | "displayRoles" | "hasAmbiguousClippedMenu"> {
   if (rows.length < 2) return { menu: null, hasAmbiguousClippedMenu: false };
-  if (rows.some((row, idx) => !isIgnored(idx) && EXIT_CONFIRM_RE.test(row.text))) {
+  const span = acknowledged?.span;
+  const inDraft = (idx: number) => span !== undefined && idx >= span.startIdx && idx <= span.endIdx;
+  const masked = acknowledged ? (idx: number) => isIgnored(idx) || inDraft(idx) : isIgnored;
+  const overlaps = (start: number, end: number) => span !== undefined && start <= span.endIdx && end >= span.startIdx;
+  const isExactCancelFooter = acknowledged ? ctx.isExactCancelFooter : undefined;
+  const competingHeadings = new Map<number, CompetingHeading | null>();
+  const competingHeading = (idx: number, text: string) => {
+    if (!competingHeadings.has(idx)) competingHeadings.set(idx, readCompetingHeading(text));
+    return competingHeadings.get(idx) ?? null;
+  };
+  const canOverrideDraft = (
+    start: number, end: number, headerIdx: number, text: string, footerIdx: number, exactCancel: boolean,
+  ): CompetingHeading | null => {
+    if (!acknowledged || !span || start > span.startIdx || end < span.endIdx || acknowledged.physicalEnd === null ||
+        rows[start]!.startRawIdx > rows[span.startIdx]!.startRawIdx || rows[end]!.endRawIdx < acknowledged.physicalEnd ||
+        headerIdx >= span.startIdx || acknowledged.fencedHeadings.has(headerIdx)) return null;
+    const heading = competingHeading(headerIdx, text);
+    if (!heading || !qualifiesCompetingHeading(heading, exactCancel)) return null;
+    if (footerIdx !== -1 && isOwnFreeTextChoiceRun(rows, start, end, heading.approval || heading.hooks || heading.choice,
+      unwrapBoxedRow(rows[footerIdx]!.text), span)) return null;
+    return acknowledged.isSubmittedHeading?.(rows, headerIdx, start, span.startIdx) ? null : heading;
+  };
+  const hasExactCancelFrame = (start: number, end: number, footerIdx: number): boolean => {
+    if (start >= end || footerIdx !== end + 2) return false;
+    const upper = rows[start - 1];
+    const lower = rows[end + 1]!;
+    return Boolean(upper && !upper.startsWrapped && !lower.startsWrapped &&
+      !isIgnored(start - 1) && !isIgnored(end + 1) &&
+      isStructuralFrameBoxRule(upper.text) && isStructuralFrameBoxRule(lower.text) &&
+      rows[start]!.startRawIdx === upper.endRawIdx + 1 &&
+      lower.startRawIdx === rows[end]!.endRawIdx + 1 && rows[footerIdx]!.startRawIdx === lower.endRawIdx + 1);
+  };
+  if (rows.some((row, idx) => !masked(idx) && EXIT_CONFIRM_RE.test(row.text))) {
     return { menu: null, hasAmbiguousClippedMenu: false };
   }
 
-  let best: StructuralMenuMatch | null = null;
+  let best: { menu: StructuralMenuMatch; displayRoles: MenuDisplayRoles } | null = null;
   let hasAmbiguousClippedMenu = false;
   let i = 0;
   while (i < rows.length) {
@@ -2127,21 +2630,33 @@ function findAnchoredStructuralMenu(
     const optionStartIdx = i;
     const optionEndIdx = lastOptionEndIdx;
     if (optionCount >= 2 && unselectedCount >= 1 && activeSelectorCount <= 1) {
-      const trailing = evaluateTrailingRowsAfterOptions(rows, optionEndIdx, ctx, isIgnored);
+      const competing = overlaps(optionStartIdx, optionEndIdx);
+      const trailing = evaluateTrailingRowsAfterOptions(rows, optionEndIdx, ctx,
+        competing ? isIgnored : masked, competing ? isExactCancelFooter : undefined);
       if (trailing.valid) {
-        const header = findLocallyAnchoredHeaderAbove(rows, optionStartIdx, isIgnored);
-        const hasFooterAnchor = trailing.footerIdx !== -1 && trailing.trailingNonRuleCount <= 4;
+        const exactCancel = trailing.footerIdx === -1 && trailing.exactCancelIdx !== -1 && activeSelectorCount === 1 &&
+          !trailing.hasIdleFooterAfter && hasExactCancelFrame(optionStartIdx, prevOptionIdx, trailing.exactCancelIdx);
+        const footerIdx = exactCancel ? trailing.exactCancelIdx : trailing.footerIdx;
+        const header = findLocallyAnchoredHeaderAbove(rows, optionStartIdx, masked, competing
+          ? (candidate, text) => canOverrideDraft(optionStartIdx, prevOptionIdx, candidate, text, footerIdx, exactCancel)
+          : undefined);
         const hasPassiveOrEmptyTail =
           !trailing.hasIdleFooterAfter &&
           (trailing.trailingNonRuleCount === 0 || trailing.onlySinglePassiveStatusBar);
-        if (hasFooterAnchor || (header !== null && hasPassiveOrEmptyTail)) {
+        // A trailing option description contributes to the public menu span. It cannot
+        // demonstrate that a selectable option occupies the last acknowledged row.
+        if ((footerIdx !== -1 || (header !== null && hasPassiveOrEmptyTail)) && (!competing || header !== null)) {
           best = {
-            startIdx: header ? header.headerIdx : optionStartIdx,
-            endIdx: hasFooterAnchor ? trailing.footerIdx : optionEndIdx,
-            hasHeader: header !== null,
-            hasQuestionCounter: header?.hasQuestionCounter ?? false,
+            menu: {
+              startIdx: header ? header.headerIdx : optionStartIdx,
+              endIdx: footerIdx === -1 ? optionEndIdx : footerIdx,
+              hasHeader: header !== null,
+              hasQuestionCounter: header?.hasQuestionCounter ?? false,
+            },
+            displayRoles: { kind: first.kind, first: optionStartIdx, last: prevOptionIdx, selected: activeSelectorIdx, footer: footerIdx },
           };
         } else if (
+          !competing &&
           isTopClipped &&
           optionCount >= 3 &&
           activeSelectorCount === 1 &&
@@ -2170,10 +2685,8 @@ function findAnchoredStructuralMenu(
               (first.kind === "numbered" && first.ordinal !== null && first.ordinal > 1);
             if (activeSelectorIdx < prevOptionIdx && definitivelyClippedOption) {
               best = {
-                startIdx: optionStartIdx,
-                endIdx: optionEndIdx,
-                hasHeader: false,
-                hasQuestionCounter: false,
+                menu: { startIdx: optionStartIdx, endIdx: optionEndIdx, hasHeader: false, hasQuestionCounter: false },
+                displayRoles: { kind: first.kind, first: optionStartIdx, last: prevOptionIdx, selected: activeSelectorIdx, footer: -1 },
               };
             } else {
               hasAmbiguousClippedMenu = true;
@@ -2186,12 +2699,13 @@ function findAnchoredStructuralMenu(
     i = j > i ? j : i + 1;
   }
 
-  if (best) return { menu: best, hasAmbiguousClippedMenu: false };
+  if (best) return { ...best, hasAmbiguousClippedMenu: false };
 
   let footerIdx = -1;
+  let exactCancelIdx = -1;
   let nonRuleFromBottom = 0;
   for (let idx = rows.length - 1; idx >= 0 && nonRuleFromBottom < 4; idx -= 1) {
-    if (isIgnored(idx)) break;
+    if (masked(idx)) break;
     const row = rows[idx]!;
     if (isBoxRuleLine(row.text)) continue;
     nonRuleFromBottom += 1;
@@ -2199,6 +2713,7 @@ function findAnchoredStructuralMenu(
       footerIdx = idx;
       break;
     }
+    if (exactCancelIdx === -1 && isExactCancelFooter?.(row)) exactCancelIdx = idx;
     if (
       (!row.startsWrapped &&
         (PROMPT_LINE_RE.test(row.text) || COMPOSER_PROMPT_PREFIX_RE.test(row.text))) ||
@@ -2211,21 +2726,30 @@ function findAnchoredStructuralMenu(
       break;
     }
   }
+  const exactCancel = footerIdx === -1 && exactCancelIdx !== -1;
+  if (exactCancel) footerIdx = exactCancelIdx;
   if (footerIdx < 1) return { menu: null, hasAmbiguousClippedMenu };
 
   let optionEndIdx = -1;
   let optionStartIdx = -1;
   let activeSelectorCount = 0;
+  let activeSelectorIdx = -1;
   let unselectedCount = 0;
   let prevStartRawIdx = rows[footerIdx]!.startRawIdx;
   let hasSlashOption = false;
+  let selectedBodyCol = -1;
+  let deepestOptionBodyCol = 0;
+  let disjoint: { start: number; selectors: number; selected: number; unselected: number } | null = null;
 
   for (let idx = footerIdx - 1; idx >= 0; idx -= 1) {
     if (isIgnored(idx)) break;
+    if (inDraft(idx) && !disjoint && optionStartIdx !== -1) {
+      disjoint = { start: optionStartIdx, selectors: activeSelectorCount, selected: activeSelectorIdx, unselected: unselectedCount };
+    }
     const row = rows[idx]!;
     if (prevStartRawIdx - row.endRawIdx > 2) break;
     if (isBoxRuleLine(row.text)) {
-      if (optionEndIdx !== -1 || /[╰└]/.test(row.text)) break;
+      if (optionEndIdx !== -1 || (/[╰└]/.test(row.text) && !(exactCancel && idx === footerIdx - 1))) break;
       prevStartRawIdx = row.startRawIdx;
       continue;
     }
@@ -2244,28 +2768,62 @@ function findAnchoredStructuralMenu(
     if (row.startsWrapped || (!isSymbolFlatSelector && isTranscriptOrProseBoundary(row.text))) {
       break;
     }
-    if (!inner || isExplicitChoiceHeaderLine(inner).isHeader) {
+    const localHeading = span && idx < span.startIdx &&
+      optionStartIdx !== -1 && overlaps(optionStartIdx, optionEndIdx) ? competingHeading(idx, inner) : null;
+    if (!inner || (!inDraft(idx) && (isExplicitChoiceHeaderLine(inner).isHeader ||
+      (localHeading && qualifiesCompetingHeading(localHeading, exactCancel))))) {
       break;
     }
-    const hasActiveSelector = /^(?:[❯›▸▶●]\s*\S|>\s+\S)/.test(inner);
+    const hasActiveSelector = FLAT_ACTIVE_SELECTOR_RE.test(inner);
     if (hasActiveSelector) {
       if (activeSelectorCount >= 1) break;
       activeSelectorCount += 1;
+      activeSelectorIdx = idx;
     } else {
       unselectedCount += 1;
+    }
+    if (acknowledged) {
+      const bodyCol = row.text.indexOf(inner);
+      if (hasActiveSelector) selectedBodyCol = bodyCol + inner.length - inner.slice(1).trimStart().length;
+      else deepestOptionBodyCol = Math.max(deepestOptionBodyCol, bodyCol);
     }
     if (optionEndIdx === -1) optionEndIdx = idx;
     optionStartIdx = idx;
     prevStartRawIdx = row.startRawIdx;
   }
 
+  const competing = overlaps(optionStartIdx, optionEndIdx);
+  let header = optionStartIdx === -1 ? null : findLocallyAnchoredHeaderAbove(rows, optionStartIdx, masked, competing
+    ? (candidate, text) => canOverrideDraft(optionStartIdx, optionEndIdx, candidate, text, footerIdx, exactCancel)
+    : undefined);
+  if (exactCancel && (optionStartIdx === -1 || !competing || activeSelectorCount !== 1 ||
+      deepestOptionBodyCol > selectedBodyCol ||
+      parseChoiceOptionRow(rows[optionStartIdx]!) !== null ||
+      !header || !hasExactCancelFrame(optionStartIdx, optionEndIdx, footerIdx))) {
+    return { menu: null, hasAmbiguousClippedMenu };
+  }
+  // Pass 1 already evaluated numbered/marked choices with exact selectable bounds.
+  // Pass 2's flat labels must not promote their trailing description to an option.
+  if (!exactCancel && ((hasSlashOption && disjoint) || (competing &&
+      (deepestOptionBodyCol > selectedBodyCol || parseChoiceOptionRow(rows[optionStartIdx]!) !== null ||
+        !header)))) {
+    if (!disjoint) return { menu: null, hasAmbiguousClippedMenu };
+    // Keep the already parsed suffix that the ordinary masked scan would have used.
+    optionStartIdx = disjoint.start;
+    activeSelectorCount = disjoint.selectors;
+    activeSelectorIdx = disjoint.selected;
+    unselectedCount = disjoint.unselected;
+    hasSlashOption = false;
+    header = findLocallyAnchoredHeaderAbove(rows, optionStartIdx, masked);
+  }
   if (hasSlashOption || optionStartIdx === -1 || activeSelectorCount !== 1) {
     return { menu: null, hasAmbiguousClippedMenu };
   }
 
   const flatCount = optionEndIdx - optionStartIdx + 1;
-  const header = findLocallyAnchoredHeaderAbove(rows, optionStartIdx, isIgnored);
   const footerInner = unwrapBoxedRow(rows[footerIdx]!.text);
+  const headingText = header && !header.qualified ? unwrapBoxedRow(rows[header.headerIdx]!.text) : null;
+  const choiceHeading = header?.qualified?.choice ?? (headingText !== null && CHOICE_VERB_HEADER_RE.test(headingText));
 
   // When no explicit choice/approval/question header anchors a Pass-2 flat candidate and an
   // independent composer footer (`? for shortcuts` or passive model/cwd status bar) sits directly
@@ -2310,27 +2868,14 @@ function findAnchoredStructuralMenu(
   // or clipped `› English\nEnter to select · Esc to cancel`) is a selection control, not free text.
   if (flatCount === 1) {
     const optionRowText = rows[optionStartIdx]!.text;
-    const hasChoiceVerbHeader =
-      header !== null && CHOICE_VERB_HEADER_RE.test(unwrapBoxedRow(rows[header.headerIdx]!.text));
     const hasSelectionCue =
       SELECTION_ONLY_FOOTER_RE.test(footerInner) ||
       NON_EDITABLE_SELECTOR_ROW_RE.test(optionRowText) ||
-      hasChoiceVerbHeader;
-    if ((header !== null || isTopClipped) && hasSelectionCue) {
-      return {
-        menu: {
-          startIdx: header ? header.headerIdx : optionStartIdx,
-          endIdx: footerIdx,
-          hasHeader: header !== null,
-          hasQuestionCounter: header?.hasQuestionCounter ?? false,
-        },
-        hasAmbiguousClippedMenu: false,
-      };
+      choiceHeading;
+    if ((header === null && !isTopClipped) || !hasSelectionCue) {
+      return { menu: null, hasAmbiguousClippedMenu };
     }
-    return { menu: null, hasAmbiguousClippedMenu };
-  }
-
-  if (unselectedCount < 1) {
+  } else if (unselectedCount < 1) {
     return { menu: null, hasAmbiguousClippedMenu };
   }
 
@@ -2338,37 +2883,21 @@ function findAnchoredStructuralMenu(
   // must stay editable rather than matching as a flat choice menu when the header is a free-text
   // question, the footer is submit-only (no selection/confirm/nav cue), and the live caret sits
   // inside the echoed indented answer rows.
-  if (
-    header !== null &&
-    tentativeEditableSpan !== null &&
-    tentativeEditableSpan.startIdx === optionStartIdx &&
-    tentativeEditableSpan.endIdx === optionEndIdx &&
-    !SELECTION_OR_CONFIRM_FOOTER_RE.test(footerInner)
-  ) {
-    const headerInner = unwrapBoxedRow(rows[header.headerIdx]!.text);
-    const isNonChoiceQuestionHeader =
-      !APPROVAL_PROMPT_RE.test(headerInner) &&
-      !HOOKS_REVIEW_HEADER_RE.test(headerInner) &&
-      !CHOICE_VERB_HEADER_RE.test(headerInner);
-    const firstRowText = rows[optionStartIdx]!.text;
-    const editableHead =
-      !NON_EDITABLE_SELECTOR_ROW_RE.test(firstRowText)
-        ? matchEditablePromptHead(firstRowText)
-        : null;
-    if (isNonChoiceQuestionHeader && editableHead) {
-      let allIndentedContinuations = true;
-      for (let k = optionStartIdx + 1; k <= optionEndIdx; k += 1) {
-        if (!isComposerIndentedRow(rows[k]!.text, editableHead.indentCols, editableHead.hasBoxBorder)) {
-          allIndentedContinuations = false;
-          break;
-        }
-      }
-      if (allIndentedContinuations) {
-        return { menu: null, hasAmbiguousClippedMenu };
-      }
-    }
+  const explicitHeading = header?.qualified
+    ? header.qualified.approval || header.qualified.hooks || header.qualified.choice
+    : headingText !== null && (choiceHeading || APPROVAL_PROMPT_RE.test(headingText) || HOOKS_REVIEW_HEADER_RE.test(headingText));
+  if (flatCount > 1 && header && isOwnFreeTextChoiceRun(rows, optionStartIdx, optionEndIdx, explicitHeading, footerInner, tentativeEditableSpan)) {
+    return { menu: null, hasAmbiguousClippedMenu };
   }
 
+  let bareDots = flatCount > 1 && /^●\s+\S/.test(unwrapBoxedRow(rows[activeSelectorIdx]!.text));
+  let commonBarDots = bareDots;
+  for (let idx = optionStartIdx; bareDots && idx <= optionEndIdx; idx += 1) {
+    const text = rows[idx]!.text;
+    const selected = idx === activeSelectorIdx;
+    if (!selected && !HOLLOW_MENU_SELECTOR_RE.test(unwrapBoxedRow(text))) bareDots = false;
+    if (commonBarDots && BARRED_DOT_CONTROL_RE.exec(text)?.[1] !== (selected ? "●" : "○")) commonBarDots = false;
+  }
   return {
     menu: {
       startIdx: header ? header.headerIdx : optionStartIdx,
@@ -2376,6 +2905,7 @@ function findAnchoredStructuralMenu(
       hasHeader: header !== null,
       hasQuestionCounter: header?.hasQuestionCounter ?? false,
     },
+    displayRoles: { kind: "flat", first: optionStartIdx, last: optionEndIdx, selected: activeSelectorIdx, footer: footerIdx, bareDots, commonBarDots },
     hasAmbiguousClippedMenu: false,
   };
 }
@@ -2394,40 +2924,47 @@ export function analyzeLiveViewportMenu(
     isTopClipped: boolean;
     isWorkingLine: (line: string) => boolean;
     isBorderedCancelFooter: (rows: readonly StructuralMenuRow[], idx: number) => boolean;
+    isExactCancelFooter?: (row: StructuralMenuRow) => boolean;
     acknowledgedDraftLines?: readonly string[] | null;
+    rawRowCount?: number;
+    isSubmittedHeading?: SubmittedHeadingTest;
   },
 ): LiveViewportMenuAnalysis {
   const ctx: StructuralMenuContext = {
     isWorkingLine: opts.isWorkingLine,
     isBorderedCancelFooter: opts.isBorderedCancelFooter,
+    isExactCancelFooter: opts.isExactCancelFooter,
   };
-  const fencedIndices = computeBalancedFencedIndices(rows);
-  const acknowledgedSpan = matchAcknowledgedDraftSpan(
+  const acknowledged = matchAcknowledgedDraftSpan(
     rows,
     opts.cursorRawY,
     opts.cursorX,
     opts.acknowledgedDraftLines,
     ctx,
+    opts.rawRowCount,
   );
+  const { fencedIndices, fencedHeadings } = computeMenuFences(rows, acknowledged !== null);
   const isFenced = (idx: number): boolean => fencedIndices.has(idx);
 
-  if (acknowledgedSpan !== null) {
-    const isIgnoredForMenu = (idx: number): boolean =>
-      fencedIndices.has(idx) ||
-      (idx >= acknowledgedSpan.startIdx && idx <= acknowledgedSpan.endIdx);
-    const { menu, hasAmbiguousClippedMenu } = findAnchoredStructuralMenu(
+  if (acknowledged !== null) {
+    const acknowledgedSpan = acknowledged.span;
+    const found = findAnchoredStructuralMenu(
       rows,
       ctx,
-      isIgnoredForMenu,
+      isFenced,
       opts.topRawIdx,
       opts.isTopClipped,
       acknowledgedSpan,
+      { ...acknowledged, fencedHeadings, isSubmittedHeading: opts.isSubmittedHeading },
     );
+    // The parser admits an overlapping menu only after checking its actual options.
+    if (found.menu && found.menu.startIdx <= acknowledgedSpan.startIdx && found.menu.endIdx >= acknowledgedSpan.endIdx) {
+      return { ...found, editableSpan: null, fencedIndices, hasAmbiguousClippedMenu: false };
+    }
     return {
+      ...found,
       editableSpan: acknowledgedSpan,
       fencedIndices,
-      menu,
-      hasAmbiguousClippedMenu,
       matchedAcknowledgedDraft: true,
     };
   }
@@ -2441,7 +2978,7 @@ export function analyzeLiveViewportMenu(
   );
 
   if (tentativeEditableSpan === null) {
-    const { menu, hasAmbiguousClippedMenu } = findAnchoredStructuralMenu(
+    const found = findAnchoredStructuralMenu(
       rows,
       ctx,
       isFenced,
@@ -2449,7 +2986,7 @@ export function analyzeLiveViewportMenu(
       opts.isTopClipped,
       null,
     );
-    return { editableSpan: null, fencedIndices, menu, hasAmbiguousClippedMenu };
+    return { ...found, editableSpan: null, fencedIndices };
   }
 
   // Evaluate independently corroborated structural candidates before a tentative editor span can
@@ -2470,26 +3007,25 @@ export function analyzeLiveViewportMenu(
     unignored.menu.endIdx >= tentativeEditableSpan.endIdx
   ) {
     return {
+      ...unignored,
       editableSpan: null,
       fencedIndices,
-      menu: unignored.menu,
       hasAmbiguousClippedMenu: false,
     };
   }
 
   if (!tentativeEditableSpan.isMultiline) {
     return {
+      ...unignored,
       editableSpan: tentativeEditableSpan,
       fencedIndices,
-      menu: unignored.menu,
-      hasAmbiguousClippedMenu: unignored.hasAmbiguousClippedMenu,
     };
   }
 
   const isIgnoredForMenu = (idx: number): boolean =>
     fencedIndices.has(idx) ||
     (idx >= tentativeEditableSpan.startIdx && idx <= tentativeEditableSpan.endIdx);
-  const { menu, hasAmbiguousClippedMenu } = findAnchoredStructuralMenu(
+  const found = findAnchoredStructuralMenu(
     rows,
     ctx,
     isIgnoredForMenu,
@@ -2498,10 +3034,10 @@ export function analyzeLiveViewportMenu(
     tentativeEditableSpan,
   );
   return {
+    ...found,
     editableSpan: tentativeEditableSpan,
     fencedIndices,
-    menu,
-    hasAmbiguousClippedMenu: unignored.hasAmbiguousClippedMenu || hasAmbiguousClippedMenu,
+    hasAmbiguousClippedMenu: unignored.hasAmbiguousClippedMenu || found.hasAmbiguousClippedMenu,
   };
 }
 

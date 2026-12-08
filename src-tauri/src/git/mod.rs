@@ -6,16 +6,16 @@ pub mod merge;
 pub mod pr;
 pub mod rebase;
 pub mod stash;
+mod status;
 pub mod sync;
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::process::{git_program, hidden_command, hidden_command_with_stdin};
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStatus {
     pub is_repo: bool,
@@ -42,11 +42,13 @@ pub struct GitFileEntry {
     pub deletions: u32,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitSourceControlStatus {
     pub is_repo: bool,
     pub repo_root: Option<String>,
+    pub worktree_id: Option<String>,
+    pub is_worktree: bool,
     pub branch: Option<String>,
     pub upstream: Option<String>,
     pub ahead: u32,
@@ -101,16 +103,6 @@ pub struct GitBranchList {
     pub current: Option<String>,
     pub local: Vec<String>,
     pub remote: Vec<String>,
-}
-
-pub fn resolve_git_status(path: Option<String>) -> Result<GitStatus, String> {
-    let cwd = resolve_cwd(path)?;
-    Ok(read_git_status(&cwd))
-}
-
-pub fn resolve_source_control(path: Option<String>) -> Result<GitSourceControlStatus, String> {
-    let cwd = resolve_cwd(path)?;
-    Ok(read_source_control(&cwd))
 }
 
 pub fn stage_paths(repo_root: String, paths: Vec<String>) -> Result<(), String> {
@@ -452,218 +444,6 @@ pub fn read_log(repo_root: String, limit: u32) -> Result<Vec<GitCommitEntry>, St
     Ok(commits)
 }
 
-fn resolve_cwd(path: Option<String>) -> Result<PathBuf, String> {
-    match path {
-        Some(value) => crate::fs::expand_path(&value),
-        None => crate::fs::default_project_root(),
-    }
-}
-
-pub(crate) fn read_git_status(cwd: &Path) -> GitStatus {
-    let sc = read_source_control_inner(cwd, false);
-    let is_worktree = sc
-        .repo_root
-        .as_ref()
-        .map(|root| Path::new(root).join(".git").is_file())
-        .unwrap_or(false);
-    let main_repo_root = sc
-        .repo_root
-        .as_ref()
-        .and_then(|root| find_main_repo_root(Path::new(root)))
-        .map(|p| p.to_string_lossy().into_owned());
-    GitStatus {
-        is_repo: sc.is_repo,
-        repo_root: sc.repo_root,
-        main_repo_root,
-        is_worktree,
-        branch: sc.branch,
-        upstream: sc.upstream,
-        ahead: sc.ahead,
-        behind: sc.behind,
-        changed_files: sc.changed_files,
-        additions: sc.additions,
-        deletions: sc.deletions,
-    }
-}
-
-pub(crate) fn read_source_control(cwd: &Path) -> GitSourceControlStatus {
-    read_source_control_inner(cwd, true)
-}
-
-fn read_source_control_inner(cwd: &Path, include_untracked_stats: bool) -> GitSourceControlStatus {
-    if !cwd.is_dir() {
-        return GitSourceControlStatus::empty();
-    }
-
-    let Some(repo_root) = find_git_root(cwd.to_path_buf()) else {
-        return GitSourceControlStatus::empty();
-    };
-
-    let branch = git_output(&repo_root, &["branch", "--show-current"])
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-
-    let ParsedPorcelainStatus {
-        upstream,
-        ahead,
-        behind,
-        mut staged,
-        mut changes,
-        mut untracked,
-    } = parse_porcelain_status(&repo_root);
-    let (additions, deletions) = apply_file_stats(
-        &repo_root,
-        &mut staged,
-        &mut changes,
-        &mut untracked,
-        include_untracked_stats,
-    );
-    let changed_files = (staged.len() + changes.len() + untracked.len()) as u32;
-
-    GitSourceControlStatus {
-        is_repo: true,
-        repo_root: Some(repo_root.to_string_lossy().into_owned()),
-        branch,
-        upstream,
-        ahead,
-        behind,
-        changed_files,
-        additions,
-        deletions,
-        staged,
-        changes,
-        untracked,
-    }
-}
-
-fn parse_tracking_header(header: &str) -> (Option<String>, u32, u32) {
-    let (name_part, bracket) = match header.find(" [") {
-        Some(idx) => (&header[..idx], Some(&header[idx + 2..])),
-        None => (header, None),
-    };
-
-    let upstream = name_part
-        .split_once("...")
-        .map(|(_, remote)| remote.trim().to_string())
-        .filter(|value| !value.is_empty());
-
-    let mut ahead = 0u32;
-    let mut behind = 0u32;
-    if let Some(inner) = bracket.and_then(|value| value.strip_suffix(']')) {
-        for segment in inner.split(',') {
-            let segment = segment.trim();
-            if let Some(count) = segment.strip_prefix("ahead ") {
-                ahead = count.trim().parse().unwrap_or(0);
-            } else if let Some(count) = segment.strip_prefix("behind ") {
-                behind = count.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-
-    (upstream, ahead, behind)
-}
-
-#[derive(Default)]
-struct ParsedPorcelainStatus {
-    upstream: Option<String>,
-    ahead: u32,
-    behind: u32,
-    staged: Vec<GitFileEntry>,
-    changes: Vec<GitFileEntry>,
-    untracked: Vec<GitFileEntry>,
-}
-
-fn parse_porcelain_status(repo_root: &Path) -> ParsedPorcelainStatus {
-    let Ok(output) = git_output(repo_root, &["status", "--porcelain", "-z", "-b", "-uall"]) else {
-        return ParsedPorcelainStatus::default();
-    };
-
-    let mut staged = Vec::new();
-    let mut changes = Vec::new();
-    let mut untracked = Vec::new();
-
-    let mut parts = output
-        .split('\0')
-        .filter(|part| !part.is_empty())
-        .peekable();
-    let (upstream, ahead, behind) =
-        if let Some(header) = parts.peek().and_then(|first| first.strip_prefix("## ")) {
-            let parsed = parse_tracking_header(header);
-            parts.next();
-            parsed
-        } else {
-            (None, 0, 0)
-        };
-
-    for entry in parts {
-        if entry.len() < 3 {
-            continue;
-        }
-
-        let index_status = entry.as_bytes().first().copied().unwrap_or(b' ');
-        let worktree_status = entry.as_bytes().get(1).copied().unwrap_or(b' ');
-        let path = entry[3..].to_string();
-
-        if index_status == b'?' && worktree_status == b'?' {
-            untracked.push(GitFileEntry {
-                path: path.clone(),
-                status: "??".into(),
-                staged: false,
-                untracked: true,
-                additions: 0,
-                deletions: 0,
-            });
-            continue;
-        }
-
-        if index_status != b' ' && index_status != b'?' {
-            staged.push(GitFileEntry {
-                path: path.clone(),
-                status: status_label(index_status, worktree_status, true),
-                staged: true,
-                untracked: false,
-                additions: 0,
-                deletions: 0,
-            });
-        }
-
-        if worktree_status != b' ' && worktree_status != b'?' {
-            changes.push(GitFileEntry {
-                path,
-                status: status_label(index_status, worktree_status, false),
-                staged: false,
-                untracked: false,
-                additions: 0,
-                deletions: 0,
-            });
-        }
-    }
-
-    ParsedPorcelainStatus {
-        upstream,
-        ahead,
-        behind,
-        staged,
-        changes,
-        untracked,
-    }
-}
-
-fn status_label(index: u8, worktree: u8, staged: bool) -> String {
-    let code = if staged { index } else { worktree };
-    match code as char {
-        'M' => "M".into(),
-        'A' => "A".into(),
-        'D' => "D".into(),
-        'R' => "R".into(),
-        'C' => "C".into(),
-        'U' => "U".into(),
-        'T' => "T".into(),
-        _ => format!("{index}{worktree}"),
-    }
-}
-
 fn parse_commit_line(line: &str) -> Option<GitCommitEntry> {
     let mut parts = line.splitn(5, '|');
     let hash = parts.next()?.to_string();
@@ -692,36 +472,27 @@ pub(crate) fn find_git_root(mut current: PathBuf) -> Option<PathBuf> {
 }
 
 pub(crate) fn find_main_repo_root(repo_root: &Path) -> Option<PathBuf> {
-    let git_path = repo_root.join(".git");
-    if git_path.is_dir() {
+    let git_dir = git_metadata_dir(repo_root)?;
+    if git_dir == repo_root.join(".git") {
         return Some(repo_root.to_path_buf());
     }
-    if git_path.is_file() {
-        if let Ok(content) = std::fs::read_to_string(&git_path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("gitdir:") {
-                    let gitdir_str = rest.trim();
-                    let gitdir_path = PathBuf::from(gitdir_str);
-                    let abs_gitdir = if gitdir_path.is_absolute() {
-                        gitdir_path
-                    } else {
-                        repo_root.join(gitdir_path)
-                    };
-                    if let Some(worktree_dir) = abs_gitdir.parent() {
-                        if worktree_dir.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
-                            if let Some(dot_git) = worktree_dir.parent() {
-                                if let Some(main_repo) = dot_git.parent() {
-                                    return Some(main_repo.to_path_buf());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let worktrees = git_dir.parent()?;
+    if worktrees.file_name()?.to_str()? == "worktrees" {
+        return Some(worktrees.parent()?.parent()?.to_path_buf());
     }
     None
+}
+
+fn git_metadata_dir(repo_root: &Path) -> Option<PathBuf> {
+    let marker = repo_root.join(".git");
+    if marker.is_dir() {
+        return Some(marker);
+    }
+    let content = std::fs::read_to_string(marker).ok()?;
+    let git_dir = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?;
+    Some(repo_root.join(git_dir.trim()))
 }
 
 fn resolve_repo_path(repo_root: &Path, path: &str) -> Result<PathBuf, String> {
@@ -826,106 +597,6 @@ pub(crate) fn read_file_diff(
     })
 }
 
-fn normalize_numstat_path(path: &str) -> String {
-    path.rsplit(" => ").next().unwrap_or(path).to_string()
-}
-
-fn numstat_map(repo_root: &Path, args: &[&str]) -> (HashMap<String, (u32, u32)>, u32, u32) {
-    let Ok(output) = git_output(repo_root, args) else {
-        return (HashMap::new(), 0, 0);
-    };
-
-    let mut map = HashMap::new();
-    let mut total_additions = 0u32;
-    let mut total_deletions = 0u32;
-    for line in output.lines() {
-        let mut parts = line.split('\t');
-        let Some(add_raw) = parts.next() else {
-            continue;
-        };
-        let Some(del_raw) = parts.next() else {
-            continue;
-        };
-        let Some(path_raw) = parts.next() else {
-            continue;
-        };
-        let Ok(additions) = add_raw.parse::<u32>() else {
-            continue;
-        };
-        let Ok(deletions) = del_raw.parse::<u32>() else {
-            continue;
-        };
-        total_additions += additions;
-        total_deletions += deletions;
-        let path = normalize_numstat_path(path_raw);
-        map.insert(path, (additions, deletions));
-    }
-    (map, total_additions, total_deletions)
-}
-
-fn lookup_file_stats(map: &HashMap<String, (u32, u32)>, path: &str) -> (u32, u32) {
-    if let Some(stats) = map.get(path) {
-        return *stats;
-    }
-    for (key, stats) in map {
-        if path.ends_with(key.as_str()) || key.ends_with(path) {
-            return *stats;
-        }
-    }
-    (0, 0)
-}
-
-fn untracked_line_stats(repo_root: &Path, path: &str) -> (u32, u32) {
-    let file_path = repo_root.join(path);
-    let Ok(content) = std::fs::read_to_string(&file_path) else {
-        return (0, 0);
-    };
-    let lines = content.lines().count() as u32;
-    (lines, 0)
-}
-
-fn apply_file_stats(
-    repo_root: &Path,
-    staged: &mut [GitFileEntry],
-    changes: &mut [GitFileEntry],
-    untracked: &mut [GitFileEntry],
-    include_untracked_stats: bool,
-) -> (u32, u32) {
-    // Skip numstat subprocesses when porcelain status reports no entries in that section.
-    let (staged_stats, staged_add, staged_del) = if staged.is_empty() {
-        (HashMap::new(), 0, 0)
-    } else {
-        numstat_map(repo_root, &["diff", "--cached", "--numstat"])
-    };
-    let (unstaged_stats, unstaged_add, unstaged_del) = if changes.is_empty() {
-        (HashMap::new(), 0, 0)
-    } else {
-        numstat_map(repo_root, &["diff", "--numstat"])
-    };
-
-    for entry in staged.iter_mut() {
-        let (additions, deletions) = lookup_file_stats(&staged_stats, &entry.path);
-        entry.additions = additions;
-        entry.deletions = deletions;
-    }
-
-    for entry in changes.iter_mut() {
-        let (additions, deletions) = lookup_file_stats(&unstaged_stats, &entry.path);
-        entry.additions = additions;
-        entry.deletions = deletions;
-    }
-
-    if include_untracked_stats {
-        for entry in untracked.iter_mut() {
-            let (additions, deletions) = untracked_line_stats(repo_root, &entry.path);
-            entry.additions = additions;
-            entry.deletions = deletions;
-        }
-    }
-
-    (staged_add + unstaged_add, staged_del + unstaged_del)
-}
-
 pub(crate) fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = hidden_command(&git_program())
         .args(args)
@@ -969,27 +640,9 @@ pub(crate) fn git_run(cwd: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-impl GitSourceControlStatus {
-    fn empty() -> Self {
-        Self {
-            is_repo: false,
-            repo_root: None,
-            branch: None,
-            upstream: None,
-            ahead: 0,
-            behind: 0,
-            changed_files: 0,
-            additions: 0,
-            deletions: 0,
-            staged: vec![],
-            changes: vec![],
-            untracked: vec![],
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::status::{read_git_status, read_source_control};
     use super::*;
     use std::path::PathBuf;
 
@@ -1011,6 +664,65 @@ mod tests {
     }
 
     #[test]
+    fn status_keeps_rename_destination_and_both_tracked_counts() {
+        use std::fs;
+
+        let repo = std::env::temp_dir().join(format!("oterm-status-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&repo).unwrap();
+        git_run(&repo, &["init"]).unwrap();
+        git_run(&repo, &["config", "user.email", "t@example.com"]).unwrap();
+        git_run(&repo, &["config", "user.name", "test"]).unwrap();
+        let original = "AM original.txt";
+        let renamed = "renamed café.txt";
+        let initial = "unchanged content for rename similarity\n".repeat(10);
+        fs::write(repo.join(original), &initial).unwrap();
+        git_run(&repo, &["add", "--", original]).unwrap();
+        git_run(&repo, &["commit", "-m", "initial"]).unwrap();
+        git_run(&repo, &["mv", "--", original, renamed]).unwrap();
+        fs::write(repo.join(renamed), format!("{initial}staged\n")).unwrap();
+        git_run(&repo, &["add", "--", renamed]).unwrap();
+        fs::write(repo.join(renamed), format!("{initial}unstaged\nnew\n")).unwrap();
+        fs::write(repo.join("untracked.txt"), "first\nsecond\nthird\n").unwrap();
+
+        let detail = read_source_control(&repo);
+        let summary = read_git_status(&repo);
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert_eq!(
+            (summary.changed_files, summary.additions, summary.deletions),
+            (3, 3, 1)
+        );
+        assert_eq!(
+            (detail.changed_files, detail.additions, detail.deletions),
+            (3, 3, 1)
+        );
+        assert_eq!(detail.staged.len(), 1);
+        assert_eq!(detail.changes.len(), 1);
+        assert_eq!(detail.untracked.len(), 1);
+        let staged = &detail.staged[0];
+        assert_eq!(
+            (
+                staged.path.as_str(),
+                staged.status.as_str(),
+                staged.additions,
+                staged.deletions
+            ),
+            (renamed, "R", 1, 0)
+        );
+        let changed = &detail.changes[0];
+        assert_eq!(
+            (
+                changed.path.as_str(),
+                changed.status.as_str(),
+                changed.additions,
+                changed.deletions
+            ),
+            (renamed, "M", 2, 1)
+        );
+        assert_eq!(detail.untracked[0].additions, 3);
+    }
+
+    #[test]
     fn read_file_diff_shows_staged_content() {
         use std::fs;
 
@@ -1029,19 +741,6 @@ mod tests {
         let diff = read_file_diff(&dir, "a.txt", true, false).expect("staged diff");
         assert!(diff.content.contains("+++"));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_branch_tracking_header() {
-        assert_eq!(
-            parse_tracking_header("main...origin/main [ahead 2]"),
-            (Some("origin/main".into()), 2, 0)
-        );
-        assert_eq!(
-            parse_tracking_header("main...origin/main [ahead 2, behind 1]"),
-            (Some("origin/main".into()), 2, 1)
-        );
-        assert_eq!(parse_tracking_header("main"), (None, 0, 0));
     }
 
     #[test]
@@ -1136,110 +835,5 @@ mod tests {
         assert_eq!(resolved_wt.as_deref(), Some(main_repo.as_path()));
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn read_source_control_and_git_status_cover_tracking_and_mixed_changes() {
-        use std::fs;
-
-        let base = std::env::temp_dir().join(format!("oterm-git-sc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let origin = base.join("origin.git");
-        let repo = base.join("repo");
-        fs::create_dir_all(&origin).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-        git_run(&origin, &["init", "--bare"]).unwrap();
-        git_run(&repo, &["init"]).unwrap();
-        git_run(&repo, &["config", "user.email", "t@example.com"]).unwrap();
-        git_run(&repo, &["config", "user.name", "test"]).unwrap();
-
-        fs::write(repo.join("tracked.txt"), "one\ntwo\nthree\n").unwrap();
-        git_run(&repo, &["add", "tracked.txt"]).unwrap();
-        git_run(&repo, &["commit", "-m", "init"]).unwrap();
-        git_run(&repo, &["branch", "-M", "main"]).unwrap();
-        git_run(
-            &repo,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        )
-        .unwrap();
-        git_run(&repo, &["push", "-u", "origin", "main"]).unwrap();
-
-        let clean_status = read_git_status(&repo);
-        assert_eq!(clean_status.branch.as_deref(), Some("main"));
-        assert_eq!(clean_status.upstream.as_deref(), Some("origin/main"));
-        assert_eq!(clean_status.ahead, 0);
-        assert_eq!(clean_status.behind, 0);
-        assert_eq!(clean_status.changed_files, 0);
-        assert_eq!(clean_status.additions, 0);
-        assert_eq!(clean_status.deletions, 0);
-
-        fs::write(repo.join("tracked.txt"), "one\ntwo_v2\n").unwrap();
-        git_run(&repo, &["commit", "-am", "ahead"]).unwrap();
-
-        fs::write(repo.join("staged.txt"), "s1\ns2\n").unwrap();
-        git_run(&repo, &["add", "staged.txt"]).unwrap();
-        fs::write(repo.join("tracked.txt"), "one\nchanged\n").unwrap();
-        fs::write(repo.join("## notes.txt"), "u1\nu2\nu3\n").unwrap();
-
-        let sc = read_source_control(&repo);
-        let summary = read_git_status(&repo);
-
-        assert_eq!(sc.branch.as_deref(), Some("main"));
-        assert_eq!(sc.upstream.as_deref(), Some("origin/main"));
-        assert_eq!(sc.ahead, 1);
-        assert_eq!(sc.behind, 0);
-        assert_eq!(sc.changed_files, 3);
-        assert_eq!(sc.additions, 3);
-        assert_eq!(sc.deletions, 1);
-        assert_eq!(sc.staged.len(), 1);
-        assert_eq!(sc.staged[0].path, "staged.txt");
-        assert_eq!(sc.staged[0].additions, 2);
-        assert_eq!(sc.changes.len(), 1);
-        assert_eq!(sc.changes[0].path, "tracked.txt");
-        assert_eq!((sc.changes[0].additions, sc.changes[0].deletions), (1, 1));
-        assert_eq!(sc.untracked.len(), 1);
-        assert_eq!(sc.untracked[0].path, "## notes.txt");
-        assert_eq!(sc.untracked[0].additions, 3);
-
-        assert_eq!(summary.branch, sc.branch);
-        assert_eq!(summary.upstream, sc.upstream);
-        assert_eq!(summary.ahead, sc.ahead);
-        assert_eq!(summary.behind, sc.behind);
-        assert_eq!(summary.changed_files, sc.changed_files);
-        assert_eq!(summary.additions, sc.additions);
-        assert_eq!(summary.deletions, sc.deletions);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn read_status_handles_unborn_and_untracked_only_repos() {
-        use std::fs;
-
-        let dir = std::env::temp_dir().join(format!("oterm-git-unborn-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        git_run(&dir, &["init"]).unwrap();
-        git_run(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
-        fs::write(dir.join("new.txt"), "a\nb\n").unwrap();
-
-        let sc = read_source_control(&dir);
-        let summary = read_git_status(&dir);
-
-        assert!(sc.is_repo);
-        assert_eq!(sc.branch.as_deref(), Some("main"));
-        assert_eq!(sc.upstream, None);
-        assert_eq!(sc.changed_files, 1);
-        assert_eq!(sc.additions, 0);
-        assert_eq!(sc.deletions, 0);
-        assert_eq!(sc.untracked.len(), 1);
-        assert_eq!(sc.untracked[0].additions, 2);
-
-        assert_eq!(summary.branch, sc.branch);
-        assert_eq!(summary.changed_files, 1);
-        assert_eq!(summary.additions, 0);
-        assert_eq!(summary.deletions, 0);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

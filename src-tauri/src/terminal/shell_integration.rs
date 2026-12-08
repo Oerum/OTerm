@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const INTEGRATION_PS1: &str = include_str!("../../shell-integration/oterm.ps1");
@@ -36,9 +38,37 @@ pub fn prepare_shell_launch(shell_id: &str) -> Result<ShellLaunchPlan, String> {
 }
 
 fn integration_root() -> Result<PathBuf, String> {
-    let base = std::env::temp_dir().join("oterm").join("shell-integration");
-    fs::create_dir_all(&base).map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    let dir = format!("oterm-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let dir = "oterm";
+    let parent = std::env::temp_dir().join(dir);
+    ensure_private_dir(&parent)?;
+    let base = parent.join("shell-integration");
+    ensure_private_dir(&base)?;
     Ok(base)
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let res = fs::DirBuilder::new().mode(0o700).create(dir);
+    #[cfg(not(unix))]
+    let res = fs::create_dir(dir);
+    if let Err(err) = res {
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err.to_string());
+        }
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    let valid =
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && (meta.mode() & 0o777) == 0o700;
+    #[cfg(not(unix))]
+    let valid = meta.is_dir();
+    if !valid {
+        return Err(format!("Unsafe directory: {}", dir.display()));
+    }
+    Ok(())
 }
 
 fn write_integration_assets(root: &Path) -> Result<(), String> {
@@ -53,7 +83,28 @@ fn write_integration_assets(root: &Path) -> Result<(), String> {
 }
 
 fn write_file(path: PathBuf, contents: &str) -> Result<(), String> {
-    fs::write(path, contents).map_err(|err| err.to_string())
+    if matches!(fs::symlink_metadata(&path), Ok(m) if m.file_type().is_symlink()) {
+        return Err(format!("Refusing to overwrite symlink: {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, contents.as_bytes()))
+            .and_then(|()| fs::rename(&tmp, &path))
+            .map_err(|err| {
+                let _ = fs::remove_file(&tmp);
+                err.to_string()
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents).map_err(|err| err.to_string())
+    }
 }
 
 fn ps1_path(root: &Path) -> String {
@@ -141,6 +192,22 @@ fn escape_sh_single(value: &str) -> String {
 mod tests {
     use super::*;
 
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("oterm-si-test-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).expect("create test temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn writes_integration_assets() {
         let root = integration_root().expect("temp dir");
@@ -163,5 +230,92 @@ mod tests {
         let plan = launch_powershell(&root, "pwsh");
         assert!(plan.extra_args.iter().any(|arg| arg.contains("oterm.ps1")));
         assert!(plan.extra_args.iter().any(|arg| arg.contains("& { . ")));
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_regular_file() {
+        let dir = TempTestDir::new();
+        let file_path = dir.0.join("not-a-dir");
+        fs::write(&file_path, "data").expect("create regular file");
+        assert!(ensure_private_dir(&file_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integration_root_and_assets_are_user_private() {
+        let root = integration_root().expect("temp dir");
+        write_integration_assets(&root).expect("write assets");
+
+        let euid = unsafe { libc::geteuid() };
+        let parent = root.parent().expect("parent temp dir");
+        assert_eq!(
+            parent.file_name().and_then(|s| s.to_str()),
+            Some(format!("oterm-{euid}").as_str())
+        );
+
+        for dir in [parent, root.as_path()] {
+            let meta = fs::symlink_metadata(dir).expect("dir metadata");
+            assert!(meta.is_dir());
+            assert_eq!(meta.uid(), euid);
+            assert_eq!(meta.mode() & 0o777, 0o700);
+        }
+
+        for file in [
+            "oterm.bash",
+            "oterm.ps1",
+            "oterm.zsh",
+            "oterm.fish",
+            "oterm.cmd",
+            "oterm.nu",
+            "oterm.elv",
+        ] {
+            let meta = fs::symlink_metadata(root.join(file)).expect("asset metadata");
+            assert!(meta.is_file());
+            assert_eq!(meta.uid(), euid);
+            assert_eq!(meta.mode() & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_rejects_symlinks_and_permissive_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = TempTestDir::new();
+        let target = dir.0.join("real-dir");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .expect("create target dir");
+        let link = dir.0.join("symlink-dir");
+        symlink(&target, &link).expect("create symlink");
+        assert!(ensure_private_dir(&link).is_err());
+
+        let open_dir = dir.0.join("open-dir");
+        fs::create_dir(&open_dir).expect("create open dir");
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).expect("set 0755");
+        assert!(ensure_private_dir(&open_dir).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&open_dir).unwrap().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_rejects_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempTestDir::new();
+        let victim = dir.0.join("victim");
+        fs::write(&victim, "original").expect("write victim");
+        let link = dir.0.join("oterm.bash");
+        symlink(&victim, &link).expect("create symlink");
+
+        assert!(write_file(link, "tampered").is_err());
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "original"
+        );
     }
 }
