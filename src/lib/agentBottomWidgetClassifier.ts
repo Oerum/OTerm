@@ -10,6 +10,7 @@ import {
   EXIT_CONFIRM_RE,
   FREE_TEXT_SUBMIT_HINT_RE,
   HOOKS_REVIEW_HEADER_RE,
+  MAX_CHOICE_HEADING_LENGTH,
   NON_EDITABLE_SELECTOR_ROW_RE,
   PICKER_CONTROL_HINT_RE,
   PICKER_HINT_RE,
@@ -22,16 +23,24 @@ import {
   expandConPtyWrappedOptions,
   isBoxRuleLine,
   isExplicitChoiceHeaderLine,
+  isOuterEditablePromptHead,
+  isQuotedApprovalPhrase,
   isQuotedOrToolOutputLine,
   isRowExcludedFromApproval,
   isRowInEditableOrFence,
   isStandaloneIdleComposerFooter,
+  isStructuralFrameBoxRule,
   isTranscriptOrProseBoundary,
   leadingSpaceCount,
+  observeMenuDisplayFrame,
+  readMenuDisplayBody,
+  readMenuDisplayControlSlot,
+  unquotedHeadingText,
   shouldBreakWrappedExternalFooterRow,
   unwrapBoxedRow,
   type LiveViewportMenuAnalysis,
   type StructuralMenuRow,
+  type SubmittedHeadingTest,
   type WrappedExternalComponentKind,
 } from "./agentStructuralMenu";
 
@@ -47,6 +56,31 @@ export interface LiveScreenSnapshot {
   rows: number;
   cols: number;
   bufferType: "normal" | "alternate";
+}
+
+type LiveMenuDisplayEdges = ReadonlyMap<number, { column: number; text: string }>;
+type LiveMenuDisplayGeometry = Pick<LiveScreenSnapshot, "rows" | "cols" | "baseY" | "bufferType">;
+let liveMenuDisplayEdges: WeakMap<LiveScreenSnapshot, LiveMenuDisplayGeometry & { edges: LiveMenuDisplayEdges }> | undefined;
+
+/** Register only fallback edges measured in this capture's existing masked cell walk. */
+export function registerLiveMenuDisplayEdges(screen: LiveScreenSnapshot, edges: LiveMenuDisplayEdges): void {
+  const { rows, cols, baseY, bufferType } = screen;
+  (liveMenuDisplayEdges ??= new WeakMap()).set(screen, { rows, cols, baseY, bufferType, edges });
+}
+
+function readLiveMenuDisplayEdges(screen: LiveScreenSnapshot) {
+  const measured = liveMenuDisplayEdges?.get(screen);
+  if (!measured || measured.rows !== screen.rows || measured.cols !== screen.cols || measured.baseY !== screen.baseY ||
+      measured.bufferType !== screen.bufferType || screen.lines.length !== measured.rows ||
+      screen.wrappedLines?.length !== measured.rows) return undefined;
+  return (row: StructuralMenuRow): number => {
+    const raw = row.startRawIdx;
+    const edge = measured.edges.get(raw);
+    return edge && raw >= 0 && raw < measured.rows && edge.column >= 0 && edge.column < measured.cols &&
+      !row.startsWrapped && raw === row.endRawIdx && screen.wrappedLines?.[raw] === false &&
+      (raw === measured.rows - 1 || screen.wrappedLines[raw + 1] === false) &&
+      row.text === edge.text && screen.lines[raw] === edge.text ? edge.column : -1;
+  };
 }
 
 export interface AnchoredCompletionEvidence {
@@ -105,6 +139,8 @@ export interface BottomWidgetClassification {
    * paired with `Running [1] hook[s]`) — visual Working only, NOT proof of substantive model turn progress.
    */
   isPreparationWork?: boolean;
+  /** Framed Agy cancel chrome displays Working without supplying model-work evidence. */
+  isFooterOnlyWork?: boolean;
   /**
    * True when an anchored provider assistant reply already appears above a hook/preparation working
    * stripe in the current turn (e.g. final `Stop` hook running after model output, not pre-inference).
@@ -141,18 +177,33 @@ const STRICT_WORKING_TIMER_LINE_RE =
 // Narrowly admits ASCII `*` (U+002A) only in this provider-shaped single-gerund ellipsis grammar — never in generic bullets or summaries.
 const CLAUDE_WHIMSICAL_WORKING_RE =
   /^\s*[│┃]?\s*[·✢✳✶✻✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒*]\s+[A-Z][a-zA-Z\u00C0-\u024F'-]{2,31}ing(?:…|\.{3})(?:\s*\([^)\n]{1,60}\))?\s*[│┃]?\s*$/;
-// Agy 1.5.20 8-dot braille active spinner line (U+287F..U+28FE, e.g. `⣷ Generating...`, `⣻ Generating...`).
+// Agy braille spinner lines include `⣷ Generating...` and `⣯ Running command...`.
 // Narrowly anchored to start-of-line braille glyph + status verb so prose mentions never match.
 const AGY_BRAILLE_WORKING_RE =
-  /^\s*[│┃]?\s*[\u287f\u28bf\u28df\u28ef\u28f7\u28fb\u28fd\u28fe]\s+(?:generating|working|thinking|planning|reasoning|running|executing|streaming|searching|reading|editing|analyzing|compacting)(?:…|\.{3})?(?:\s*\([^)\n]{1,60}\))?\s*[│┃]?\s*$/i;
+  /^\s*[│┃]?\s*[\u282f\u287f\u28bf\u28df\u28ef\u28f7\u28fb\u28fd\u28fe]\s+(?:generating|working|thinking|planning|reasoning|running(?:\s+command)?|executing|streaming|searching|reading|editing|analyzing|compacting)(?:…|\.{3})?(?:\s*\([^)\n]{1,60}\))?\s*[│┃]?\s*$/i;
 // Agy/Gemini active cancel footer anchored at col 0 directly beneath a bordered `>` composer
 // (e.g. `esc to cancel          plan · Gemini 3.1 Pro · l`). Never matches picker/approval hints.
 const AGY_BORDERED_CANCEL_FOOTER_RE =
   /^esc\s+to\s+cancel(?:\s{2,}\S.*|\s*[·•|—–]\s*\S.*|\s*)$/i;
 const AGY_SUBMITTED_PROMPT_RE = /^[❯›>]\s+\S/;
 const AGY_INDENTED_REPLY_LINE_RE = /^  \S/;
+const AGY_COLLAPSED_COMMAND_RE = /^●\s+(running|ran)\s+\((.+)\)\s+\(ctrl\+o to expand\)$/i;
+const AGY_REASONING_SPINNER_RE = /^[⠯⡿⢿⣟⣯⣷⣻⣽⣾] {2,}\S.{0,119}(?:…|\.{3})\s+\d+(?:\.\d+)?s$/;
 const AGY_CANCELLED_REPLY_RE =
   /^\s*(?:(?:request|generation|operation|turn|response)\s+cancell?ed|cancell?ed(?:\s+by\s+user)?|interrupted(?:\s+by\s+user)?|aborted)\b[.!]?\s*$/i;
+
+export function isSubstantiveAgyStatusRow(text: string): boolean {
+  return !/^[\s│┃]|[│┃]\s*$/.test(text) && (AGY_BRAILLE_WORKING_RE.test(text) || AGY_REASONING_SPINNER_RE.test(text));
+}
+
+function isAgySpinnerRow(text: string): boolean {
+  return AGY_BRAILLE_WORKING_RE.test(text) || AGY_REASONING_SPINNER_RE.test(unwrapBoxedRow(text).replace(/\s*[│┃]$/, ""));
+}
+
+function isAgyReplyChrome(text: string): boolean {
+  return isAgySpinnerRow(text) || isWorkingFooterChromeLine(text) ||
+    AGY_COLLAPSED_COMMAND_RE.test(unwrapBoxedRow(text).replace(/\s*[│┃]$/, ""));
+}
 const WORKING_CHROME_SEGMENT_RE =
   /^(?:esc\s+to\s+(?:interrupt|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop)|tab\s+to\s+queue|press\s+esc\s+to\s+(?:interrupt|stop)|(?:(?:[⏵⏸▸▶][\ufe0e\ufe0f]?)+\s*)?(?:manual|plan|auto(?:-accept)?|normal|vim|insert|default|yolo|accept\s+edits?|bypass\s+permissions?)(?:\s+mode)?(?:\s+(?:on|off))?(?:\s*\([^)\n]{1,32}\))?|(?:[←→↑↓]|shift\+tab|ctrl\+[a-z]|alt\+[a-z]|esc|tab|\?)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{1,28}|(?:[↑↓]\s*)?\d+(?:\.\d+)?k?\s*tokens?|\d+%\s*context\s+left|\d+\s*[smh](?:\s+\d+\s*[sm])?|thought\s+for\s+\d+\s*[smh](?:\s+\d+\s*[sm])?|working|thinking|planning|reasoning|running|executing|generating|streaming|searching|reading|editing|analyzing|compacting|calling\s+tool|waiting\s+for\s+tool)$/i;
 
@@ -258,7 +309,7 @@ function isStandaloneWorkingChromeLine(line: string): boolean {
   return segments.every((segment) => WORKING_CHROME_SEGMENT_RE.test(segment));
 }
 
-type BottomWorkingSignal = "working" | "preparation" | null;
+type BottomWorkingSignal = "working" | "footer" | { prepRowIdx: number } | null;
 
 function isCombinedWorkingAndHookLine(line: string): boolean {
   const cleaned = line.replace(/^[│┃\s]+|[│┃\s]+$/g, "").trim();
@@ -303,46 +354,51 @@ function isCombinedWorkingAndHookLine(line: string): boolean {
 
 type LogicalLineEntry = StructuralMenuRow;
 
+function isAgyFrameRail(entry: LogicalLineEntry | undefined): boolean {
+  return Boolean(entry && !entry.startsWrapped && isStructuralFrameBoxRule(entry.text));
+}
+
+function isAgyFrameHead(entry: LogicalLineEntry | undefined): boolean {
+  return Boolean(entry && !entry.startsWrapped && isOuterEditablePromptHead(entry.text));
+}
+
+function hasAgyFrame(entries: readonly LogicalLineEntry[], input: number, lower: number): boolean {
+  return isAgyFrameRail(entries[input - 1]) && isAgyFrameHead(entries[input]) && isAgyFrameRail(entries[lower]);
+}
+
+function isAgyCancelFooterEntry(entry: LogicalLineEntry | undefined): boolean {
+  return Boolean(entry && !entry.startsWrapped && !isQuotedOrToolOutputLine(entry.text) &&
+    !PROSE_COMMENTARY_RE.test(entry.text) && AGY_BORDERED_CANCEL_FOOTER_RE.test(entry.text) &&
+    !APPROVAL_INLINE_CONTROL_RE.test(entry.text) && !PICKER_CONTROL_HINT_RE.test(entry.text));
+}
+
 function hasBorderedComposerCancelFooter(
   entries: readonly StructuralMenuRow[],
   footerIdx: number,
 ): boolean {
-  if (footerIdx < 3) return false;
-  const entry = entries[footerIdx]!;
-  if (entry.startsWrapped || isQuotedOrToolOutputLine(entry.text) || PROSE_COMMENTARY_RE.test(entry.text)) {
-    return false;
-  }
-  if (!AGY_BORDERED_CANCEL_FOOTER_RE.test(entry.text)) {
-    return false;
-  }
-  if (APPROVAL_INLINE_CONTROL_RE.test(entry.text) || PICKER_CONTROL_HINT_RE.test(entry.text)) {
-    return false;
-  }
+  if (footerIdx < 3 || !isAgyCancelFooterEntry(entries[footerIdx])) return false;
   // Require the cancel footer to sit directly beneath a bordered `─ / > / ─` composer frame.
   const bottomRuleIdx = footerIdx - 1;
-  if (!isBoxRuleLine(entries[bottomRuleIdx]!.text)) return false;
+  if (!isAgyFrameRail(entries[bottomRuleIdx])) return false;
   const searchFloor = Math.max(1, bottomRuleIdx - 3);
   for (let p = bottomRuleIdx - 1; p >= searchFloor; p -= 1) {
-    const candidate = entries[p]!;
-    if (isBoxRuleLine(candidate.text)) return false;
-    if (
-      !candidate.startsWrapped &&
-      !isQuotedOrToolOutputLine(candidate.text) &&
-      COMPOSER_PROMPT_PREFIX_RE.test(candidate.text)
-    ) {
-      return isBoxRuleLine(entries[p - 1]!.text);
-    }
+    if (isAgyFrameRail(entries[p])) return false;
+    if (isAgyFrameHead(entries[p])) return hasAgyFrame(entries, p, bottomRuleIdx);
   }
   return false;
 }
 
 function classifyBottomWorkingSignal(
-  bottomEntries: readonly LogicalLineEntry[],
-  bottomStartIdx: number,
+  entries: readonly LogicalLineEntry[],
   analysis: LiveViewportMenuAnalysis,
+  agy?: { rows: AgyTurnRows; excluded: ReadonlySet<number> },
 ): BottomWorkingSignal {
-  const windowStartInBottom = Math.max(0, bottomEntries.length - 8);
-  const window = bottomEntries.slice(windowStartInBottom);
+  const framed = agy && agy.rows.frameTop !== null;
+  const end = framed ? agy.rows.aboveEndIdx : entries.length;
+  const start = Math.max(0, end - (framed ? 4 : 8), agy && analysis.menu ? analysis.menu.endIdx + 1 : 0);
+  const window = entries.slice(start, end);
+  const hasAgyCancelFooter = framed && !agy.rows.readyFooter && analysis.menu === null &&
+    !analysis.hasAmbiguousClippedMenu && isAgyCancelFooterEntry(entries[entries.length - 1]);
   let whimsicalIdx = -1;
   let lastIdleShortcutsIdx = -1;
   let lastCompletedSummaryIdx = -1;
@@ -351,7 +407,8 @@ function classifyBottomWorkingSignal(
   let hasCombinedWorkingHook = false;
 
   for (let i = 0; i < window.length; i += 1) {
-    if (isRowInEditableOrFence(bottomStartIdx + windowStartInBottom + i, analysis)) {
+    const idx = start + i;
+    if (agy ? agy.excluded.has(idx) : isRowInEditableOrFence(idx, analysis)) {
       continue;
     }
     const entry = window[i]!;
@@ -359,9 +416,26 @@ function classifyBottomWorkingSignal(
     if (isBoxRuleLine(line) || isQuotedOrToolOutputLine(line)) {
       continue;
     }
+    if (agy && !entry.startsWrapped) {
+      if (AGY_SUBMITTED_PROMPT_RE.test(line)) {
+        lastRegularWorkingIdx = -1;
+        lastHookPrepIdx = -1;
+        lastCompletedSummaryIdx = -1;
+        continue;
+      }
+      if (isSubstantiveAgyStatusRow(line)) {
+        lastRegularWorkingIdx = i;
+        continue;
+      }
+    }
     if (PROSE_COMMENTARY_RE.test(line)) continue;
     if (COMPLETED_SUMMARY_LINE_RE.test(line) || CODEX_WORKED_SUMMARY_RE.test(line)) {
       lastCompletedSummaryIdx = i;
+      continue;
+    }
+
+    if (agy) {
+      if (!entry.startsWrapped && !/^[\s│┃]|[│┃]\s*$/.test(line) && HOOK_PROGRESS_CHROME_LINE_RE.test(line)) lastHookPrepIdx = i;
       continue;
     }
 
@@ -424,22 +498,23 @@ function classifyBottomWorkingSignal(
     // An adjacent hook-progress badge paired with the working stripe marks the frame as
     // pre-inference preparation work rather than substantive model turn work.
     if (lastHookPrepIdx !== -1 && Math.abs(lastHookPrepIdx - lastRegularWorkingIdx) <= 2) {
-      return "preparation";
+      return { prepRowIdx: start + lastHookPrepIdx };
     }
     if (lastRegularWorkingIdx > lastHookPrepIdx) {
       return "working";
     }
   }
   if (hasCombinedWorkingHook && lastCompletedSummaryIdx < lastHookPrepIdx) {
-    return "preparation";
+    return { prepRowIdx: start + lastHookPrepIdx };
   }
   if (lastHookPrepIdx !== -1 && lastCompletedSummaryIdx < lastHookPrepIdx) {
-    return "preparation";
+    return { prepRowIdx: start + lastHookPrepIdx };
   }
 
   // Claude 2.x whimsical active spinner line (e.g. `· Caramelizing…`) above a framed composer
   // counts as working unless contradicted by a newer idle `? for shortcuts` footer below it.
-  return whimsicalIdx !== -1 && lastIdleShortcutsIdx < whimsicalIdx ? "working" : null;
+  if (whimsicalIdx !== -1 && lastIdleShortcutsIdx < whimsicalIdx) return "working";
+  return hasAgyCancelFooter ? "footer" : null;
 }
 
 /**
@@ -650,6 +725,7 @@ function hasBottomIdleComposer(
   bottomStartIdx: number,
   analysis: LiveViewportMenuAnalysis,
 ): boolean {
+  const isAgy = agentId === "agy" || agentId === "gemini";
   const windowStartInBottom = Math.max(0, bottomEntries.length - 6);
   const windowEntries = bottomEntries.slice(windowStartInBottom);
   if (windowEntries.length === 0) return false;
@@ -663,12 +739,12 @@ function hasBottomIdleComposer(
     const globalIdx = bottomStartIdx + windowStartInBottom + i;
     if (isQuotedOrToolOutputLine(entry.text)) continue;
     if (isBoxRuleLine(entry.text)) {
-      if (!isRowInEditableOrFence(globalIdx, analysis)) {
+      if ((!isAgy || isAgyFrameRail(entry)) && !isRowInEditableOrFence(globalIdx, analysis)) {
         hasBoxFrame = true;
       }
       continue;
     }
-    if (!entry.startsWrapped && PROMPT_LINE_RE.test(entry.text)) promptIdx = i;
+    if (isAgy ? isAgyFrameHead(entry) : !entry.startsWrapped && PROMPT_LINE_RE.test(entry.text)) promptIdx = i;
     if (!isRowInEditableOrFence(globalIdx, analysis) && isStandaloneIdleComposerFooter(entry.text)) {
       footerCueIdx = i;
     }
@@ -701,25 +777,13 @@ function hasBottomIdleComposer(
       (entry) =>
         !entry.startsWrapped &&
         !isQuotedOrToolOutputLine(entry.text) &&
-        COMPOSER_PROMPT_PREFIX_RE.test(entry.text),
+        (isAgy ? isAgyFrameHead(entry) : COMPOSER_PROMPT_PREFIX_RE.test(entry.text)),
     )
   );
 }
 
 const FREE_TEXT_DISALLOWED_NAV_RE =
   /(?:(?:↑\/↓|▲\/▼)(?!\s*(?:(?:for|to\s+browse|to\s+cycle|to\s+recall|to\s+navigate)\s+)?history\b)|(?:[↑↓▲▼]|up\/down)\s*(?:to\s+)?(?:navigate|move|select|choose)(?!\s+history\b)|\b(?:up\/down(?!\s*(?:(?:for|to\s+browse|to\s+cycle|to\s+recall|to\s+navigate)\s+)?history\b)|space\s+to\s+toggle)\b)/i;
-
-function isQuotedApprovalPhrase(line: string): boolean {
-  const match = APPROVAL_PROMPT_RE.exec(line);
-  if (!match) return false;
-  const before = line.slice(0, match.index);
-  if (/["'`]\s*$/.test(before)) return true;
-  let doubleQuotes = 0;
-  for (let i = 0; i < before.length; i += 1) {
-    if (before[i] === '"') doubleQuotes += 1;
-  }
-  return doubleQuotes % 2 === 1;
-}
 
 function classifyBottomApprovalWidget(
   entries: readonly LogicalLineEntry[],
@@ -942,9 +1006,7 @@ function classifyQuotaOrAuthError(
  * Ignores quoted/ordinary prose, stale errors separated by a newer prompt or assistant reply,
  * and errors farther up in the buffer.
  */
-function classifyProviderErrorAboveComposer(
-  bottomLines: string[],
-): BottomWidgetClassification | null {
+function classifyProviderErrorAboveComposer(bottomLines: string[]): BottomWidgetClassification | null {
   const composerSearchStart = Math.max(0, bottomLines.length - 6);
   let promptIdx = -1;
   for (let i = bottomLines.length - 1; i >= composerSearchStart; i -= 1) {
@@ -954,17 +1016,18 @@ function classifyProviderErrorAboveComposer(
       break;
     }
   }
-  if (promptIdx <= 0) return null;
-
   let aboveEnd = promptIdx;
   while (aboveEnd > 0 && isBoxRuleLine(bottomLines[aboveEnd - 1]!)) {
     aboveEnd -= 1;
   }
-  if (aboveEnd <= 0) return null;
+  return classifyProviderErrorBefore(aboveEnd, index => bottomLines[index]);
+}
 
+function classifyProviderErrorBefore(aboveEnd: number, readLine: (index: number) => string | undefined): BottomWidgetClassification | null {
   const inspectFloor = Math.max(0, aboveEnd - 3);
   for (let i = aboveEnd - 1; i >= inspectFloor; i -= 1) {
-    const line = bottomLines[i]!;
+    const line = readLine(i);
+    if (line === undefined) return null;
     if (isBoxRuleLine(line)) continue;
     if (
       isQuotedOrToolOutputLine(line) ||
@@ -975,9 +1038,11 @@ function classifyProviderErrorAboveComposer(
     }
     const markerMatch = line.match(PROVIDER_SQUARE_ERROR_RE);
     if (markerMatch) {
-      const errorLines = bottomLines
-        .slice(i, aboveEnd)
-        .filter((entry) => !isBoxRuleLine(entry));
+      const errorLines: string[] = [];
+      for (let index = i; index < aboveEnd; index += 1) {
+        const part = readLine(index);
+        if (part !== undefined && !isBoxRuleLine(part)) errorLines.push(part);
+      }
       const joined = errorLines.join(" ");
       return classifyQuotaOrAuthError(joined, errorLines);
     }
@@ -1010,15 +1075,19 @@ function hashBoundedInMemoryEvidence(lines: string[]): string {
   // Non-reversible 64-bit FNV-1a pair joining distinct logical lines with spaces while raw
   // viewport text is never retained or persisted. Soft-wrapped rows are already stitched
   // without inserted spaces before hashing, so CJK/double-space/mid-word wraps stay invariant.
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b1;
   const normalized = lines
     .map((line) => line.replace(/[│┃─━═╭╮╰╯┌┐└┘├┤]/g, " ").replace(/\s+/g, " ").trim())
     .filter((line) => line.length > 0)
     .join(" ")
     .slice(0, 640);
-  for (let i = 0; i < normalized.length; i += 1) {
-    const code = normalized.charCodeAt(i);
+  return hashEvidenceText(normalized);
+}
+
+function hashEvidenceText(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
     h1 ^= code;
     h1 = Math.imul(h1, 0x01000193) >>> 0;
     h2 ^= code + ((i & 0xff) << 1);
@@ -1153,13 +1222,37 @@ function isFreshWrappedFrameRule(rowText: string, cols: number): boolean {
   return trimmedLen >= minFullWidth;
 }
 
+function findPhysicalComposerRules(
+  lines: readonly string[], wrappedLines: readonly boolean[] | undefined, cols: number,
+  clippedDraftCaret?: number,
+): { upper: number | null; lower: number } | null {
+  let footer = lines.length - 1;
+  while (footer >= 0 && !lines[footer]!.trim()) footer -= 1;
+  if (footer < 3 || !isVerifiedComposerFooter(lines[footer]!)) return null;
+  const lower = footer - 1;
+  if (!isFreshWrappedFrameRule(lines[lower]!, cols)) return null;
+  for (let input = lower - 1; input > 0; input -= 1) {
+    const text = lines[input]!;
+    if (!wrappedLines?.[input] && isOuterEditablePromptHead(text) && isFreshWrappedFrameRule(lines[input - 1]!, cols)) {
+      return { upper: input - 1, lower };
+    }
+    if (!wrappedLines?.[input] && (isStructuralFrameBoxRule(text) || (text.trim() && leadingSpaceCount(text) < 2))) return null;
+  }
+  // A clipped owned draft can still end at a full-width lower ConPTY rail. This only
+  // normalizes the lower rail; recovering Ready still requires the retained upper marker.
+  return clippedDraftCaret !== undefined && clippedDraftCaret >= 0 && clippedDraftCaret < lower &&
+    wrappedLines?.[lower] && lines[lower]!.length >= cols ? { upper: null, lower } : null;
+}
+
 function collectLogicalNonEmptyEntries(
   lines: string[],
   wrappedLines?: boolean[],
   rawIdxOffset = 0,
   cols = 0,
+  clippedDraftCaret?: number,
 ): LogicalLineEntry[] {
   const rawLogical: LogicalLineEntry[] = [];
+  const rules = findPhysicalComposerRules(lines, wrappedLines, cols, clippedDraftCaret);
   let prevExternalKind: WrappedExternalComponentKind = "none";
   let prevRowCount = 0;
   for (let i = 0; i < lines.length; i += 1) {
@@ -1172,9 +1265,7 @@ function collectLogicalNonEmptyEntries(
     // draft line.
     const startsFreshBoxRule =
       prev !== null &&
-      !isBoxRuleLine(prev.text) &&
-      !HORIZONTAL_RULE_TRAILING_RE.test(prev.text) &&
-      isFreshWrappedFrameRule(rowText, cols);
+      (i === rules?.lower || (i === rules?.upper && !isBoxRuleLine(prev.text) && !HORIZONTAL_RULE_TRAILING_RE.test(prev.text)));
     const nextRowText = i + 1 < lines.length ? (lines[i + 1] ?? null) : null;
     const prevKind: WrappedExternalComponentKind = prevExternalKind;
     const startsFreshWrappedFooterComponent: boolean =
@@ -1290,20 +1381,25 @@ function collectLogicalNonEmptyEntries(
  * row within the current turn (e.g. a final `Stop` hook running after model output, as opposed to
  * pre-inference `UserPromptSubmit` hook preparation before any reply exists).
  */
-function hasAnchoredReplyBeforePrepWorking(entries: readonly LogicalLineEntry[]): boolean {
+function hasAnchoredReplyBeforePrepWorking(
+  entries: readonly LogicalLineEntry[],
+  agy?: { prepRowIdx: number; excluded: ReadonlySet<number> },
+): boolean {
   const searchFloor = Math.max(0, entries.length - 10);
-  let prepRowIdx = -1;
-  for (let i = entries.length - 1; i >= searchFloor; i -= 1) {
-    const text = entries[i]!.text;
-    if (
-      !isQuotedOrToolOutputLine(text) &&
-      (isCombinedWorkingAndHookLine(text) ||
-        HOOK_PROGRESS_CHROME_LINE_RE.test(text) ||
-        CODEX_BULLET_WORKING_RE.test(text) ||
-        WORKING_TIMER_RE.test(text))
-    ) {
-      prepRowIdx = i;
-      break;
+  let prepRowIdx = agy?.prepRowIdx ?? -1;
+  if (!agy) {
+    for (let i = entries.length - 1; i >= searchFloor; i -= 1) {
+      const text = entries[i]!.text;
+      if (
+        !isQuotedOrToolOutputLine(text) &&
+        (isCombinedWorkingAndHookLine(text) ||
+          HOOK_PROGRESS_CHROME_LINE_RE.test(text) ||
+          CODEX_BULLET_WORKING_RE.test(text) ||
+          WORKING_TIMER_RE.test(text))
+      ) {
+        prepRowIdx = i;
+        break;
+      }
     }
   }
   if (prepRowIdx <= 0) return false;
@@ -1311,8 +1407,8 @@ function hasAnchoredReplyBeforePrepWorking(entries: readonly LogicalLineEntry[])
   const scanFloor = Math.max(0, prepRowIdx - MAX_LIVE_VIEWPORT_EVIDENCE_SCAN);
   for (let i = prepRowIdx - 1; i >= scanFloor; i -= 1) {
     const entry = entries[i]!;
-    if (isBoxRuleLine(entry.text)) continue;
-    if (!entry.startsWrapped && PROMPT_LINE_RE.test(entry.text)) {
+    if (agy?.excluded.has(i) || isBoxRuleLine(entry.text)) continue;
+    if (!entry.startsWrapped && (agy ? AGY_SUBMITTED_PROMPT_RE : PROMPT_LINE_RE).test(entry.text)) {
       return false;
     }
     if (isQuotedOrToolOutputLine(entry.text)) continue;
@@ -1321,22 +1417,6 @@ function hasAnchoredReplyBeforePrepWorking(entries: readonly LogicalLineEntry[])
     }
   }
   return false;
-}
-
-function hasBorderedAgyComposerFrame(
-  entries: readonly LogicalLineEntry[],
-  footerIdx: number,
-  allowWorkingFooter: boolean,
-): boolean {
-  if (footerIdx <= 0 || footerIdx + 2 >= entries.length) return false;
-  if (!isBoxRuleLine(entries[footerIdx - 1]!.text)) return false;
-  if (!isBoxRuleLine(entries[footerIdx + 1]!.text)) return false;
-  const footerLine = entries[footerIdx + 2]!;
-  if (footerLine.startsWrapped || isQuotedOrToolOutputLine(footerLine.text)) return false;
-  return (
-    isStandaloneIdleComposerFooter(footerLine.text) ||
-    (allowWorkingFooter && AGY_BORDERED_CANCEL_FOOTER_RE.test(footerLine.text))
-  );
 }
 
 function findAboveFooterEndIndex(
@@ -1388,7 +1468,7 @@ function isValidAgyIndentedReplyLine(text: string): boolean {
     isStandaloneIdleComposerFooter(text) ||
     WORKING_INTERRUPT_RE.test(text) ||
     AGY_BORDERED_CANCEL_FOOTER_RE.test(text.trim()) ||
-    AGY_BRAILLE_WORKING_RE.test(text) ||
+    isAgyReplyChrome(text) ||
     AGY_CANCELLED_REPLY_RE.test(text)
   ) {
     return false;
@@ -1396,23 +1476,163 @@ function isValidAgyIndentedReplyLine(text: string): boolean {
   return true;
 }
 
+export interface AgyTurnRow {
+  hash: string;
+  absRow: number;
+  endRow: number;
+}
+
+export interface AgyTurnRows {
+  entries: readonly LogicalLineEntry[];
+  aboveEndIdx: number;
+  frameTop: number | null;
+  readyFooter: boolean;
+  readyTop: number | null;
+  readyInput: AgyTurnRow | null;
+}
+
+export type AgyFence = { char: string; length: number } | null;
+
+export interface AgyTurnBoundary {
+  promptHash: string;
+  promptAbsRow: number;
+  promptEndAbsRow: number;
+  toolEndAbsRow: number | null;
+  hasRunningTool: boolean;
+  canComplete: boolean;
+  excludedRows: ReadonlySet<number>;
+}
+
+export function hashAgyAnchor(text: string): string {
+  return hashEvidenceText(text.trimEnd());
+}
+
+export function readAgyBoundaryKind(text: string): "prompt" | "cancel" | null {
+  if (AGY_SUBMITTED_PROMPT_RE.test(text)) return "prompt";
+  return AGY_CANCELLED_REPLY_RE.test(text) ? "cancel" : null;
+}
+
+export function readAgyPrompt(text: string, absRow: number, endRow: number) {
+  return { hash: hashAgyAnchor(text), promptHash: hashBoundedInMemoryEvidence([text]), absRow, endRow };
+}
+
+export function readAgyRowEligibility(fence: AgyFence, text: string): { fence: AgyFence; eligible: boolean } {
+  const marker = /^\s*(?:[│┃]\s*)?(`{3,}|~{3,})(.*)$/.exec(text);
+  if (marker) {
+    const delimiter = marker[1]!;
+    const remainder = marker[2]!;
+    if (fence) {
+      if (delimiter[0] === fence.char && delimiter.length >= fence.length && /^\s*[│┃]?\s*$/.test(remainder)) {
+        return { fence: null, eligible: false };
+      }
+    } else if (!remainder.includes(delimiter[0]!)) {
+      return { fence: { char: delimiter[0]!, length: delimiter.length }, eligible: false };
+    }
+  }
+  return { fence, eligible: fence === null && !isQuotedOrToolOutputLine(text) };
+}
+
+export function readAgyToolRow(text: string): { hash: string; running: boolean } | null {
+  const command = AGY_COLLAPSED_COMMAND_RE.exec(text);
+  return command ? {
+    hash: hashEvidenceText(command[2]!),
+    running: command[1]!.toLowerCase() === "running",
+  } : null;
+}
+
+export function observeAgyTurnRows(prepared: PreparedLiveScreenAnalysis): AgyTurnRows {
+  const { logicalEntries: entries, analysis } = prepared;
+  const footer = entries[entries.length - 1];
+  const lower = entries.length - 2;
+  const span = analysis.editableSpan;
+  const input = span?.endIdx === lower - 1 ? span.startIdx : lower - 1;
+  const upper = entries[input - 1];
+  const prompt = entries[input];
+  const ready = footer && !footer.startsWrapped && isStandaloneIdleComposerFooter(footer.text);
+  const framed = Boolean((ready || isAgyCancelFooterEntry(footer)) &&
+    hasAgyFrame(entries, input, lower));
+  const frameTop = framed ? upper!.startRawIdx : null;
+  const readyTop = ready && analysis.menu === null ? frameTop : null;
+  const baseY = prepared.screen.baseY ?? 0;
+  return {
+    entries,
+    aboveEndIdx: framed ? input - 1 : span?.startIdx ?? entries.length,
+    frameTop,
+    readyFooter: Boolean(ready),
+    readyTop,
+    readyInput: readyTop !== null && prompt && (AGY_SUBMITTED_PROMPT_RE.test(prompt.text) ||
+      (analysis.matchedAcknowledgedDraft && span?.isMultiline && /^[❯›>]$/.test(prompt.text)))
+      ? readAgyPrompt(prompt.text, baseY + prompt.startRawIdx, baseY + prompt.endRawIdx)
+      : null,
+  };
+}
+
+function getAgyExcludedRows(
+  entries: readonly LogicalLineEntry[],
+  analysis: LiveViewportMenuAnalysis,
+  baseY: number,
+  aboveEndIdx: number,
+  boundary?: AgyTurnBoundary | null,
+  transcriptStart?: number,
+) {
+  const excluded = new Set<number>();
+  const span = analysis.editableSpan;
+  let fence: AgyFence = null;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (span && i >= span.startIdx && i <= span.endIdx) {
+      excluded.add(i);
+    } else if (i < aboveEndIdx) {
+      const absRow = baseY + entry.startRawIdx;
+      if (absRow < (boundary?.promptAbsRow ?? transcriptStart ?? 0)) {
+        excluded.add(i);
+      } else if (boundary) {
+        if (absRow <= boundary.promptEndAbsRow || boundary.excludedRows.has(absRow)) excluded.add(i);
+      } else {
+        if (entry.startsWrapped) {
+          excluded.add(i);
+          continue;
+        }
+        const row = readAgyRowEligibility(fence, entry.text);
+        fence = row.fence;
+        if (!row.eligible) excluded.add(i);
+      }
+    }
+  }
+  return { excluded, openFence: fence !== null };
+}
+
 function extractAnchoredCompletionEvidenceAbove(
   screen: LiveScreenSnapshot,
   entries: readonly LogicalLineEntry[],
   aboveEndIdx: number,
-  opts?: { agentId?: CliAgentId | null; hasFramedAgyComposer?: boolean },
+  opts?: {
+    agentId?: CliAgentId | null;
+    hasFramedAgyComposer?: boolean;
+    agyTurn?: AgyTurnBoundary | null;
+    agyMask?: ReturnType<typeof getAgyExcludedRows>;
+  },
 ): AnchoredCompletionEvidence | null {
   if (aboveEndIdx <= 0) return null;
 
   const isAgyProvider = opts?.agentId === "agy" || opts?.agentId === "gemini";
+  const baseY = Number.isFinite(screen.baseY) ? Math.max(0, Math.floor(screen.baseY!)) : 0;
+  const boundary = isAgyProvider && opts?.hasFramedAgyComposer ? opts.agyTurn : null;
+  if (boundary ? boundary.hasRunningTool || !boundary.canComplete : opts?.agyMask?.openFence) return null;
+  const excluded = (i: number) => opts?.agyMask?.excluded.has(i) ?? false;
   const scanFloor = Math.max(0, aboveEndIdx - MAX_LIVE_VIEWPORT_EVIDENCE_SCAN);
+  const replyAfter = boundary ? boundary.toolEndAbsRow ?? boundary.promptEndAbsRow : -1;
   let leadingMarkerEntryIdx = -1;
   let boundingPromptEntry: LogicalLineEntry | null = null;
   let boundingPromptIdx = -1;
+  let lastAgyCommandIdx = -1;
+  let hasRunningAgyTool = false;
 
-  for (let i = aboveEndIdx - 1; i >= scanFloor; i -= 1) {
+  const boundaryFloor = isAgyProvider ? 0 : scanFloor;
+  for (let i = aboveEndIdx - 1; i >= boundaryFloor; i -= 1) {
     const entry = entries[i]!;
-    if (isBoxRuleLine(entry.text)) continue;
+    if (boundary && baseY + entry.startRawIdx <= boundary.promptEndAbsRow) break;
+    if (excluded(i) || isBoxRuleLine(entry.text)) continue;
     // Current turn's echoed user prompt bounds the region — never cross into earlier turns.
     // For Agy/Gemini, only an unwrapped column-0 submitted prompt (`> prompt`) terminates a turn
     // (indented `  >` inside reply content is never a turn header).
@@ -1427,7 +1647,16 @@ function extractAnchoredCompletionEvidenceAbove(
     if (isQuotedOrToolOutputLine(entry.text)) {
       continue;
     }
+    if (isAgyProvider && !entry.startsWrapped) {
+      if (readAgyBoundaryKind(entry.text) === "cancel") return null;
+      const command = readAgyToolRow(entry.text);
+      if (command) {
+        if (lastAgyCommandIdx === -1) lastAgyCommandIdx = i;
+        hasRunningAgyTool ||= command.running;
+      }
+    }
     if (
+      i >= scanFloor && baseY + entry.startRawIdx > replyAfter && lastAgyCommandIdx === -1 &&
       !entry.startsWrapped &&
       (COMPLETED_SUMMARY_LINE_RE.test(entry.text) ||
         CODEX_WORKED_SUMMARY_RE.test(entry.text) ||
@@ -1437,32 +1666,33 @@ function extractAnchoredCompletionEvidenceAbove(
     }
   }
 
+  if (hasRunningAgyTool ||
+      (boundingPromptIdx === -1 && !boundary && (lastAgyCommandIdx !== -1 ||
+        (isAgyProvider && (opts?.hasFramedAgyComposer || baseY > 0))))) {
+    return null;
+  }
+
   let useAgyIndentedReply = false;
   if (
-    leadingMarkerEntryIdx === -1 &&
     isAgyProvider &&
     opts?.hasFramedAgyComposer &&
-    boundingPromptEntry !== null &&
-    boundingPromptIdx >= 0 &&
-    (boundingPromptIdx === 0 || isBoxRuleLine(entries[boundingPromptIdx - 1]!.text))
+    (boundingPromptIdx !== -1 || boundary)
   ) {
-    // Agy 1.5.20 renders ordinary completed replies as plain two-column-indented lines directly
-    // below the divider + column-0 submitted prompt and above the bordered ready composer.
-    // Require positive indented reply content, and veto if the final turn line reports cancel.
+    // Agy replies can start with two indented spaces. Only use text after the current submitted
+    // prompt and its last tool row, within the live bordered ready composer.
     let lastNonRuleText: string | null = null;
-    for (let i = boundingPromptIdx + 1; i < aboveEndIdx; i += 1) {
+    for (let i = Math.max(boundingPromptIdx, lastAgyCommandIdx) + 1; i < aboveEndIdx; i += 1) {
       const entry = entries[i]!;
-      if (isBoxRuleLine(entry.text)) continue;
+      if (excluded(i) || isBoxRuleLine(entry.text)) continue;
       lastNonRuleText = entry.text;
-      if (leadingMarkerEntryIdx === -1 && !entry.startsWrapped && isValidAgyIndentedReplyLine(entry.text)) {
+      if (i >= scanFloor && baseY + entry.startRawIdx > replyAfter && leadingMarkerEntryIdx === -1 &&
+        !entry.startsWrapped && isValidAgyIndentedReplyLine(entry.text)) {
         leadingMarkerEntryIdx = i;
+        useAgyIndentedReply = true;
       }
     }
     if (lastNonRuleText !== null && AGY_CANCELLED_REPLY_RE.test(lastNonRuleText)) {
       return null;
-    }
-    if (leadingMarkerEntryIdx !== -1) {
-      useAgyIndentedReply = true;
     }
   }
 
@@ -1472,13 +1702,13 @@ function extractAnchoredCompletionEvidenceAbove(
   let lastReplyEntryIdx = leadingMarkerEntryIdx;
   for (let i = leadingMarkerEntryIdx; i < aboveEndIdx; i += 1) {
     const text = entries[i]!.text;
-    if (isBoxRuleLine(text) || isQuotedOrToolOutputLine(text)) continue;
+    if (excluded(i) || isBoxRuleLine(text) || isQuotedOrToolOutputLine(text)) continue;
+    if (isAgyProvider && isAgyReplyChrome(text)) continue;
     if (
       useAgyIndentedReply &&
       (isStandaloneIdleComposerFooter(text) ||
         WORKING_INTERRUPT_RE.test(text) ||
         AGY_BORDERED_CANCEL_FOOTER_RE.test(text.trim()) ||
-        AGY_BRAILLE_WORKING_RE.test(text) ||
         AGY_CANCELLED_REPLY_RE.test(text))
     ) {
       continue;
@@ -1488,10 +1718,6 @@ function extractAnchoredCompletionEvidenceAbove(
   }
   if (replyLines.length === 0) return null;
 
-  const baseY =
-    typeof screen.baseY === "number" && Number.isFinite(screen.baseY)
-      ? Math.max(0, Math.floor(screen.baseY))
-      : 0;
   const cols = Number.isFinite(screen.cols) ? Math.max(0, Math.floor(screen.cols)) : 0;
   const rows = Number.isFinite(screen.rows) ? Math.max(0, Math.floor(screen.rows)) : 0;
   const leadingEntry = entries[leadingMarkerEntryIdx]!;
@@ -1501,13 +1727,13 @@ function extractAnchoredCompletionEvidenceAbove(
     replyHash: hashBoundedInMemoryEvidence(replyLines),
     promptHash: boundingPromptEntry
       ? hashBoundedInMemoryEvidence([boundingPromptEntry.text])
-      : null,
+      : boundary?.promptHash ?? null,
     tailLineHash: hashBoundedInMemoryEvidence([lastReplyEntry.text]),
     baseY,
     replyAbsRow: baseY + leadingEntry.startRawIdx,
     replyEndLogicalStartAbsRow: baseY + lastReplyEntry.startRawIdx,
     replyEndAbsRow: baseY + lastReplyEntry.endRawIdx,
-    promptAbsRow: boundingPromptEntry ? baseY + boundingPromptEntry.startRawIdx : null,
+    promptAbsRow: boundingPromptEntry ? baseY + boundingPromptEntry.startRawIdx : boundary?.promptAbsRow ?? null,
     bufferType: screen.bufferType,
     cols,
     rows,
@@ -1517,7 +1743,7 @@ function extractAnchoredCompletionEvidenceAbove(
 /**
  * Derive bounded non-reversible positional & content evidence of a provider-shaped assistant reply
  * or completed-turn summary (`• reply`, `● reply`, `Worked for Ns`, `✻ Crunched for Ns`, or Agy
- * divider + prompt + two-column-indented reply above a bordered ready composer) anchored directly
+ * two-column-indented reply after its submitted prompt and latest tool above a bordered composer) anchored directly
  * above the live ready composer across the captured live viewport. Stops immediately at any user
  * prompt echo line so prior turns never leak into the current turn, and rejects quoted/unrelated output.
  */
@@ -1525,12 +1751,22 @@ function extractAnchoredCompletionEvidence(
   screen: LiveScreenSnapshot,
   entries: readonly LogicalLineEntry[],
   agentId: CliAgentId | null,
+  agyRows?: AgyTurnRows,
+  agyMask?: ReturnType<typeof getAgyExcludedRows>,
+  agyTurn?: AgyTurnBoundary | null,
 ): AnchoredCompletionEvidence | null {
-  const { aboveEndIdx, footerIdx } = findAboveFooterEndIndex(entries, false);
+  if (agyRows) {
+    if (agyRows.readyTop === null) return null;
+    return extractAnchoredCompletionEvidenceAbove(screen, entries, agyRows.aboveEndIdx, {
+      agentId, agyTurn, agyMask, hasFramedAgyComposer: true,
+    });
+  }
+  const { aboveEndIdx } = findAboveFooterEndIndex(entries, false);
   if (aboveEndIdx <= 0) return null;
   return extractAnchoredCompletionEvidenceAbove(screen, entries, aboveEndIdx, {
     agentId,
-    hasFramedAgyComposer: hasBorderedAgyComposerFrame(entries, footerIdx, false),
+    agyTurn,
+    agyMask,
   });
 }
 
@@ -1543,19 +1779,24 @@ export function extractPreFooterAnchor(
   screen: LiveScreenSnapshot,
   agentId?: CliAgentId | null,
 ): PreFooterAnchor {
-  const entries = collectLogicalNonEmptyEntries(screen.lines, screen.wrappedLines, 0, screen.cols);
+  const prepared = agentId === "agy" || agentId === "gemini" ? prepareLiveScreenAnalysis(screen) : null;
+  const entries = prepared?.logicalEntries ?? collectLogicalNonEmptyEntries(screen.lines, screen.wrappedLines, 0, screen.cols);
   if (entries.length === 0) {
     return { evidence: null, lastContentEntry: null };
   }
 
-  const { aboveEndIdx, footerIdx } = findAboveFooterEndIndex(entries, true);
+  const agyRows = prepared && observeAgyTurnRows(prepared);
+  const aboveEndIdx = agyRows ? agyRows.frameTop === null ? -1 : agyRows.aboveEndIdx
+    : findAboveFooterEndIndex(entries, true).aboveEndIdx;
   if (aboveEndIdx <= 0) {
     return { evidence: null, lastContentEntry: null };
   }
 
+  const agyMask = prepared ? getAgyExcludedRows(entries, prepared.analysis, screen.baseY ?? 0, aboveEndIdx) : undefined;
   const evidence = extractAnchoredCompletionEvidenceAbove(screen, entries, aboveEndIdx, {
     agentId: agentId ?? null,
-    hasFramedAgyComposer: hasBorderedAgyComposerFrame(entries, footerIdx, true),
+    agyMask,
+    hasFramedAgyComposer: agyRows !== null,
   });
   const baseY =
     typeof screen.baseY === "number" && Number.isFinite(screen.baseY)
@@ -1565,7 +1806,8 @@ export function extractPreFooterAnchor(
   let lastContentEntry: PreFooterContentLineAnchor | null = null;
   for (let i = aboveEndIdx - 1; i >= 0; i -= 1) {
     const entry = entries[i]!;
-    if (isBoxRuleLine(entry.text) || isQuotedOrToolOutputLine(entry.text)) continue;
+    if (isBoxRuleLine(entry.text) || isQuotedOrToolOutputLine(entry.text) || agyMask?.excluded.has(i) ||
+        (agyRows && (isAgySpinnerRow(entry.text) || isWorkingFooterChromeLine(entry.text)))) continue;
     if (entry.startsWrapped || PROMPT_LINE_RE.test(entry.text)) break;
     lastContentEntry = {
       logicalStartAbsRow: baseY + entry.startRawIdx,
@@ -1584,6 +1826,214 @@ export interface PreparedLiveScreenAnalysis {
   readonly analysis: LiveViewportMenuAnalysis;
 }
 
+export interface AgyMenuDisplayRange {
+  startRaw: number;
+  endRaw: number;
+  digest: string;
+  matchesPrevious?: boolean;
+  /** Proven passive hollow indentation plus one, indexed by captured row. Zero means unknown. */
+  hollowIndentByRaw: Readonly<Uint16Array> | null;
+  selectedSlot: {
+    raw: number;
+    kind: NonNullable<LiveViewportMenuAnalysis["displayRoles"]>["kind"];
+    firstRaw: number;
+    lastRaw: number;
+    indent: number;
+    width: number;
+  } | null;
+}
+
+function qualifyAgyDisplayWord(word: string): "plain" | "weak" | "bare" | null {
+  if (/^\p{Nd}+$/u.test(word)) return "plain";
+
+  let bases = 0, upper = 0, lower = 0;
+  let offset = 0, apostrophe = -1, stemBases = 0;
+  let firstUpper = false, canAttachMark = false;
+  let lastBase = "", stemEnd = "";
+  for (const char of word) {
+    if (char === "'" || char === "’") {
+      if (apostrophe !== -1 || !canAttachMark) return null;
+      apostrophe = offset;
+      stemBases = bases;
+      stemEnd = lastBase.toLowerCase();
+      canAttachMark = false;
+    } else if (/\p{M}/u.test(char)) {
+      if (!canAttachMark) return null;
+    } else {
+      if (!/\p{L}/u.test(char) || /\p{Lt}/u.test(char)) return null;
+      if (/\p{Uppercase}/u.test(char)) {
+        if (bases === 0) firstUpper = true;
+        upper += 1;
+      } else if (/\p{Lowercase}/u.test(char)) {
+        lower += 1;
+      }
+      bases += 1;
+      lastBase = char;
+      canAttachMark = true;
+    }
+    offset += char.length;
+  }
+
+  const uniform = upper === bases || lower === bases || upper + lower === 0;
+  const initialCapital = firstUpper && upper === 1 && lower === bases - 1;
+  const pluralAcronym = upper >= 2 && upper === bases - 1 && lower === 1 && lastBase === "s";
+  if (!uniform && !initialCapital && !pluralAcronym) return null;
+  if (apostrophe === -1) return "plain";
+
+  if (/^(?:i['’](?:m|d|ll|ve)|(?:you|we|they)['’](?:re|d|ll|ve)|(?:he|she|it)['’](?:s|d|ll))$/i.test(word)) return "plain";
+  if (stemBases < 3) return null;
+  const suffix = word.slice(apostrophe + 1).toLowerCase();
+  if (!suffix) return stemEnd === "s" ? "bare" : null;
+  if (suffix === "t" && stemEnd === "n") return "plain";
+  return /^(?:s|d|ll|re|ve|m)$/.test(suffix) ? "weak" : null;
+}
+
+function qualifyAgyDisplayProse(text: string, weak: boolean): boolean | null {
+  const token = /([\p{L}\p{M}\p{Nd}'’]+)|[\p{Zs}\t]+|[.,:;!?·•—–-](?=[\p{Zs}\t]|$)/uy;
+  while (token.lastIndex < text.length) {
+    const part = token.exec(text);
+    if (!part) return null;
+    if (!part[1]) continue;
+    const word = qualifyAgyDisplayWord(part[1]);
+    if (word === null || (word === "bare" && weak)) return null;
+    weak ||= word !== "plain";
+  }
+  return weak;
+}
+
+function foldAgyDisplayProse(text: string): string {
+  return text.replace(/[\p{Zs}\t]+/gu, " ").toLowerCase();
+}
+
+function normalizeAgyDisplayBody(body: string): string {
+  if (!/['’"`]/.test(body)) return qualifyAgyDisplayProse(body, false) === null ? body : foldAgyDisplayProse(body);
+  if (body.length > MAX_CHOICE_HEADING_LENGTH) return body;
+
+  const { shadow, literalEnds } = unquotedHeadingText(body);
+  let folded = "";
+  let from = 0;
+  let weak = false;
+  for (const [start, end] of literalEnds ?? []) {
+    const gap = shadow.slice(from, start);
+    const nextWeak = qualifyAgyDisplayProse(gap, weak);
+    if (nextWeak === null || (start > 0 && !/[\p{Zs}\t]/u.test(body[start - 1]!)) ||
+        /^[\p{L}\p{M}\p{Nd}]/u.test(shadow.slice(end))) return body;
+    weak = nextWeak;
+    folded += foldAgyDisplayProse(gap) + body.slice(start, end);
+    from = end;
+  }
+  const suffix = shadow.slice(from);
+  return qualifyAgyDisplayProse(suffix, weak) === null ? body : folded + foldAgyDisplayProse(suffix);
+}
+
+function appendAgyMenuDigest(digest: string, row: StructuralMenuRow, content: string): string {
+  return hashAgyAnchor(digest + ":" + row.startRawIdx + ":" + row.endRawIdx + ":" + content.length + ":" + content);
+}
+
+/** Re-read only the covered display of an independently recognized menu. */
+export function readAgyMenuDisplay(
+  prepared: PreparedLiveScreenAnalysis,
+  previous?: AgyMenuDisplayRange,
+): AgyMenuDisplayRange | null {
+  const { analysis, logicalEntries: entries, screen } = prepared;
+  const menu = analysis.menu;
+  if (!menu || analysis.hasAmbiguousClippedMenu || (!previous && !menu.hasHeader)) return null;
+  const first = entries[menu.startIdx];
+  const last = entries[menu.endIdx];
+  if (!first || !last) return null;
+  const startRaw = previous?.startRaw ?? first.startRawIdx;
+  const endRaw = last.endRawIdx;
+  if (first.startRawIdx < startRaw || endRaw >= screen.lines.length ||
+      (previous && endRaw !== previous.endRaw)) return null;
+
+  let startIdx = menu.startIdx;
+  while (startIdx > 0 && entries[startIdx]!.startRawIdx > startRaw) startIdx -= 1;
+  if (entries[startIdx]!.startRawIdx !== startRaw) return null;
+  const frame = observeMenuDisplayFrame(entries, startIdx, analysis, readLiveMenuDisplayEdges(screen), screen);
+  const roles = analysis.displayRoles;
+  const endIdx = menu.endIdx;
+  function readSlot(idx: number) {
+    if (!roles || idx < startIdx || idx > endIdx) return null;
+    const row = entries[idx];
+    if (!row || row.startRawIdx < startRaw || row.endRawIdx > endRaw ||
+        screen.wrappedLines?.[row.startRawIdx] !== false ||
+        (row.startRawIdx + 1 < screen.lines.length && screen.wrappedLines[row.startRawIdx + 1] !== false) ||
+        screen.lines[row.startRawIdx]?.trimEnd() !== row.text ||
+        isRowInEditableOrFence(idx, analysis) || isBoxRuleLine(row.text)) return null;
+    return readMenuDisplayControlSlot(row, idx, roles, frame);
+  }
+  const selectedIdx = roles?.selected ?? -1;
+  const active = readSlot(selectedIdx);
+  const selectedSlot = roles && active && active.selector >= 0 ? {
+    raw: entries[selectedIdx]!.startRawIdx, kind: roles.kind,
+    firstRaw: entries[roles.first]!.startRawIdx, lastRaw: entries[roles.last]!.endRawIdx,
+    indent: active.selector - active.start, width: active.marker - active.selector,
+  } : null;
+  const old = previous?.selectedSlot;
+  // Match the physical viewport caps in terminalScreenCapture.ts.
+  const rowLimit = Math.min(screen.lines.length, 500);
+  const columnLimit = Math.min(screen.cols, 1000);
+  const priorHollowIndent = selectedSlot && previous?.hollowIndentByRaw?.[selectedSlot.raw];
+  let projection: { oldIdx: number; oldFrom: number; oldWidth: number; newFrom: number; newWidth: number } | null = null;
+  if (roles && selectedSlot && active && old && old.raw !== selectedSlot.raw && old.kind === selectedSlot.kind &&
+      old.firstRaw === selectedSlot.firstRaw && old.lastRaw === selectedSlot.lastRaw &&
+      selectedSlot.raw < rowLimit && old.raw < rowLimit &&
+      (!priorHollowIndent || priorHollowIndent === selectedSlot.indent + 1) &&
+      Number.isInteger(old.indent) && old.indent >= 0 && Number.isInteger(old.width) && old.width > 0) {
+    const oldIdx = entries.findIndex((row, idx) =>
+      idx >= roles.first && idx <= roles.last && row.startRawIdx === old.raw && row.endRawIdx === old.raw);
+    const passive = readSlot(oldIdx);
+    if (passive) {
+      const oldFrom = passive.start + old.indent;
+      // The former selection supplies the inactive width. Its current literal prefix must survive.
+      const width = passive.selector < 0 ? passive.marker - oldFrom
+        : passive.selector === oldFrom ? passive.marker - passive.selector : -1;
+      if (width >= 0 && oldFrom + old.width <= columnLimit && active.selector + width <= columnLimit) {
+        projection = { oldIdx, oldFrom, oldWidth: old.width, newFrom: active.selector, newWidth: width };
+      }
+    }
+  }
+
+  let nextRaw = startRaw;
+  let digest = "";
+  let projectedDigest = "";
+  let prefixRows = 0;
+  let hollowIndentByRaw: Uint16Array | null = null;
+  for (let idx = startIdx; idx <= menu.endIdx; idx += 1) {
+    const row = entries[idx]!;
+    if (row.startsWrapped || row.startRawIdx < nextRaw ||
+        isRowInEditableOrFence(idx, analysis)) return null;
+    for (let raw = nextRaw; raw < row.startRawIdx; raw += 1) {
+      if (screen.wrappedLines?.[raw] !== false || screen.lines[raw]?.trim() !== "") return null;
+    }
+    nextRaw = row.endRawIdx + 1;
+    if (isBoxRuleLine(row.text)) continue;
+    const body = readMenuDisplayBody(row, idx, analysis.displayRoles, frame);
+    if (!body) continue;
+    if (idx < menu.startIdx && (++prefixRows > 2 || isTranscriptOrProseBoundary(row.text) ||
+        PROMPT_LINE_RE.test(row.text) || ACTIVE_SELECTOR_GLYPH_RE.test(row.text))) return null;
+
+    const raw = row.startRawIdx;
+    if (selectedSlot && idx !== selectedIdx && raw >= 0 && raw < rowLimit && row.text.includes("○")) {
+      const slot = readSlot(idx);
+      if (slot && row.text[slot.selector] === "○" && slot.marker <= columnLimit) {
+        (hollowIndentByRaw ??= new Uint16Array(rowLimit))[raw] = slot.selector - slot.start + 1;
+      }
+    }
+    const content = normalizeAgyDisplayBody(body);
+    digest = appendAgyMenuDigest(digest, row, content);
+    if (projection) {
+      const slot = idx === projection.oldIdx ? { from: projection.oldFrom, width: projection.oldWidth }
+        : idx === selectedIdx ? { from: projection.newFrom, width: projection.newWidth } : null;
+      const projected = slot ? normalizeAgyDisplayBody(readMenuDisplayBody(row, idx, roles, frame, slot)) : content;
+      projectedDigest = appendAgyMenuDigest(projectedDigest, row, projected);
+    }
+  }
+  if (!digest) return null;
+  const matchesPrevious = previous ? digest === previous.digest || (projection !== null && projectedDigest === previous.digest) : undefined;
+  return { startRaw, endRaw, digest, matchesPrevious, selectedSlot, hollowIndentByRaw };
+}
+
 /**
  * Normalize one fresh live-viewport snapshot and compute its editable-row, code-fence, and
  * structural-menu analysis ONCE so both status classification and opaque composer/Send inspection
@@ -1591,15 +2041,20 @@ export interface PreparedLiveScreenAnalysis {
  */
 export function prepareLiveScreenAnalysis(
   screen: LiveScreenSnapshot,
-  options?: { acknowledgedDraftLines?: readonly string[] | null },
+  options?: {
+    acknowledgedDraftLines?: readonly string[] | null;
+    agyDraft?: boolean;
+    submittedHeading?: (baseEntries: readonly StructuralMenuRow[]) => SubmittedHeadingTest | undefined;
+  },
 ): PreparedLiveScreenAnalysis {
+  const isTopClipped = typeof screen.baseY === "number" && screen.baseY > 0;
   const baseEntries = collectLogicalNonEmptyEntries(
     screen.lines,
     screen.wrappedLines,
     0,
     screen.cols,
+    isTopClipped && options?.agyDraft && options.acknowledgedDraftLines?.length ? screen.cursorY : undefined,
   );
-  const isTopClipped = typeof screen.baseY === "number" && screen.baseY > 0;
   const analyzeOpts = {
     cursorRawY: screen.cursorY,
     cursorX: screen.cursorX,
@@ -1607,7 +2062,10 @@ export function prepareLiveScreenAnalysis(
     isTopClipped,
     isWorkingLine: isWorkingFooterChromeLine,
     isBorderedCancelFooter: hasBorderedComposerCancelFooter,
+    isExactCancelFooter: isAgyCancelFooterEntry,
     acknowledgedDraftLines: options?.acknowledgedDraftLines ?? null,
+    rawRowCount: screen.lines.length,
+    isSubmittedHeading: options?.submittedHeading?.(baseEntries),
   };
   const splitEntries = expandConPtyWrappedOptions(baseEntries, screen.lines, screen.wrappedLines);
   if (splitEntries !== null) {
@@ -1628,11 +2086,17 @@ export function classifyLiveBottomWidget(
   agentId: CliAgentId | null,
   screen: LiveScreenSnapshot,
   prepared?: PreparedLiveScreenAnalysis,
-  options?: { includeExactFreeTextKey?: boolean },
+  options?: {
+    includeExactFreeTextKey?: boolean;
+    agyTurn?: AgyTurnBoundary | null;
+    agyRows?: AgyTurnRows | null;
+    agyTranscriptStart?: number;
+  },
 ): BottomWidgetClassification | null {
   if (!agentId) return null;
 
-  const { logicalEntries, analysis } = prepared ?? prepareLiveScreenAnalysis(screen);
+  const live = prepared ?? prepareLiveScreenAnalysis(screen);
+  const { logicalEntries, analysis } = live;
   if (logicalEntries.length === 0) return null;
 
   const { editableSpan, fencedIndices, menu: structuralMenu } = analysis;
@@ -1662,10 +2126,16 @@ export function classifyLiveBottomWidget(
   const bottomEntries = logicalEntries.slice(bottomStartIdx);
   const bottomLines = bottomEntries.map((entry) => entry.text);
 
-  const workingSignal = classifyBottomWorkingSignal(bottomEntries, bottomStartIdx, analysis);
+  const agyRows = agentId === "agy" || agentId === "gemini" ? options?.agyRows ?? observeAgyTurnRows(live) : undefined;
+  const agyMask = agyRows && getAgyExcludedRows(
+    logicalEntries, analysis, screen.baseY ?? 0, agyRows.aboveEndIdx, options?.agyTurn, options?.agyTranscriptStart,
+  );
+  const workingSignal = classifyBottomWorkingSignal(logicalEntries, analysis, agyRows && agyMask
+    ? { rows: agyRows, excluded: agyMask.excluded } : undefined);
   if (workingSignal !== null) {
-    if (workingSignal === "preparation") {
-      const hasReplyBeforePrep = hasAnchoredReplyBeforePrepWorking(logicalEntries);
+    if (typeof workingSignal === "object") {
+      const hasReplyBeforePrep = hasAnchoredReplyBeforePrepWorking(logicalEntries, agyMask
+        ? { prepRowIdx: workingSignal.prepRowIdx, excluded: agyMask.excluded } : undefined);
       return {
         status: "working",
         reason: "Running",
@@ -1674,22 +2144,27 @@ export function classifyLiveBottomWidget(
         ...(hasReplyBeforePrep ? { hasReplyBeforePrep: true } : {}),
       };
     }
+    const hasOwnedRunningTool = options?.agyTurn?.hasRunningTool && options.agyTurn.canComplete;
     return {
       status: "working",
       reason: "Running",
       fingerprint: null,
+      ...(workingSignal === "footer" && !hasOwnedRunningTool ? { isFooterOnlyWork: true } : {}),
     };
   }
 
   if (
     structuralMenu === null &&
-    hasBottomIdleComposer(bottomEntries, agentId, bottomStartIdx, analysis)
+    (agyRows?.readyTop != null || hasBottomIdleComposer(bottomEntries, agentId, bottomStartIdx, analysis))
   ) {
-    const providerError = classifyProviderErrorAboveComposer(bottomLines);
+    const providerError = !agyRows ? classifyProviderErrorAboveComposer(bottomLines)
+      : agyRows.readyTop !== null ? classifyProviderErrorBefore(
+        agyRows.aboveEndIdx, index => agyMask?.excluded.has(index) ? undefined : logicalEntries[index]?.text,
+      ) : null;
     if (providerError) {
       return providerError;
     }
-    const completionEvidence = extractAnchoredCompletionEvidence(screen, logicalEntries, agentId);
+    const completionEvidence = extractAnchoredCompletionEvidence(screen, logicalEntries, agentId, agyRows, agyMask, options?.agyTurn);
     return {
       status: "idle",
       reason: "Ready",

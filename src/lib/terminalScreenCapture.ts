@@ -1,4 +1,5 @@
-import type { LiveScreenSnapshot } from "./agentBottomWidgetClassifier";
+import { registerLiveMenuDisplayEdges, type LiveScreenSnapshot } from "./agentBottomWidgetClassifier";
+import { MENU_DISPLAY_CELL_TEXT_RE } from "./agentStructuralMenu";
 import { BLOCK_BODY_LEFT_INSET, BLOCK_BODY_TOP_BLEED, getBlockPaintReader } from "./terminalBlockRenderer";
 
 export const MCP_MAX_SCREEN_BYTES = 32 * 1024;
@@ -110,12 +111,23 @@ export interface XtermTerminalLike {
   };
   getSelectionPosition?(): SelectionRange | undefined;
   registerMarker?(cursorYOffset?: number): XtermMarkerLike | undefined;
+  onScroll?(listener: (viewportY: number) => void): XtermDisposableLike;
+  readonly parser?: {
+    registerCsiHandler(id: { final: string }, callback: (params: (number | number[])[]) => boolean): XtermDisposableLike;
+    registerEscHandler(id: { final: string }, callback: () => boolean): XtermDisposableLike;
+  };
   onResize?(
     listener: (size: { cols: number; rows: number }) => void,
   ): XtermDisposableLike;
 }
 
-const liveScreenTerminals = new WeakMap<LiveScreenSnapshot, XtermTerminalLike>();
+const liveScreenTerminals = new WeakMap<LiveScreenSnapshot, {
+  terminal: XtermTerminalLike;
+  unobscuredFieldThrough?: number;
+  emptyFieldThrough?: number;
+  hardFieldStart?: number;
+  hardFieldEnd?: number;
+}>();
 
 /**
  * Retrieve the originating xterm instance associated with a live-bottom snapshot
@@ -124,7 +136,17 @@ const liveScreenTerminals = new WeakMap<LiveScreenSnapshot, XtermTerminalLike>()
 export function getLiveScreenTerminal(
   screen: LiveScreenSnapshot,
 ): XtermTerminalLike | null {
-  return liveScreenTerminals.get(screen) ?? null;
+  return liveScreenTerminals.get(screen)?.terminal ?? null;
+}
+
+/** Private cell facts for the physical cursor row of this exact capture. */
+export function getLiveScreenCursorEvidence(screen: LiveScreenSnapshot): Readonly<{
+  unobscuredFieldThrough?: number;
+  emptyFieldThrough?: number;
+  hardFieldStart?: number;
+  hardFieldEnd?: number;
+}> | undefined {
+  return liveScreenTerminals.get(screen);
 }
 
 export interface ViewportCaptureResult {
@@ -1017,6 +1039,8 @@ export function captureXtermViewport(
   };
 }
 
+const MENU_DISPLAY_EDGE_RE = /^[│┃─━═╭╮╰╯┌┐└┘├┤┬┴┼]$/;
+
 function readLiveRowText(
   line: XtermBufferLineLike,
   colsClamp: number,
@@ -1025,24 +1049,41 @@ function readLiveRowText(
   drawBoldTextInBrightColors: boolean,
   backdrop: ResolvedCanvasBackdrop | null,
   preserveTrailingWrittenSpaces: boolean,
+  evidence?: {
+    unobscured: boolean; writtenEnd: number; lastAsciiSpace: boolean;
+    menuEdgeColumn: number; menuEdgeOffset: number; menuEdgeWidths: boolean;
+  },
 ): string {
   const limit = Math.min(colsClamp, Math.max(0, line.length));
   if (limit === 0) return "";
 
   let row = "";
   let pendingUnwrittenSpaces = "";
+  let wideContinuation = false;
   for (let x = 0; x < limit; x += 1) {
     const cell = line.getCell(x, reusableCell);
     if (!cell) {
+      if (evidence) evidence.unobscured = false;
       pendingUnwrittenSpaces += " ";
       continue;
     }
 
     const width = cell.getWidth();
+    if (evidence && ((width !== 0 && width !== 1 && width !== 2) || x + width > limit)) {
+      evidence.unobscured = false;
+    }
+    if (evidence) {
+      if ((width === 0) !== wideContinuation) evidence.menuEdgeWidths = false;
+      wideContinuation = width === 2;
+    }
     // Skip trailing spacer cells of wide Unicode characters (CJK / fullwidth / emoji).
-    if (width === 0) continue;
+    if (width === 0) {
+      if (evidence && x >= evidence.writtenEnd) evidence.unobscured = false;
+      continue;
+    }
 
     if (isCellRedactedInvisible(cell, palette, drawBoldTextInBrightColors, backdrop)) {
+      if (evidence) evidence.unobscured = false;
       row += pendingUnwrittenSpaces + " ".repeat(Math.max(1, width));
       pendingUnwrittenSpaces = "";
       continue;
@@ -1055,6 +1096,17 @@ function readLiveRowText(
     }
 
     const sanitized = rawChars.replace(UNSAFE_C0_RE, "");
+    if (evidence) {
+      if (rawChars !== sanitized || /[\t\n]/.test(rawChars)) {
+        evidence.unobscured = false;
+      }
+      evidence.writtenEnd = x + width;
+      evidence.lastAsciiSpace = rawChars === " " && width === 1;
+      if (width === 1 && rawChars.length === 1 && MENU_DISPLAY_EDGE_RE.test(rawChars)) {
+        evidence.menuEdgeColumn = x;
+        evidence.menuEdgeOffset = row.length + pendingUnwrittenSpaces.length;
+      }
+    }
     row += pendingUnwrittenSpaces + (sanitized || " ");
     pendingUnwrittenSpaces = "";
   }
@@ -1062,10 +1114,29 @@ function readLiveRowText(
   return preserveTrailingWrittenSpaces ? row : row.trimEnd();
 }
 
-/**
- * Capture ONLY the live bottom screen anchored at `buffer.active.baseY`
- * (never scrollback history above `baseY`) for post-parse agent widget classification.
- */
+/** Read one marked physical row with the same masking and wrap rules as the live capture. */
+export function readXtermAnchorRow(terminal: XtermTerminalLike, row: number): {
+  text: string;
+  wrapped: boolean;
+  continues: boolean;
+} | null {
+  const buffer = terminal.buffer.active;
+  const line = buffer.getLine(row);
+  if (!line || terminal.cols < 1 || terminal.cols > MAX_CAPTURE_COLS || line.length !== terminal.cols) return null;
+  const continues = Boolean(buffer.getLine(row + 1)?.isWrapped);
+  const palette = readLiveTerminalPalette(terminal);
+  return {
+    text: readLiveRowText(
+      line, terminal.cols, buffer.getNullCell(), palette,
+      terminal.options?.drawBoldTextInBrightColors !== false,
+      resolveTerminalCanvasBackdrop(terminal, palette), continues,
+    ),
+    wrapped: Boolean(line.isWrapped),
+    continues,
+  };
+}
+
+/** Capture only the live bottom screen anchored at `buffer.active.baseY`. */
 export function captureXtermLiveBottomScreen(
   terminal: XtermTerminalLike,
 ): LiveScreenSnapshot {
@@ -1084,7 +1155,7 @@ export function captureXtermLiveBottomScreen(
       cols: 0,
       bufferType: buffer.type,
     };
-    liveScreenTerminals.set(emptySnapshot, terminal);
+    liveScreenTerminals.set(emptySnapshot, { terminal });
     return emptySnapshot;
   }
 
@@ -1099,24 +1170,76 @@ export function captureXtermLiveBottomScreen(
 
   const lines: string[] = [];
   const wrappedLines: boolean[] = [];
+  const cursorY = buffer.cursorY;
+  const cursorX = buffer.cursorX;
+  const completeGeometry = buffer.type === "normal" && terminal.rows === rowLimit && terminal.cols === colLimit &&
+    startRow === buffer.baseY && endRow === startRow + rowLimit;
+  const exactGeometry = completeGeometry &&
+    Number.isInteger(cursorY) && cursorY >= 0 && cursorY < rowLimit &&
+    Number.isInteger(cursorX) && cursorX >= 0 && cursorX < colLimit;
+  const scratch = {
+    unobscured: true, writtenEnd: 0, lastAsciiSpace: false,
+    menuEdgeColumn: -1, menuEdgeOffset: -1, menuEdgeWidths: true,
+  };
+  let menuDisplayEdges: Map<number, { column: number; text: string }> | undefined;
+  let unobscuredCursorRow = false;
+  let emptyFieldCaret = false;
+  let clearThrough: number | undefined;
+  let hardFieldStart = 0;
+  let hardFieldEnd = rowLimit;
   let nextLine = startRow < endRow ? buffer.getLine(startRow) : undefined;
   for (let y = startRow; y < endRow; y += 1) {
     const line = nextLine;
     nextLine = y + 1 < endRow ? buffer.getLine(y + 1) : undefined;
     const preserveTrailingWrittenSpaces = Boolean(nextLine?.isWrapped);
-    lines.push(
-      line
-        ? readLiveRowText(
+    const rawIndex = y - startRow;
+    const isCursor = rawIndex === cursorY;
+    const readEvidence = completeGeometry &&
+      line?.length === colLimit && !line.isWrapped && !preserveTrailingWrittenSpaces;
+    const inspect = exactGeometry && readEvidence;
+    if (readEvidence) {
+      scratch.unobscured = true;
+      scratch.writtenEnd = 0;
+      scratch.lastAsciiSpace = false;
+      scratch.menuEdgeColumn = -1;
+      scratch.menuEdgeOffset = -1;
+      scratch.menuEdgeWidths = true;
+    }
+    const row = line
+      ? readLiveRowText(
             line,
             colLimit,
             reusableCell,
             palette,
             drawBoldTextInBrightColors,
             backdrop,
-            preserveTrailingWrittenSpaces,
+            preserveTrailingWrittenSpaces || inspect,
+            readEvidence ? scratch : undefined,
           )
-        : "",
-    );
+      : "";
+    const visible = inspect ? row.trimEnd() : row;
+    const hardUnobscured = readEvidence && line.isWrapped === false &&
+      (rawIndex + 1 === rowLimit || nextLine?.isWrapped === false) && scratch.unobscured;
+    if (!inspect || !hardUnobscured || row !== visible) {
+      if (rawIndex <= cursorY) hardFieldStart = rawIndex + 1;
+      else if (hardFieldEnd === rowLimit) hardFieldEnd = rawIndex;
+    }
+    if (inspect && scratch.unobscured) {
+      if (isCursor) {
+        unobscuredCursorRow = row === visible;
+        const afterContent = unobscuredCursorRow && (cursorX === scratch.writtenEnd || cursorX === scratch.writtenEnd + 1);
+        const afterSeparator = scratch.lastAsciiSpace && row === visible + " " && cursorX === scratch.writtenEnd;
+        emptyFieldCaret = afterContent || afterSeparator;
+        if (unobscuredCursorRow || emptyFieldCaret) clearThrough = rawIndex + 1;
+      } else if (rawIndex === clearThrough && scratch.writtenEnd === 0) {
+        clearThrough = rawIndex + 1;
+      }
+    }
+    if (hardUnobscured && (rawIndex + 1 < rowLimit || endRow === buffer.length) && scratch.menuEdgeWidths &&
+        scratch.menuEdgeColumn >= 0 && scratch.menuEdgeOffset === visible.length - 1 && !MENU_DISPLAY_CELL_TEXT_RE.test(visible)) {
+      (menuDisplayEdges ??= new Map()).set(rawIndex, { column: scratch.menuEdgeColumn, text: visible });
+    }
+    lines.push(visible);
     wrappedLines.push(Boolean(line?.isWrapped));
   }
 
@@ -1130,7 +1253,15 @@ export function captureXtermLiveBottomScreen(
     cols: colLimit,
     bufferType: buffer.type,
   };
-  liveScreenTerminals.set(snapshot, terminal);
+  const hardField = exactGeometry && hardFieldStart <= cursorY && cursorY < hardFieldEnd;
+  liveScreenTerminals.set(snapshot, {
+    terminal,
+    unobscuredFieldThrough: unobscuredCursorRow ? clearThrough : undefined,
+    emptyFieldThrough: emptyFieldCaret ? clearThrough : undefined,
+    hardFieldStart: hardField ? hardFieldStart : undefined,
+    hardFieldEnd: hardField ? hardFieldEnd : undefined,
+  });
+  if (menuDisplayEdges) registerLiveMenuDisplayEdges(snapshot, menuDisplayEdges);
   return snapshot;
 }
 

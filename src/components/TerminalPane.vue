@@ -29,6 +29,7 @@ import {
   commandHasAgentPromptArg,
   detectCliAgent,
   isAgentExitCommand,
+  readAgyLaunchLiteral,
   type CliAgentId,
 } from "../lib/terminalAgentMode";
 import {
@@ -155,6 +156,7 @@ import {
   classifyLiveBottomWidget,
   classifyTerminalInputSubmit,
   createAgentTurnTracker,
+  type AgySubmissionCommit,
   type AgentProviderEvent,
   type AgentTurnTransition,
 } from "../lib/agentTurnTracker";
@@ -526,7 +528,7 @@ type DraftInputHost = typeof rememberDraftInput & {
   _pendingBufferTransition?: StagedBufferTransition | null;
 };
 
-function clearDraftState(invalidateInput = true) {
+function clearDraftState(invalidateInput = true, keepAcknowledgedEmptyState = false) {
   draftInput.value = "";
   lastNonEmptyDraft.value = "";
   pendingInput.value = "";
@@ -536,7 +538,7 @@ function clearDraftState(invalidateInput = true) {
   stateHost._draftEditOrigin = undefined;
   stateHost._pendingExplorerCaret = undefined;
   if (invalidateInput) stateHost._mutationSeq = (stateHost._mutationSeq ?? 0) + 1;
-  turnTracker.clearAcknowledgedDraft?.();
+  if (!keepAcknowledgedEmptyState) turnTracker.clearAcknowledgedDraft?.();
   blockRenderer?.notifyDraftInputChanged("");
 }
 
@@ -779,6 +781,7 @@ function tryAcknowledgeIntendedEarlyAgentLaunch(params: {
   armedExitAgentId: CliAgentId | null;
   sessionId: string | null;
   generation: number;
+  agySubmission?: AgySubmissionCommit;
 }): boolean {
   const {
     launchedAgentId,
@@ -787,6 +790,7 @@ function tryAcknowledgeIntendedEarlyAgentLaunch(params: {
     armedExitAgentId,
     sessionId,
     generation,
+    agySubmission,
   } = params;
   if (
     launchedAgentId === null ||
@@ -796,7 +800,10 @@ function tryAcknowledgeIntendedEarlyAgentLaunch(params: {
     return false;
   }
   if (commandText && commandHasAgentPromptArg(commandText)) {
-    applyTurnTransition(turnTracker.acknowledgeInitialPromptLaunch(launchedAgentId));
+    applyTurnTransition(turnTracker.acknowledgeInitialPromptLaunch(
+      launchedAgentId, agySubmission && { ...agySubmission, roleIncarnation: originRoleIncarnation + 1 },
+    ));
+    if (agySubmission?.token) scheduleLiveScreenInspect();
   }
   if (armedExitAgentId !== null) {
     armExitMarkerForLaunch(armedExitAgentId, sessionId, generation, originRoleIncarnation + 1);
@@ -842,7 +849,7 @@ function applyTurnTransition(transition: AgentTurnTransition) {
 }
 
 function runLiveScreenInspect() {
-  if (disposed || !terminal || !activeAgentId.value) return;
+  if (disposed || !terminal || (!activeAgentId.value && !turnTracker.hasStagedAgySubmission())) return;
   const screen = captureXtermLiveBottomScreen(terminal);
   applyTurnTransition(turnTracker.onScreenSnapshot(screen));
 }
@@ -881,7 +888,7 @@ function markAgentLaunchState() {
 function setActiveAgent(
   agentId: CliAgentId | null,
   emitChange = true,
-  opts?: { cleanExit?: boolean; hasInitialPromptArg?: boolean },
+  opts?: { cleanExit?: boolean; hasInitialPromptArg?: boolean; agySubmission?: AgySubmissionCommit },
 ) {
   if (agentId && activeAgentId.value === agentId) {
     markAgentLaunchState();
@@ -968,6 +975,7 @@ function commitActiveAgentTextSubmit(
   trimmed: string,
   submitKind: "composer" | "programmatic",
   preWriteStatus: ReturnType<typeof turnTracker.snapshot>["status"],
+  agySubmission?: AgySubmissionCommit,
 ) {
   if (!trimmed) return;
   clearDraftState();
@@ -985,10 +993,51 @@ function commitActiveAgentTextSubmit(
     return;
   }
   if (isSlashAgentCommand(trimmed)) {
-    applyTurnTransition(turnTracker.onSlashCommand());
-    return;
+    applyTurnTransition(turnTracker.onSlashCommand(agySubmission));
+  } else {
+    applyTurnTransition(turnTracker.onRealSubmit(submitKind, { agySubmission }));
   }
-  applyTurnTransition(turnTracker.onRealSubmit(submitKind));
+  if (agySubmission?.token) scheduleLiveScreenInspect();
+}
+
+function stageAgyWrite(
+  agent: CliAgentId | null,
+  sessionId: string | null,
+  generation: number,
+  roleIncarnation: number,
+  kind: "prompt" | "slash" | "launch",
+  literalCommand?: string,
+  prepared?: ReturnType<typeof prepareLiveScreenAnalysis> | null,
+  clippedDraftProof?: ReturnType<typeof turnTracker.readClippedAgyExpectedDraft>,
+  pendingBytes?: string,
+  standalone?: { completeEmptyField?: boolean },
+  firstPendingEdit = false,
+): AgySubmissionCommit | undefined {
+  if ((agent !== "agy" && agent !== "gemini") || !sessionId) return undefined;
+  const context = { sessionId, generation, roleIncarnation };
+  const projection = pendingBytes && pendingBytes !== "\r" && pendingBytes !== "\r\n"
+    ? inspectLiveAgentWriteSurface(agent, false, null, true) : null;
+  prepared = projection?.preparedForSubmission ?? prepared;
+  const screen = prepared?.screen ?? (terminal ? captureXtermLiveBottomScreen(terminal) : null);
+  const token = screen ? turnTracker.stageAgySubmission(screen, agent, context, {
+    kind, literalPrompt: literalCommand ? readAgyLaunchLiteral(literalCommand) : undefined, prepared: prepared ?? undefined,
+    clippedDraftProof,
+    standaloneEnter: standalone !== undefined,
+    confirmEmptyField: standalone ? candidate => candidate === prepared && standalone.completeEmptyField !== undefined
+      ? standalone.completeEmptyField
+      : Boolean(terminal && inspectOpaqueAgentComposerDetail(terminal, candidate, { expectedText: null }).hasCompleteEmptyField)
+      : undefined,
+    pendingInput: projection && pendingBytes ? {
+      bytes: pendingBytes,
+      startingBody: projection.hasConfirmedEditableField && !projection.hasBlockingModal
+        ? projection.liveDetail?.verifiedEditableBody ?? null : null,
+      firstEditOnEmpty: firstPendingEdit && projection.preparedScreen === projection.preparedForSubmission &&
+        !projection.hasBlockingModal && !projection.hasAlternateReturnAmbiguity &&
+        projection.liveDetail?.hasCompleteEmptyField === true && projection.liveDetail.verifiedEditableBody?.text === "" &&
+        projection.liveDetail.verifiedEditableBody.caretOffset === 0,
+    } : undefined,
+  }) : null;
+  return { ...context, token };
 }
 
 function inspectLiveAgentWriteSurface(
@@ -1013,12 +1062,13 @@ function inspectLiveAgentWriteSurface(
     origin.agentId === agentId && origin.incarnation === terminalInputQueue.roleIncarnation()
     ? origin : null;
   const acknowledgedDraftLines = ackState?.screenMatchLost ? null : ackState?.lines ?? null;
-  let preparedScreen = terminal
-    ? prepareLiveScreenAnalysis(
-        captureXtermLiveBottomScreen(terminal),
-        acknowledgedDraftLines ? { acknowledgedDraftLines } : undefined,
-      )
-    : null;
+  const screen = terminal ? captureXtermLiveBottomScreen(terminal) : null;
+  const preparedForSubmission = screen && (agentId && activeAgentId.value === agentId
+    ? turnTracker.prepareAcknowledgedScreen(screen, agentId, {
+      sessionId: localSessionId.value, generation: bootstrapGeneration, roleIncarnation: terminalInputQueue.roleIncarnation(),
+    })
+    : prepareLiveScreenAnalysis(screen));
+  let preparedScreen = preparedForSubmission;
   if (
     preparedScreen && editOrigin && ackState?.uncertainEdit &&
     !preparedScreen.analysis.matchedAcknowledgedDraft &&
@@ -1027,6 +1077,7 @@ function inspectLiveAgentWriteSurface(
   ) {
     const previousShape = prepareLiveScreenAnalysis(preparedScreen.screen, {
       acknowledgedDraftLines: editOrigin.lines,
+      agyDraft: agentId === "agy" || agentId === "gemini",
     });
     if (previousShape.analysis.matchedAcknowledgedDraft) preparedScreen = previousShape;
   }
@@ -1082,13 +1133,24 @@ function inspectLiveAgentWriteSurface(
     (editOrigin.renderedOwnedDraft && editOrigin.relativeCaret !== undefined && editedBody &&
       editOrigin.relativeCaret !== editedBody.caretOffset) ||
     (editOrigin.priorWasEmpty && liveDetail?.fieldMatch === "foreign_occupied" && editedBody?.text.trim())));
+  const sessionId = localSessionId.value;
+  const clippedDraftProof = expectedFieldText && observed && sessionId && !hasAlternateReturnAmbiguity && !isFreeTextField &&
+    (agentId === "agy" || agentId === "gemini")
+    ? turnTracker.readClippedAgyExpectedDraft(observed, {
+      sessionId, generation: bootstrapGeneration, roleIncarnation: terminalInputQueue.roleIncarnation(),
+    }, expectedFieldText)
+    : null;
+  const verifiedClippedDraft = clippedDraftProof !== null;
   const hasBlockingModal =
     trackerStatus === "needs_approval" ||
     trackerStatus === "needs_input" ||
-    widget?.status === "needs_approval" ||
-    widget?.status === "needs_input" ||
-    Boolean(preparedScreen?.analysis.hasAmbiguousClippedMenu) ||
-    Boolean(liveDetail?.isPicker || liveDetail?.ambiguousChooser);
+    (verifiedClippedDraft && trackerStatus === "blocked") ||
+    (!verifiedClippedDraft && (
+      widget?.status === "needs_approval" ||
+      widget?.status === "needs_input" ||
+      Boolean(preparedScreen?.analysis.hasAmbiguousClippedMenu) ||
+      Boolean(liveDetail?.isPicker || liveDetail?.ambiguousChooser)
+    ));
   const hasConfirmedEmptyEdit = !hasAlternateReturnAmbiguity && !hasBlockingModal &&
     changedOwnedBody && !editOrigin.blocksEmptySettlement &&
     editOrigin.acknowledgedMutation === (draftHost._mutationSeq ?? 0) &&
@@ -1125,14 +1187,14 @@ function inspectLiveAgentWriteSurface(
       !liveDetail.ambiguousChooser &&
       fieldMatch === "empty",
   );
-  const hasConfirmedExactExpectedField = Boolean(
+  const hasConfirmedExactExpectedField = verifiedClippedDraft || Boolean(
     !hasAlternateReturnAmbiguity &&
       liveDetail &&
       !liveDetail.isPicker &&
       !liveDetail.ambiguousChooser &&
       fieldMatch === "exact_expected",
   );
-  const hasConfirmedExpectedOrEmptyField = Boolean(
+  const hasConfirmedExpectedOrEmptyField = verifiedClippedDraft || Boolean(
     !hasAlternateReturnAmbiguity &&
       liveDetail &&
       !liveDetail.isPicker &&
@@ -1165,6 +1227,8 @@ function inspectLiveAgentWriteSurface(
     trackerOccurrenceId,
     trackerWaitFingerprint,
     preparedScreen,
+    preparedForSubmission,
+    clippedDraftProof,
     widget,
     liveDetail,
     fieldMatch,
@@ -1219,6 +1283,7 @@ async function submitFromAgentComposer(text: string): Promise<void> {
 
   const slot = terminalInputQueue.reserve(sessionId, generation);
   const originRoleIncarnation = slot.originRoleIncarnation;
+  let agySubmission: AgySubmissionCommit | undefined;
   try {
     if (!(await waitForInputSlot(slot, true))) {
       throw new Error("Terminal session is not ready.");
@@ -1238,6 +1303,7 @@ async function submitFromAgentComposer(text: string): Promise<void> {
       const allowedFreeTextFingerprint = initialFreeTextFingerprint;
       const requireObservedEcho = preWriteAgentId === "codex";
       let writeAttempted = false;
+      let writeTerminal: typeof terminal | undefined;
       let ownPayloadWritten = false;
 
       const checkFreeTextOccurrence = (
@@ -1267,6 +1333,7 @@ async function submitFromAgentComposer(text: string): Promise<void> {
           if (
             targetSessionId !== sessionId ||
             !isInputGenerationCurrent(sessionId, generation, true) ||
+            (writeAttempted && terminal !== writeTerminal) ||
             activeAgentId.value !== preWriteAgentId ||
             terminalInputQueue.roleIncarnation() !== originRoleIncarnation
           ) {
@@ -1316,20 +1383,34 @@ async function submitFromAgentComposer(text: string): Promise<void> {
             }
           }
           writeAttempted = true;
+          writeTerminal = terminal;
+          if (data.endsWith("\r") && allowedExactFreeTextKey === null &&
+              preWriteStatus !== "needs_approval" && preWriteStatus !== "needs_input") {
+            agySubmission = stageAgyWrite(preWriteAgentId, sessionId, generation, originRoleIncarnation,
+              isSlashAgentCommand(trimmed) ? "slash" : "prompt", undefined, surface.preparedForSubmission, surface.clippedDraftProof,
+              undefined, data === "\r" ? { completeEmptyField: surface.liveDetail?.hasCompleteEmptyField === true } : undefined);
+          }
+          const draftScreen = surface.preparedForSubmission?.screen;
+          const agyProof = !ownPayloadWritten && !data.endsWith("\r") && allowedExactFreeTextKey === null && draftScreen &&
+            surface.preparedScreen === surface.preparedForSubmission && surface.hasConfirmedEmptyField && surface.liveDetail?.hasCompleteEmptyField
+            ? turnTracker.prepareAgyDraftInput(preWriteAgentId, { sessionId, generation, roleIncarnation: originRoleIncarnation },
+              { screen: draftScreen, completeEmpty: true }) : undefined;
           await writeSession(targetSessionId, data);
+          if (terminal !== writeTerminal) throw new Error("The active agent or terminal changed.");
           if (!ownPayloadWritten && !data.endsWith("\r")) {
             if (!isInputGenerationCurrent(sessionId, generation, true) ||
               activeAgentId.value !== preWriteAgentId || terminalInputQueue.roleIncarnation() !== originRoleIncarnation) {
               throw new Error("The active agent or terminal changed.");
             }
-            clearDraftState(false);
-            rememberDraftInput(data, data, false);
+            clearDraftState(false, Boolean(agyProof));
+            rememberDraftInput(data, data, false, agyProof);
             expectedMutationSeq = draftHost._mutationSeq ?? 0;
             ownPayloadWritten = true;
             if (requireObservedEcho) {
               await waitForObservedCodexPayloadEcho(terminal, () => {
                 if (
                   !isInputGenerationCurrent(sessionId, generation, true) ||
+                  terminal !== writeTerminal ||
                   activeAgentId.value !== preWriteAgentId ||
                   terminalInputQueue.roleIncarnation() !== originRoleIncarnation
                 ) {
@@ -1398,6 +1479,10 @@ async function submitFromAgentComposer(text: string): Promise<void> {
           }
         });
       } catch (error) {
+        if (writeAttempted && terminal === writeTerminal && isInputGenerationCurrent(sessionId, generation) &&
+            activeAgentId.value === preWriteAgentId && terminalInputQueue.roleIncarnation() === originRoleIncarnation) {
+          turnTracker.retireAgyDraftReceipt();
+        }
         const detail = error instanceof Error ? error.message : String(error);
         throw new Error(
           writeAttempted
@@ -1407,13 +1492,14 @@ async function submitFromAgentComposer(text: string): Promise<void> {
       }
       if (
         !isInputGenerationCurrent(sessionId, generation) ||
+        terminal !== writeTerminal ||
         activeAgentId.value !== preWriteAgentId ||
         terminalInputQueue.roleIncarnation() !== originRoleIncarnation
       ) {
         return;
       }
       const commitStatus = allowedExactFreeTextKey !== null ? "needs_input" : preWriteStatus;
-      commitActiveAgentTextSubmit(trimmed, "composer", commitStatus);
+      commitActiveAgentTextSubmit(trimmed, "composer", commitStatus, agySubmission);
       return;
     }
 
@@ -1433,6 +1519,9 @@ async function submitFromAgentComposer(text: string): Promise<void> {
       ) {
         throw new Error("The active agent or terminal changed.");
       }
+      if (data.endsWith("\r")) {
+        agySubmission = stageAgyWrite(planned.launchedAgentId, sessionId, generation, originRoleIncarnation, "launch", trimmed);
+      }
       await writeSession(targetSessionId, data);
     });
     if (!isInputGenerationCurrent(sessionId, generation)) {
@@ -1449,6 +1538,7 @@ async function submitFromAgentComposer(text: string): Promise<void> {
         armedExitAgentId: planned.armedExitMarker ? planned.launchedAgentId : null,
         sessionId,
         generation,
+        agySubmission,
       });
       return;
     }
@@ -1457,6 +1547,7 @@ async function submitFromAgentComposer(text: string): Promise<void> {
     if (planned.launchedAgentId) {
       setActiveAgent(planned.launchedAgentId, true, {
         hasInitialPromptArg: commandHasAgentPromptArg(trimmed),
+        agySubmission: agySubmission && { ...agySubmission, roleIncarnation: originRoleIncarnation + 1 },
       });
       if (planned.armedExitMarker) {
         armExitMarkerForLaunch(
@@ -1470,6 +1561,7 @@ async function submitFromAgentComposer(text: string): Promise<void> {
       awaitingOutputSinceFocus.value = true;
     }
   } finally {
+    if (agySubmission?.token) turnTracker.cancelAgySubmission(agySubmission.token);
     slot.release();
   }
 }
@@ -1659,6 +1751,7 @@ const pendingBootstrapInput: Array<{
     generation: number,
     meta?: { earlyIntendedLaunch?: boolean },
   ) => void;
+  onDispatchSettled?: () => void;
 }> = [];
 const PROMPT_KICK_DELAY_MS = 400;
 const SPAWN_TIMEOUT_MS = 9000;
@@ -1864,19 +1957,18 @@ async function appendToPrompt(
     const beforeCaret = currentDraft.slice(0, caretPos);
     const prefix = beforeCaret.length > 0 && !/\s$/.test(beforeCaret) ? " " : "";
     const payload = prefix + text;
+    const writeTerminal = terminal;
+    const isSameWriteScope = () => terminal === writeTerminal &&
+      isInputGenerationCurrent(originSessionId, originGeneration) &&
+      activeAgentId.value === initialAgentId && terminalInputQueue.roleIncarnation() === originRoleIncarnation;
 
     try {
       await writeSession(originSessionId!, payload);
     } catch {
+      if (isSameWriteScope()) turnTracker.retireAgyDraftReceipt();
       return false;
     }
-    if (
-      !isInputGenerationCurrent(originSessionId, originGeneration) ||
-      activeAgentId.value !== initialAgentId ||
-      terminalInputQueue.roleIncarnation() !== originRoleIncarnation
-    ) {
-      return false;
-    }
+    if (!isSameWriteScope()) return false;
 
     commitDirectPromptInsertion(currentDraft, payload, caretPos);
     clearSuggestion();
@@ -2117,7 +2209,10 @@ function resolveEnterCommandLine(isEnter: boolean, allowBufferFallback = true): 
   return lastNonEmptyDraft.value.trim();
 }
 
-function rememberDraftInput(data: string, acknowledgedData: string = data, updateKeyboardDraft = true) {
+function rememberDraftInput(
+  data: string, acknowledgedData: string = data, updateKeyboardDraft = true,
+  agyProof?: ReturnType<typeof turnTracker.prepareAgyDraftInput>,
+) {
   const stateHost = rememberDraftInput as DraftInputHost;
   stateHost._mutationSeq = (stateHost._mutationSeq ?? 0) + 1;
   stateHost._pendingExplorerCaret = undefined;
@@ -2125,6 +2220,7 @@ function rememberDraftInput(data: string, acknowledgedData: string = data, updat
     turnTracker.onAcknowledgedDraftInput?.(acknowledgedData, {
       sessionId: localSessionId.value,
       generation: bootstrapGeneration,
+      agyProof,
     });
     return;
   }
@@ -2195,6 +2291,7 @@ function rememberDraftInput(data: string, acknowledgedData: string = data, updat
       sessionId: localSessionId.value,
       generation: bootstrapGeneration,
       allowUnpositionedDeletionProof: !stateHost._cursorState.opaque,
+      agyProof: stateHost._cursorState.opaque ? undefined : agyProof,
     });
   } else {
     stateHost._draftEditOrigin = undefined;
@@ -2344,19 +2441,18 @@ async function acceptSuggestion(): Promise<boolean> {
         ? selectedSuggestion.slice(initialResolvedDraft.length)
         : selectedSuggestion;
     if (!toWrite) return false;
+    const writeTerminal = terminal;
+    const isSameWriteScope = () => terminal === writeTerminal &&
+      isInputGenerationCurrent(originSessionId, originGeneration) &&
+      activeAgentId.value === initialAgentId && terminalInputQueue.roleIncarnation() === originRoleIncarnation;
 
     try {
       await writeSession(originSessionId!, toWrite);
     } catch {
+      if (isSameWriteScope()) turnTracker.retireAgyDraftReceipt();
       return false;
     }
-    if (
-      !isInputGenerationCurrent(originSessionId, originGeneration) ||
-      activeAgentId.value !== initialAgentId ||
-      terminalInputQueue.roleIncarnation() !== originRoleIncarnation
-    ) {
-      return false;
-    }
+    if (!isSameWriteScope()) return false;
 
     const seedDraft = selectedSuggestion.startsWith(initialDraft)
       ? initialDraft
@@ -2561,6 +2657,7 @@ async function flushPendingBootstrapInput() {
       try {
         await writeSession(id, payloadToWrite);
       } catch {
+        nextItem.onDispatchSettled?.();
         break;
       }
       pendingBootstrapInput.shift();
@@ -2580,9 +2677,15 @@ async function flushPendingBootstrapInput() {
           (!nextItem.expectedRole ||
             (nextItem.expectedRole.agentId === null &&
               nextItem.expectedRole.incarnation === writeRoleIncarnation));
-        if (sameRole || earlyIntendedLaunch) {
-          nextItem.onCommitted?.(id, generation, { earlyIntendedLaunch });
+        try {
+          if (sameRole || earlyIntendedLaunch) {
+            nextItem.onCommitted?.(id, generation, { earlyIntendedLaunch });
+          }
+        } finally {
+          nextItem.onDispatchSettled?.();
         }
+      } else {
+        nextItem.onDispatchSettled?.();
       }
     }
   })().finally(() => { pendingInputFlush = null; });
@@ -2899,7 +3002,7 @@ function recordShellCommand(
   armedAgentId: CliAgentId | null,
   sessionId: string | null,
   generation: number,
-  opts?: { earlyIntendedPromotion?: boolean },
+  opts?: { earlyIntendedPromotion?: boolean; agySubmission?: AgySubmissionCommit },
 ): void {
   pendingInput.value += data;
   if (!pendingInput.value.includes("\r") && !pendingInput.value.includes("\n")) {
@@ -2930,7 +3033,10 @@ function recordShellCommand(
           ? terminalInputQueue.roleIncarnation()
           : terminalInputQueue.roleIncarnation() + 1;
       const hasInitialPromptArg = commandHasAgentPromptArg(command);
-      setActiveAgent(agentId, true, { hasInitialPromptArg });
+      setActiveAgent(agentId, true, {
+        hasInitialPromptArg,
+        agySubmission: opts?.agySubmission && { ...opts.agySubmission, roleIncarnation: nextIncarnation },
+      });
       if (armedAgentId === agentId) {
         armExitMarkerForLaunch(agentId, sessionId, generation, nextIncarnation);
       }
@@ -2979,13 +3085,37 @@ function prepareAcknowledgedAgentEdit(
     targetGeneration,
   );
   const mayEdit = mayEditAgentDraft(data, preAckState, Boolean(draftHost._draftEditOrigin));
+  type DraftInputProof = ReturnType<typeof turnTracker.prepareAgyDraftInput>;
+  type CommitEdit = (remember: (proof?: DraftInputProof) => void) => void;
+  const mayProveAgy = (targetAgentId === "agy" || targetAgentId === "gemini") &&
+    !draftHost._cursorState?.opaque && !draftHost._draftEditOrigin && !mayEdit?.mayReplace;
+  const scope = { sessionId: targetSessionId, generation: targetGeneration, roleIncarnation: terminalInputQueue.roleIncarnation() };
+  let agyProof = mayProveAgy ? turnTracker.prepareAgyDraftInput(targetAgentId, scope) : undefined;
+  const startsText = !/[\x00-\x1f\x7f]/.test(data) || data === "\x1b\r" ||
+    (data.startsWith("\x1b[200~") && data.endsWith("\x1b[201~"));
+  const mayStartAgyDraft = mayProveAgy && !agyProof && (!preAckState ||
+    (preAckState.exactCaret && !preAckState.uncertainEdit && !preAckState.unretained &&
+      !preAckState.screenMatchLost && preAckState.lines.length === 1 && preAckState.lines[0] === ""));
+  const startsAgyDraft = mayStartAgyDraft && (startsText || turnTracker.canStartAgyDraftWithChunk(data));
   if (!mayEdit && preAckState?.unretained) return;
-  if (!mayEdit && (!preAckState || (preAckState.exactCaret && !preAckState.uncertainEdit))) return;
+  if (!startsAgyDraft && !mayEdit && (!preAckState || (preAckState.exactCaret && !preAckState.uncertainEdit))) {
+    const observedTerminal = terminal;
+    const bufferRevision = draftHost._altReturnVerifySeq;
+    const commit: CommitEdit | undefined = agyProof ? remember => remember(
+      observedTerminal === terminal && bufferRevision === draftHost._altReturnVerifySeq ? agyProof : undefined,
+    ) : undefined;
+    return commit;
+  }
   const surface = inspectLiveAgentWriteSurface(targetAgentId, false, null, true);
   const preDetail = surface.liveDetail;
   const frame = surface.preparedScreen?.screen;
   if (surface.hasBlockingModal || surface.hasAlternateReturnAmbiguity || !frame || !preDetail) return;
   const body = preDetail.verifiedEditableBody;
+  agyProof = mayProveAgy && surface.preparedScreen === surface.preparedForSubmission
+    ? turnTracker.prepareAgyDraftInput(targetAgentId, scope, {
+      screen: frame, completeEmpty: preDetail.hasCompleteEmptyField === true, body,
+      continueUnseen: true,
+    }) : undefined;
   const observedTerminal = terminal;
   const bufferRevision = draftHost._altReturnVerifySeq ?? 0;
   const mutation = draftHost._mutationSeq ?? 0;
@@ -3006,10 +3136,10 @@ function prepareAcknowledgedAgentEdit(
     : undefined;
   const stillCurrent = () =>
     terminal === observedTerminal && bufferRevision === (draftHost._altReturnVerifySeq ?? 0);
-  const commit = (remember: () => void) => {
+  const commit: CommitEdit = remember => {
     if (!stillCurrent()) return;
     applyDraftBase?.();
-    remember();
+    remember(agyProof);
     if (beforeMotion) draftHost._pendingExplorerCaret = beforeMotion;
     if (!beforeEdit) return;
     const acknowledged = turnTracker.getAcknowledgedDraftState?.(targetSessionId, targetGeneration);
@@ -3110,6 +3240,7 @@ async function forwardTerminalInput(
   const inheritedSlot = opts?._reservedSlot;
   const slot =
     inheritedSlot ?? terminalInputQueue.reserve(localSessionId.value, bootstrapGeneration);
+  let agySubmission: AgySubmissionCommit | undefined;
 
   try {
     if (!(await waitForInputSlot(slot)) || !isExpectedRoleCurrent()) {
@@ -3127,6 +3258,7 @@ async function forwardTerminalInput(
     const cursorState = draftHost._cursorState;
 
     const isMultiline = Boolean(opts?.isMultilineOverride);
+    const acknowledgedInput = isMultiline && data === "\n" ? "\x1b\r" : data;
     const submitBoundaries = isMultiline ? [] : getTerminalSubmitBoundaries(data);
     const isEnter = submitBoundaries.length > 0;
     const shellEnter = !isMultiline && /[\r\n]/.test(data) && data !== "\x1b\r" && data !== "\n";
@@ -3170,6 +3302,7 @@ async function forwardTerminalInput(
       // unknown editor received non-history Tab completion).
       let resolvedOpaqueKind: OpaqueAgentComposerInputKind | null = null;
       let verifiedSubmitBody: { text: string; caretOffset: number } | undefined;
+      let preparedForSubmission: ReturnType<typeof prepareLiveScreenAnalysis> | null = null;
       if (
         dispatchAgentId &&
         submits &&
@@ -3185,6 +3318,7 @@ async function forwardTerminalInput(
           edit.agentId === dispatchAgentId && edit.incarnation === terminalInputQueue.roleIncarnation();
         if (hasCurrentEdit) {
           const surface = inspectLiveAgentWriteSurface(dispatchAgentId, false, null, true);
+          preparedForSubmission = surface.preparedForSubmission;
           const detail = surface.liveDetail;
           const hasRetainedBody = surface.preparedScreen?.analysis.matchedAcknowledgedDraft &&
             acknowledged?.exactCaret && acknowledged.lines.some((line) => line.trim());
@@ -3210,18 +3344,14 @@ async function forwardTerminalInput(
         // Opaque history/chooser navigation already uses the normal live-editor classification
         // for manual input. An edit observation also gives these callbacks a safe empty recovery.
         if (isStandaloneEnter && resolvedOpaqueKind === null && dispatchCursorState?.opaque) {
-          const acknowledgedDraftLines =
-            turnTracker.getAcknowledgedDraftLines?.(dispatchSessionId, dispatchGeneration) ?? null;
-          const liveKind: OpaqueAgentComposerInputKind =
-            typeof terminal !== "undefined" && terminal
-              ? inspectOpaqueAgentComposerInput(
-                  terminal,
-                  prepareLiveScreenAnalysis(
-                    captureXtermLiveBottomScreen(terminal),
-                    acknowledgedDraftLines ? { acknowledgedDraftLines } : undefined,
-                  ),
-                )
-              : "unknown";
+          let liveKind: OpaqueAgentComposerInputKind = "unknown";
+          if (typeof terminal !== "undefined" && terminal) {
+            const screen = captureXtermLiveBottomScreen(terminal);
+            preparedForSubmission = turnTracker.prepareAcknowledgedScreen(screen, dispatchAgentId, {
+              sessionId: dispatchSessionId, generation: dispatchGeneration, roleIncarnation: terminalInputQueue.roleIncarnation(),
+            });
+            liveKind = inspectOpaqueAgentComposerInput(terminal, preparedForSubmission);
+          }
           const freshPostOpaque = validOpaqueTracker
             ? normalizeSubmittedCommand(validOpaqueTracker.freshDraft)
             : "";
@@ -3350,6 +3480,7 @@ async function forwardTerminalInput(
         effectiveOpaqueKind: resolvedOpaqueKind,
         cursorOpaque: Boolean(dispatchCursorState?.opaque),
         submits,
+        preparedForSubmission,
       };
     };
 
@@ -3368,7 +3499,19 @@ async function forwardTerminalInput(
     let activeSubmitAction = initialDispatch.submitAction;
     let activeEffectiveOpaqueKind = initialDispatch.effectiveOpaqueKind;
     let activeCursorOpaque = initialDispatch.cursorOpaque;
+    let activePreparedScreen = initialDispatch.preparedForSubmission;
     let commitPreparedEdit: ReturnType<typeof prepareAcknowledgedAgentEdit>;
+    const stageDispatch = (sessionId: string | null, generation: number) => {
+      if (activeDispatchAgentId === null) {
+        agySubmission = stageAgyWrite(activePlanned.launchedAgentId, sessionId, generation, activeDispatchRoleIncarnation,
+          "launch", normalizeSubmittedCommand(activeCommandLine));
+      } else if (activeSubmitAction === "prompt_submit" && activeEffectiveOpaqueKind !== "exit") {
+        agySubmission = stageAgyWrite(activeDispatchAgentId, sessionId, generation, activeDispatchRoleIncarnation,
+          activeEffectiveOpaqueKind === "slash" ? "slash" : "prompt", undefined, activePreparedScreen, undefined, firstAgentInput,
+          !activeCursorOpaque && (firstAgentInput === "\r" || firstAgentInput === "\r\n") ? {} : undefined,
+          !activeCursorOpaque);
+      }
+    };
 
     const commitInputSegment = (
       committedSessionId: string | null,
@@ -3391,6 +3534,7 @@ async function forwardTerminalInput(
             activePlanned.armedAgentId,
             committedSessionId,
             committedGeneration,
+            { agySubmission },
           );
         }
         scheduleSuggestion();
@@ -3425,28 +3569,34 @@ async function forwardTerminalInput(
 
       if (submitAction === "prompt_submit") {
         clearDraftState();
+        const evidence = applyStagedDraft ? agySubmission : committedSessionId ? {
+          sessionId: committedSessionId, generation: committedGeneration,
+          roleIncarnation: activeDispatchRoleIncarnation, token: null,
+        } : undefined;
         if (effectiveOpaqueKind === "slash") {
-          applyTurnTransition(turnTracker.onSlashCommand());
+          applyTurnTransition(turnTracker.onSlashCommand(evidence));
         } else {
-          applyTurnTransition(turnTracker.onRealSubmit("keyboard"));
+          applyTurnTransition(turnTracker.onRealSubmit("keyboard", { agySubmission: evidence }));
         }
+        if (evidence?.token) scheduleLiveScreenInspect();
         return;
       }
 
-      const acknowledge = () => {
+      const acknowledge = (agyProof?: ReturnType<typeof turnTracker.prepareAgyDraftInput>) => {
         if (isMultiline) {
           const multilineAckChunk = input === "\n" ? "\x1b\r" : input;
           if (draftInput.value.trim()) {
-            rememberDraftInput(" ", multilineAckChunk);
+            rememberDraftInput(" ", multilineAckChunk, true, agyProof);
           } else {
             draftHost._mutationSeq = (draftHost._mutationSeq ?? 0) + 1;
             turnTracker.onAcknowledgedDraftInput?.(multilineAckChunk, {
               sessionId: committedSessionId,
               generation: committedGeneration,
+              agyProof,
             });
           }
         } else {
-          rememberDraftInput(input);
+          rememberDraftInput(input, input, true, agyProof);
         }
       };
       if (applyStagedDraft && commitPreparedEdit) commitPreparedEdit(acknowledge);
@@ -3498,6 +3648,7 @@ async function forwardTerminalInput(
           armedExitAgentId: activePlanned.armedAgentId,
           sessionId: committedSessionId,
           generation: committedGeneration,
+          agySubmission,
         })
       ) {
         return false;
@@ -3515,11 +3666,16 @@ async function forwardTerminalInput(
 
     if (preWriteSessionId && sessionLifecycle.canSend(preWriteSessionId, preWriteGeneration)) {
       if (!isEnter) {
-        commitPreparedEdit = prepareAcknowledgedAgentEdit(data, activeDispatchAgentId, preWriteSessionId, preWriteGeneration);
+        commitPreparedEdit = prepareAcknowledgedAgentEdit(acknowledgedInput, activeDispatchAgentId, preWriteSessionId, preWriteGeneration);
       }
+      stageDispatch(preWriteSessionId, preWriteGeneration);
       try {
         await writeSession(preWriteSessionId, activePlanned.payload);
       } catch {
+        if (isInputGenerationCurrent(preWriteSessionId, preWriteGeneration) &&
+            activeAgentId.value === activeDispatchAgentId && terminalInputQueue.roleIncarnation() === activeDispatchRoleIncarnation) {
+          turnTracker.retireAgyDraftReceipt();
+        }
         // Preserve current draft/input for retry when the PTY write fails.
         return;
       }
@@ -3547,6 +3703,7 @@ async function forwardTerminalInput(
     }
     if (launchError.value && !bootstrapAwaitingLayout) return;
 
+    let flushedCommitted = false;
     pendingBootstrapInput.push({
       payload: activePlanned.payload,
       generation: preWriteGeneration,
@@ -3557,7 +3714,7 @@ async function forwardTerminalInput(
         activeDispatchAgentId = activeAgentId.value;
         activeDispatchRoleIncarnation = terminalInputQueue.roleIncarnation();
         if (!isEnter) {
-          commitPreparedEdit = prepareAcknowledgedAgentEdit(data, activeDispatchAgentId, flushedSessionId, flushedGeneration);
+          commitPreparedEdit = prepareAcknowledgedAgentEdit(acknowledgedInput, activeDispatchAgentId, flushedSessionId, flushedGeneration);
         }
         const latest = resolveDispatchPlan(
           activeDispatchAgentId,
@@ -3572,6 +3729,8 @@ async function forwardTerminalInput(
         activeSubmitAction = latest.submitAction;
         activeEffectiveOpaqueKind = latest.effectiveOpaqueKind;
         activeCursorOpaque = latest.cursorOpaque;
+        activePreparedScreen = latest.preparedForSubmission;
+        stageDispatch(flushedSessionId, flushedGeneration);
         return {
           payload: activePlanned.payload,
           intendedLaunchAgentId: activePlanned.launchedAgentId,
@@ -3589,10 +3748,17 @@ async function forwardTerminalInput(
           return;
         }
         commitWrittenInput(flushedSessionId, flushedGeneration);
+        flushedCommitted = true;
         opts?._onCommitted?.();
         if ((activeDispatchAgentId ? isEnter : shellEnter) && !isSshSession.value) {
           void syncActiveAgentFromProcess();
         }
+      },
+      onDispatchSettled: () => {
+        if (!flushedCommitted && activeAgentId.value === activeDispatchAgentId &&
+            terminalInputQueue.roleIncarnation() === activeDispatchRoleIncarnation) turnTracker.retireAgyDraftReceipt();
+        if (agySubmission?.token) turnTracker.cancelAgySubmission(agySubmission.token);
+        agySubmission = undefined;
       },
     });
     if (!props.tabActive) return;
@@ -3601,6 +3767,7 @@ async function forwardTerminalInput(
       await flushPendingBootstrapInput();
     }
   } finally {
+    if (agySubmission?.token) turnTracker.cancelAgySubmission(agySubmission.token);
     if (!inheritedSlot) {
       slot.release();
     }
@@ -3725,12 +3892,32 @@ async function insertAcknowledgedAgentText(
 ) {
   const draftHost = rememberDraftInput as DraftInputHost;
   const originalTerminal = terminal;
+  const originGeneration = bootstrapGeneration;
+  const originRoleIncarnation = terminalInputQueue.roleIncarnation();
   const originalRevision = draftHost._altReturnVerifySeq;
+  const retireCurrentReceipt = () => {
+    if (terminal === originalTerminal && activeAgentId.value === agentId &&
+        terminalInputQueue.roleIncarnation() === originRoleIncarnation && isInputGenerationCurrent(sessionId, originGeneration)) {
+      turnTracker.retireAgyDraftReceipt();
+    }
+  };
   const input = `\x1b[200~${text.trim().replace(/\x1b\[20[01]~/g, "")}\x1b[201~`;
-  const commit = prepareAcknowledgedAgentEdit(input, agentId, sessionId, bootstrapGeneration);
-  await insertAgentPromptText(sessionId, agentId, text, writeSession);
-  if (!isStillCurrent() || terminal !== originalTerminal || draftHost._altReturnVerifySeq !== originalRevision) return;
-  if (commit) commit(() => rememberDraftInput(input));
+  const commit = prepareAcknowledgedAgentEdit(input, agentId, sessionId, originGeneration);
+  let matchesTransport = false;
+  try {
+    await insertAgentPromptText(sessionId, agentId, text, (target, bytes) => {
+      matchesTransport = bytes === input || (!/[\x00-\x20\x7f]/.test(bytes) && input === `\x1b[200~${bytes}\x1b[201~`);
+      return writeSession(target, bytes);
+    });
+  } catch (error) {
+    retireCurrentReceipt();
+    throw error;
+  }
+  if (!isStillCurrent() || terminal !== originalTerminal || draftHost._altReturnVerifySeq !== originalRevision) {
+    retireCurrentReceipt();
+    return;
+  }
+  if (commit) commit(proof => rememberDraftInput(input, input, true, matchesTransport ? proof : undefined));
   else rememberDraftInput(input);
 }
 
@@ -4551,6 +4738,8 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
   let expectedMutationSeq = draftHost._mutationSeq ?? 0;
   const slot = terminalInputQueue.reserve(originSessionId, originGeneration);
   const originRoleIncarnation = slot.originRoleIncarnation;
+  let agySubmission: AgySubmissionCommit | undefined;
+  let writeTerminal: typeof terminal | undefined;
   try {
     await waitForInputSlot(slot);
 
@@ -4558,6 +4747,7 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
     const preWriteStatus = turnTracker.snapshot().status;
     const requireObservedEcho = expected.agentId === "codex";
     let ownPayloadWritten = false;
+    let writeSurface: ReturnType<typeof inspectLiveAgentWriteSurface> | null = null;
 
     const hasPendingInput = (): boolean => {
       if (typeof pendingBootstrapInput !== "undefined" && pendingBootstrapInput.length > 0) {
@@ -4578,6 +4768,8 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
         if ((draftHost._mutationSeq ?? 0) !== expectedMutationSeq) {
           return true;
         }
+        // The send helper invokes write synchronously after this last guard for the same CR.
+        writeSurface = surface;
         return requireObservedEcho
           ? !surface.hasConfirmedExactExpectedField
           : !surface.hasConfirmedExpectedOrEmptyField;
@@ -4585,12 +4777,14 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
       if ((draftHost._mutationSeq ?? 0) !== expectedMutationSeq || surface.hasForeignLocalDraft) {
         return true;
       }
+      writeSurface = surface;
       return !surface.hasConfirmedEmptyField;
     };
 
     const currentTargetForSend = (): SourceControlAgentTarget | null => {
       if (
         !isInputGenerationCurrent(originSessionId, originGeneration, true) ||
+        (writeTerminal !== undefined && terminal !== writeTerminal) ||
         activeAgentId.value !== expected.agentId ||
         terminalInputQueue.roleIncarnation() !== originRoleIncarnation
       ) {
@@ -4606,13 +4800,28 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
       composerBusy: () => agentComposerRef.value?.isBusy() ?? false,
       detect: queryTerminalActiveAgent,
       write: async (sessionId, data) => {
+        if (data.endsWith("\r")) {
+          agySubmission = stageAgyWrite(expected.agentId, sessionId, originGeneration, originRoleIncarnation,
+            isSlashAgentCommand(trimmedPrompt) ? "slash" : "prompt", undefined,
+            writeSurface?.preparedForSubmission, writeSurface?.clippedDraftProof, undefined,
+            data === "\r" ? { completeEmptyField: writeSurface?.liveDetail?.hasCompleteEmptyField === true } : undefined);
+        }
+        const draftScreen = writeSurface?.preparedForSubmission?.screen;
+        const agyProof = !ownPayloadWritten && !data.endsWith("\r") && draftScreen &&
+          writeSurface?.preparedScreen === writeSurface?.preparedForSubmission && writeSurface?.hasConfirmedEmptyField &&
+          writeSurface.liveDetail?.hasCompleteEmptyField
+          ? turnTracker.prepareAgyDraftInput(expected.agentId, { sessionId, generation: originGeneration, roleIncarnation: originRoleIncarnation },
+            { screen: draftScreen, completeEmpty: true }) : undefined;
+        writeTerminal = terminal;
+        writeSurface = null;
         await writeSession(sessionId, data);
+        if (terminal !== writeTerminal) throw new Error("The active agent or terminal changed.");
         if (!ownPayloadWritten && !data.endsWith("\r")) {
           if (!sameSourceControlAgentTarget(expected, currentTargetForSend())) {
             throw new Error("The active agent or terminal changed.");
           }
-          clearDraftState(false);
-          rememberDraftInput(data, data, false);
+          clearDraftState(false, Boolean(agyProof));
+          rememberDraftInput(data, data, false, agyProof);
           expectedMutationSeq = draftHost._mutationSeq ?? 0;
           ownPayloadWritten = true;
           if (requireObservedEcho) {
@@ -4657,14 +4866,20 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
     });
     if (
       !isInputGenerationCurrent(originSessionId, originGeneration) ||
+      terminal !== writeTerminal ||
       activeAgentId.value !== expected.agentId ||
       terminalInputQueue.roleIncarnation() !== originRoleIncarnation
     ) {
       return;
     }
-    commitActiveAgentTextSubmit(text.trim(), "programmatic", preWriteStatus);
+    commitActiveAgentTextSubmit(text.trim(), "programmatic", preWriteStatus, agySubmission);
     if (sameSourceControlAgentTarget(expected, currentSourceControlAgentTarget())) closeAgentComposer();
   } finally {
+    if (writeTerminal !== undefined && terminal === writeTerminal && isInputGenerationCurrent(originSessionId, originGeneration) &&
+        activeAgentId.value === expected.agentId && terminalInputQueue.roleIncarnation() === originRoleIncarnation) {
+      turnTracker.retireAgyDraftReceipt();
+    }
+    if (agySubmission?.token) turnTracker.cancelAgySubmission(agySubmission.token);
     slot.release();
   }
 }
@@ -4688,6 +4903,7 @@ async function runProgrammaticCommand(
   const initialAgentId = activeAgentId.value;
   const slot = terminalInputQueue.reserve(sessionId, generation);
   const originRoleIncarnation = slot.originRoleIncarnation;
+  let agySubmission: AgySubmissionCommit | undefined;
   try {
     if (
       !(await waitForInputSlot(slot, true)) ||
@@ -4719,6 +4935,10 @@ async function runProgrammaticCommand(
         }
         return false;
       }
+      if (preWriteStatus !== "needs_approval" && preWriteStatus !== "needs_input") {
+        agySubmission = stageAgyWrite(preWriteAgentId, sessionId, generation, originRoleIncarnation,
+          isSlashAgentCommand(trimmed) ? "slash" : "prompt", undefined, surface.preparedForSubmission);
+      }
       try {
         await writeSession(sessionId!, `${trimmed}\r`);
       } catch (err) {
@@ -4743,7 +4963,7 @@ async function runProgrammaticCommand(
       ) {
         return false;
       }
-      commitActiveAgentTextSubmit(trimmed, "programmatic", preWriteStatus);
+      commitActiveAgentTextSubmit(trimmed, "programmatic", preWriteStatus, agySubmission);
       return true;
     }
 
@@ -4754,6 +4974,7 @@ async function runProgrammaticCommand(
       isSshSession: isSshSession.value,
     });
 
+    agySubmission = stageAgyWrite(planned.launchedAgentId, sessionId, generation, originRoleIncarnation, "launch", trimmed);
     try {
       await writeSession(sessionId!, `${planned.commandToWrite}\r`);
     } catch (err) {
@@ -4785,6 +5006,7 @@ async function runProgrammaticCommand(
         armedExitAgentId: planned.armedExitMarker ? planned.launchedAgentId : null,
         sessionId,
         generation,
+        agySubmission,
       });
     }
 
@@ -4792,6 +5014,7 @@ async function runProgrammaticCommand(
     if (planned.launchedAgentId) {
       setActiveAgent(planned.launchedAgentId, true, {
         hasInitialPromptArg: commandHasAgentPromptArg(trimmed),
+        agySubmission: agySubmission && { ...agySubmission, roleIncarnation: originRoleIncarnation + 1 },
       });
       if (planned.armedExitMarker) {
         armExitMarkerForLaunch(
@@ -4806,6 +5029,7 @@ async function runProgrammaticCommand(
     }
     return true;
   } finally {
+    if (agySubmission?.token) turnTracker.cancelAgySubmission(agySubmission.token);
     slot.release();
   }
 }
@@ -4814,7 +5038,11 @@ function noteProgrammaticSubmit(text: string) {
   const trimmed = text.trim();
   if (!trimmed) return;
   if (activeAgentId.value) {
-    commitActiveAgentTextSubmit(trimmed, "programmatic", turnTracker.snapshot().status);
+    const sessionId = localSessionId.value;
+    const noPreWriteEvidence = sessionId ? {
+      sessionId, generation: bootstrapGeneration, roleIncarnation: terminalInputQueue.roleIncarnation(), token: null,
+    } : undefined;
+    commitActiveAgentTextSubmit(trimmed, "programmatic", turnTracker.snapshot().status, noPreWriteEvidence);
     return;
   }
   const launched = detectCliAgent(trimmed);
