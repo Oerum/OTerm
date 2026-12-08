@@ -151,6 +151,24 @@ describe("detectTrailingShellPrompt", () => {
   it("does not match HTML closing tags on the last line", () => {
     expect(detectTrailingShellPrompt("streaming agent output </div>")).toBeNull();
   });
+
+  it("skips trailing empty or ANSI-only lines when locating the last prompt line", () => {
+    expect(
+      detectTrailingShellPrompt(
+        "build output\r\nPS C:\\Users\\Oerum\\Desktop\\oterm> \r\n\x1b[?25l   \r\n\x1b[0m",
+      ),
+    ).toEqual({
+      cwd: "C:\\Users\\Oerum\\Desktop\\oterm",
+    });
+  });
+
+  it("strips multi-line OSC sequences before selecting the trailing non-empty line", () => {
+    expect(
+      detectTrailingShellPrompt(
+        "ordinary output\n\x1b]0;hidden\nPS C:\\Users\\Oerum\\Desktop\\oterm> \x07\n   ",
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("appendPromptScanBuffer", () => {
