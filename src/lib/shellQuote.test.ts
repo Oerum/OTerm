@@ -67,4 +67,13 @@ describe("quoteForShell", () => {
       expect(quoteForShell("")).toBe("''");
     });
   });
+
+  describe("control character sanitization", () => {
+    it("strips CR, LF, ESC, NUL, and other control characters across all shells", () => {
+      const payload = "safe\r\ncalc\x03\x1b[31m\x00\x7f";
+      expect(quoteForShell(payload, "cmd")).toBe('"safecalc[31m"');
+      expect(quoteForShell(payload, "pwsh")).toBe("'safecalc[31m'");
+      expect(quoteForShell(payload, "bash")).toBe("'safecalc[31m'");
+    });
+  });
 });
