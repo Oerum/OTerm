@@ -244,7 +244,8 @@ import {
 import { findNextCyclableTabId } from "./lib/terminalGroups";
 import { formatGitOperationError } from "./lib/formatGitError";
 import { writeClipboardText } from "./lib/clipboard";
-import { listGitWorktrees, createGitWorktree, getGitStatus } from "./lib/gitApi";
+import { listGitWorktrees, createGitWorktree } from "./lib/gitApi";
+import { createGitRefreshQueue } from "./lib/gitRefreshQueue";
 import { listBranchRefs } from "./lib/branchManagerApi";
 import {
   defaultWorktreeBasePath,
@@ -295,6 +296,7 @@ const windowFocused = ref(typeof document !== "undefined" ? document.hasFocus() 
 const windowVisible = ref(
   typeof document !== "undefined" ? document.visibilityState !== "hidden" : true,
 );
+const gitPollingEnabled = computed(() => windowVisible.value && windowFocused.value);
 const notificationGuard = createNotificationDispatchGuard();
 const { enabled: terminalMcpEnabled } = useTerminalMcpSettings();
 
@@ -413,6 +415,7 @@ const toolWindow = ref<ToolWindowState>({ openId: null, repoRoot: null });
 const toolWindowOpen = computed(() => toolWindow.value.openId !== null);
 const toolWindowRepoRoot = computed(() => toolWindow.value.repoRoot);
 const gitRefreshToken = ref(0);
+const gitExplicitRefreshToken = ref(0);
 
 const createPrBannerVisible = ref(false);
 const {
@@ -674,7 +677,7 @@ const {
   pull: pullGitRepo,
   push: pushGitRepo,
   sync: syncGitRepo,
-} = useSourceControl(activeCwd);
+} = useSourceControl(activeCwd, gitPollingEnabled);
 
 const agentHandoffBusy = ref(false);
 const sourceControlAgentTarget = computed(() => resolveSourceControlAgentTarget({
@@ -753,48 +756,37 @@ const worktreeDialogBusy = ref(false);
 const worktreeDialogError = ref<string | null>(null);
 // ⚡ Bolt Optimization: Use shallowRef for completely reassigned branch list to prevent deep reactivity overhead
 const worktreeBranchRefs = shallowRef<BranchRefInfo[]>([]);
-const worktreeLauncherAvailable = ref(false);
 let worktreeDialogSuppressUntil = 0;
 
-watch(
-  [() => sourceControlStatus.value.repoRoot, activeCwd],
-  async ([root]) => {
-    if (!root) {
-      gitWorktrees.value = [];
-      return;
-    }
-    try {
-      gitWorktrees.value = await listGitWorktrees(root);
-    } catch {
-      gitWorktrees.value = [];
-    }
-  },
-  { immediate: true },
-);
+const worktreeListRoot = computed(() => sourceControlStatus.value.repoRoot);
+let worktreeListGeneration = 0;
+const worktreeListRefresh = createGitRefreshQueue(async () => {
+  const root = worktreeListRoot.value;
+  const generation = worktreeListGeneration;
+  if (!root || !gitPollingEnabled.value) return;
+  const list = await listGitWorktrees(root).catch(() => []);
+  if (worktreeListGeneration === generation) gitWorktrees.value = list;
+});
 
-watch(
-  [activeWorkspaceTab, activePaneId, activeCwd],
-  async () => {
-    const tab = activeWorkspaceTab.value;
-    const pane = activePane.value;
-    const cwd = activeCwd.value;
-    const isLocalTerminal = pane && !pane.sshEndpointId;
-    const isGitManagerTab = tab && "repoRoot" in tab;
+const worktreeLauncherCwd = computed(() => {
+  const tab = activeWorkspaceTab.value;
+  const pane = activePane.value;
+  const cwd = activeCwd.value;
+  const isLocalTerminal = pane && !pane.sshEndpointId;
+  const isGitManagerTab = tab && "repoRoot" in tab;
+  return (isLocalTerminal || isGitManagerTab) && cwd && cwd !== "~" ? cwd : null;
+});
+const worktreeLauncherAvailable = computed(() => Boolean(
+  worktreeLauncherCwd.value && worktreeLauncherCwd.value === sourceControlLoadedCwd.value &&
+  sourceControlStatus.value.isRepo && sourceControlStatus.value.isWorktree === false &&
+  sourceControlStatus.value.repoRoot,
+));
 
-    if (!(isLocalTerminal || isGitManagerTab) || !cwd || cwd === "~") {
-      worktreeLauncherAvailable.value = false;
-      return;
-    }
-    try {
-      const status = await getGitStatus(cwd);
-      worktreeLauncherAvailable.value =
-        status.isRepo && !status.isWorktree && Boolean(status.repoRoot);
-    } catch {
-      worktreeLauncherAvailable.value = false;
-    }
-  },
-  { immediate: true },
-);
+watch([worktreeListRoot, gitPollingEnabled], ([root, enabled], [previousRoot]) => {
+  worktreeListGeneration += 1;
+  if (root !== previousRoot) gitWorktrees.value = [];
+  if (root && enabled) void worktreeListRefresh.refresh();
+}, { immediate: true, flush: "sync" });
 
 const gitWorktreeHint = computed(() => {
   const wt = resolveActiveWorktree(activeCwd.value, gitWorktrees.value);
@@ -802,12 +794,18 @@ const gitWorktreeHint = computed(() => {
   return { path: wt.path, branch: wt.branch };
 });
 
-async function refreshGitViews() {
-  await refreshSourceControl();
-  gitRefreshToken.value += 1;
+async function refreshGitViews(explicit = true) {
+  await refreshSourceControl(explicit);
+  if (explicit) bumpGitBadges();
+  else if (gitPollingEnabled.value) gitRefreshToken.value += 1;
 }
 
+watch(gitPollingEnabled, (enabled) => {
+  if (enabled) void refreshGitViews(false);
+});
+
 function bumpGitBadges() {
+  gitExplicitRefreshToken.value += 1;
   gitRefreshToken.value += 1;
 }
 
@@ -988,7 +986,7 @@ function onPromptReady(paneId: string) {
   if (paneId !== activePaneId.value) return;
   window.clearTimeout(promptGitRefreshTimer);
   promptGitRefreshTimer = window.setTimeout(() => {
-    void refreshGitViews();
+    if (paneId === activePaneId.value && gitPollingEnabled.value) void refreshGitViews(false);
   }, 150);
 }
 
@@ -1252,9 +1250,9 @@ async function runPaletteItem(item: CommandPaletteItem) {
 }
 
 watch(
-  () => sourceControlStatus.value.isRepo,
-  (isRepo) => {
-    if (!isRepo) {
+  [() => sourceControlStatus.value.isRepo, sourceControlLoadedCwd, activeCwd],
+  ([isRepo, loadedCwd, cwd]) => {
+    if (!isRepo && loadedCwd === cwd) {
       dismissSourceControl("leave-repo");
     }
   },
@@ -1267,9 +1265,6 @@ watch(
     // Close SC when leaving the terminal surface — no restore-on-return dock habit.
     if (previousKind === "terminal" && kind !== "terminal") {
       dismissSourceControl("escape");
-    }
-    if (!sourceControlStatus.value.isRepo) {
-      dismissSourceControl("leave-repo");
     }
   },
 );
@@ -2556,7 +2551,6 @@ function onWindowFocus() {
   windowVisible.value =
     typeof document !== "undefined" ? document.visibilityState !== "hidden" : true;
   markPaneSeenIfVisible(activePaneId.value);
-  void refreshGitViews();
 }
 
 function onWindowBlur() {
@@ -2599,10 +2593,8 @@ onMounted(() => {
       if (!appUnmounted && minimized) windowVisible.value = false;
     }).catch(() => {});
     void currentWin.onFocusChanged(({ payload: focused }) => {
-      windowFocused.value = focused;
-      if (focused) {
-        markPaneSeenIfVisible(activePaneId.value);
-      }
+      if (focused) onWindowFocus();
+      else onWindowBlur();
     }).then((unlisten) => {
       if (appUnmounted) unlisten();
       else unlistenWindowFocusChanged = unlisten;
@@ -2654,6 +2646,8 @@ watch(
 );
 
 onUnmounted(() => {
+  worktreeListGeneration += 1;
+  worktreeListRefresh.dispose();
   appUnmounted = true;
   registerTerminalMcpSync(null);
   mcpBridge.dispose();
@@ -2741,6 +2735,8 @@ onUnmounted(() => {
         @move-tab-to-group="onMoveTabToGroup"
         @new-group-and-move="onNewGroupAndMove"
         :git-refresh-token="gitRefreshToken"
+        :git-explicit-refresh-token="gitExplicitRefreshToken"
+        :git-polling-enabled="gitPollingEnabled"
         :active-pane-git="activePaneGit"
         :worktree-available="worktreeLauncherAvailable"
         :mcp-enabled="terminalMcpEnabled"

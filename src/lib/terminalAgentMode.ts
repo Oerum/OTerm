@@ -863,9 +863,10 @@ function hasClaudePromptArg(args: string[]): boolean {
   return sawPrompt;
 }
 
-function hasAgyPromptArg(args: string[]): boolean {
+function inspectAgyPromptArgs(args: string[]): { hasPrompt: boolean; literal: string | null } | null {
   let afterDoubleDash = false;
   let sawPrompt = false;
+  const prompts: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
@@ -876,28 +877,29 @@ function hasAgyPromptArg(args: string[]): boolean {
 
     if (!afterDoubleDash && token.startsWith("-") && token !== "-") {
       const parsed = lookupOptionArity(AGY_OPTIONS, token, true);
-      if (!parsed) return false;
-      if (parsed.arity === "help") return false;
+      if (!parsed || parsed.arity === "help") return null;
       if (parsed.arity === "promptValue") {
         if (parsed.hasInlineValue) {
           if (parsed.inlineValue.trim().length > 0) sawPrompt = true;
+          prompts.push(parsed.inlineValue);
           continue;
         }
         const next = args[i + 1];
-        if (!isOptionValueToken(next)) return false;
+        if (!isOptionValueToken(next)) return null;
         if (next.trim().length > 0) sawPrompt = true;
+        prompts.push(next);
         i += 1;
         continue;
       }
       if (parsed.hasInlineValue) {
-        if (parsed.arity === "flag") return false;
+        if (parsed.arity === "flag") return null;
         continue;
       }
       if (parsed.arity === "flag") {
         continue;
       }
       if (parsed.arity === "value") {
-        if (!isOptionValueToken(args[i + 1])) return false;
+        if (!isOptionValueToken(args[i + 1])) return null;
         i += 1;
         continue;
       }
@@ -908,14 +910,14 @@ function hasAgyPromptArg(args: string[]): boolean {
     // explicit initial prompts use `-i`/`--prompt-interactive` or `-p`/`--prompt`.
     if (!afterDoubleDash) {
       if (AGY_NON_PROMPT_SUBCOMMANDS.has(token.toLowerCase())) {
-        return false;
+        return null;
       }
-      return false;
+      return null;
     }
-    return false;
+    return null;
   }
 
-  return sawPrompt;
+  return { hasPrompt: sawPrompt, literal: sawPrompt && prompts.length === 1 ? prompts[0]! : null };
 }
 
 function hasGenericAgentPromptArg(args: string[]): boolean {
@@ -969,10 +971,39 @@ export function commandHasAgentPromptArg(command: string): boolean {
     case "claude":
       return hasClaudePromptArg(invocation.args);
     case "agy":
-      return hasAgyPromptArg(invocation.args);
+      return inspectAgyPromptArgs(invocation.args)?.hasPrompt ?? false;
     default:
       return hasGenericAgentPromptArg(invocation.args);
   }
+}
+
+/** A conservative literal subset of the existing shell invocation and prompt-argument grammar. */
+export function readAgyLaunchLiteral(command: string): string | null {
+  // Avoid shell expansion/escaped quoting and require closed, non-nested quotes. The invocation
+  // parser still decides whether the first token names this provider and which option owns a value.
+  const bare = /(?!@[\p{L}\p{N}_])[^\s"'$`\\^!%&|;()<>*?{}\[\]#~\x00-\x1f]+/u.source;
+  const quoted = /"[^"'$`\\!%\x00-\x1f]*"|'[^"'$`\\^!%&|;()<>*?{}\[\]#~\x00-\x1f]*'/u.source;
+  const argument = `(?:${bare}|(?:--[a-z-]+=)?(?:${quoted}))`;
+  if (!new RegExp(`^${argument}(?: +${argument})*$`, "iu").test(command)) {
+    return null;
+  }
+  const tokens = tokenizeShellCommand(command);
+  const invocation = extractAgentInvocation(tokens);
+  if (!invocation || AGENT_BY_PREFIX.get(executableStem(tokens[0] ?? "")) !== invocation.agentId) return null;
+  const { agentId, args } = invocation;
+  let prompt: string | null = null;
+  if (agentId === "agy") {
+    prompt = inspectAgyPromptArgs(args)?.literal ?? null;
+  } else if (agentId === "gemini" && hasGenericAgentPromptArg(args)) {
+    if (args.length === 1) {
+      const { flag, hasInlineValue, inlineValue } = splitFlagToken(args[0]!);
+      prompt = hasInlineValue && /^(?:-i|-p|--prompt(?:-interactive)?)$/i.test(flag)
+        ? inlineValue : !args[0]!.startsWith("-") ? args[0]! : null;
+    } else if (args.length === 2 && /^(?:-i|-p|--prompt(?:-interactive)?)$/i.test(args[0]!)) {
+      prompt = args[1]!;
+    }
+  }
+  return prompt && prompt.trim() === prompt ? prompt : null;
 }
 
 export function getCliAgentDefinition(id: CliAgentId): CliAgentDefinition {

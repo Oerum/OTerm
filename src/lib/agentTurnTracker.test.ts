@@ -1,7 +1,11 @@
 import { Terminal } from "@xterm/xterm";
 import { describe, expect, it, vi } from "vitest";
 import { displayAgentStatus } from "./agentStatus";
-import { captureXtermLiveBottomScreen } from "./terminalScreenCapture";
+import { extractPreFooterAnchor, observeAgyTurnRows, prepareLiveScreenAnalysis, readAgyMenuDisplay } from "./agentBottomWidgetClassifier";
+import { captureXtermLiveBottomScreen, getLiveScreenCursorEvidence, type XtermTerminalLike } from "./terminalScreenCapture";
+import { observeMenuDisplayFrame } from "./agentStructuralMenu";
+import { parseOsc9Payload } from "./terminalOscParser";
+import { commandHasAgentPromptArg, readAgyLaunchLiteral } from "./terminalAgentMode";
 import {
   createNotificationDispatchGuard,
   isPaneTrulyVisible,
@@ -28,6 +32,33 @@ function screen(lines: string[], bufferType: "normal" | "alternate" = "normal"):
 
 const IDLE_COMPOSER = screen(["──────────────────", "❯ ", "? for shortcuts"]);
 const WORKING_BAR = screen(["⠋ Working (4s • esc to interrupt)"]);
+
+function agyProofFixture(rows = 24, scrollback = 220, scrollEvents = true, now = () => 10_000) {
+  const term = new Terminal({ allowProposedApi: true, rows, cols: 80, scrollback });
+  if (!scrollEvents) Object.defineProperty(term, "onScroll", { value: undefined });
+  const tracker = createAgentTurnTracker({ now });
+  const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+  const viewport = () => captureXtermLiveBottomScreen(term);
+  const inspect = () => tracker.onScreenSnapshot(viewport());
+  const rule = "─".repeat(70);
+  const frame = (body: string[], working = false) => [
+    ...body, rule, ">", rule,
+    (working ? "esc to cancel" : "? for shortcuts").padEnd(49) + "auto · Gemini 4 Neon · xhigh",
+  ].join("\r\n");
+  const redraw = (body: string[], working = false) => write("\x1b[2J\x1b[H" + frame(body, working));
+  const ready = async (agent: "agy" | "gemini" | "claude" = "agy") => {
+    tracker.onAgentChanged(agent);
+    await redraw([]);
+    expect(inspect().snapshot.status).toBe("idle");
+    tracker.onRealSubmit("keyboard");
+  };
+  const start = async (rows: string[]) => {
+    await ready();
+    await redraw([...rows, "⣯ Generating..."], true);
+    expect(inspect().snapshot.status).toBe("working");
+  };
+  return { term, tracker, write, frame, redraw, ready, start, viewport, inspect, dispose: () => { tracker.dispose(); term.dispose(); } };
+}
 
 describe("classifyTerminalInputSubmit", () => {
   it("keeps literal pasted newlines and digits in a free-text answer until the real Enter", () => {
@@ -152,6 +183,14 @@ describe("classifyLiveBottomWidget false-positive suppression", () => {
         ]),
       ),
     ).toBeNull();
+  });
+
+  it.each(["codex", "claude"] as const)("keeps %s approval decisions tied to active, unquoted punctuated headings", (agent) => {
+    expect(classifyLiveBottomWidget(agent, screen(["Run this command?", "Proceed [y/N]"]))?.status).toBe("needs_approval");
+    expect(classifyLiveBottomWidget(agent, screen(['"Run this command?" [y/N]']))?.status).not.toBe("needs_approval");
+    expect(classifyLiveBottomWidget(agent, screen([
+      "Run this command? npm test [y/N]", "• The command has finished.", "─".repeat(60), ">", "─".repeat(60), "? for shortcuts",
+    ]))?.status).toBe("idle");
   });
 
   it("ignores unstructured assistant prose for working and blocked classifiers (R1-08)", () => {
@@ -720,6 +759,743 @@ describe("createAgentTurnTracker end-to-end and partial provider hook flows", ()
     expect(q2.snapshot.status).toBe("needs_input");
     expect(q2.snapshot.occurrenceId).toBeGreaterThan(firstOcc);
     expect(q2.actionableNotification?.kind).toBe("needs_input");
+  });
+
+  async function retiringAgyChooser(
+    agent: "agy" | "gemini",
+    optionCount = 2,
+    now = () => 10_000,
+    layout: "usual" | "footerless" | "boxed gap" = "usual",
+  ) {
+    const f = agyProofFixture(24, 220, true, now);
+    const scope = { sessionId: "chooser", generation: 1, roleIncarnation: 0 };
+    const rail = "─".repeat(70), echo = "> Inspect this build.";
+    const labels = optionCount === 2 ? ["Daily", "Weekly"] :
+      Array.from({ length: optionCount }, (_, index) => ("Option " + (index + 1)).padEnd(60, "x"));
+    const options = labels.map((label, index) => (index + 1) + ". " +
+      (layout === "footerless" && index === labels.length - 1 ? '"Enter to select"' : label));
+    const footer = "Enter to select · Esc to cancel";
+    const title = layout === "footerless" ? "Select a mode:" : layout === "boxed gap" ? 'Select "Daily" 1A:' : 'Select "5 s" timeout:';
+    const paint = (heading = title, labels = options, selected = 0, hint = footer, outside = "⣯ Generating...") => {
+      const box = (row: string) => "│ " + row.padEnd(66) + " │";
+      const choices = labels.map((label, index) => (index === selected ? "❯ " : "  ") + label);
+      const body = layout === "boxed gap"
+        ? [box(heading), box("Display mode"), box(""), ...choices.map(box), "╰" + "─".repeat(68) + "╯", hint]
+        : [heading, rail, ...choices, ...(layout === "footerless" ? [] : [rail, hint])];
+      const cursor = layout === "boxed gap" ? "\x1b[" + (6 + selected) + ";7H" : "\x1b[" + (5 + selected) + ";6H";
+      return f.write("\x1b[2J\x1b[H" + [echo, outside, ...body].join("\r\n") + cursor);
+    };
+    try {
+      const open = async (inputScope = scope) => {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw([]);
+        await f.write("\x1b[2;3H");
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, inputScope, {
+          kind: "prompt", pendingInput: { bytes: "Inspect this build.\r", startingBody: { text: "", caretOffset: 0 } },
+        });
+        expect(token).not.toBeNull();
+        f.tracker.onRealSubmit("keyboard", { agySubmission: { ...inputScope, token } });
+        const agyProof = f.tracker.prepareAgyDraftInput(agent, inputScope, { screen: f.viewport(), completeEmpty: true });
+        expect(agyProof).toBeDefined();
+        const draft = layout === "footerless" ? ["Different first line", "Different second line"] : options;
+        f.tracker.onAcknowledgedDraftInput("\x1b[200~" + draft.join("\n") + "\x1b[201~", { ...inputScope, agyProof });
+        await paint();
+        const first = f.inspect();
+        expect(first.actionableNotification?.kind).toBe("needs_input");
+        expect(f.tracker.getAcknowledgedDraftState(inputScope.sessionId, inputScope.generation)?.screenMatchLost).toBe(true);
+        expect(f.tracker.prepareAgyDraftInput(agent, inputScope)).toBeUndefined();
+        return first;
+      };
+      return { ...f, scope, options, title, footer, paint, open, first: await open() };
+    } catch (error) {
+      f.dispose();
+      throw error;
+    }
+  }
+
+  it.each(["agy", "gemini"] as const)("keeps %s's chooser occurrence across last-option selection and a boxed gap", async agent => {
+    for (const layout of ["footerless", "boxed gap"] as const) {
+      const f = await retiringAgyChooser(agent, 2, () => 10_000, layout);
+      try {
+        const before = f.viewport();
+        if (layout === "footerless") await f.paint(f.title, f.options, 1);
+        else await f.paint();
+        const view = f.viewport();
+        const live = classifyLiveBottomWidget(agent, view);
+        expect(live?.status).toBe("needs_input");
+        if (layout === "boxed gap") expect(view).toEqual(before);
+        else expect(live?.fingerprint).toBe(f.first.snapshot.waitFingerprint);
+        const stable = f.tracker.onScreenSnapshot(view);
+        expect.soft(stable.actionableNotification, layout).toBeNull();
+        expect.soft(stable.snapshot.occurrenceId, layout).toBe(1);
+        expect(stable.snapshot.waitFingerprint).toBe(live?.fingerprint);
+        if (layout === "boxed gap") await f.paint('Select "Weekly" 1A:');
+        else await f.paint(f.title, [f.options[0]!, "2. Different option"], 1);
+        expect.soft(f.inspect().actionableNotification?.occurrenceId, layout).toBe(2);
+        expect.soft(f.inspect().actionableNotification, layout).toBeNull();
+      } finally { f.dispose(); }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("tracks %s chooser display changes apart from its live fingerprint", async agent => {
+    const f = await retiringAgyChooser(agent, 9);
+    try {
+      const check = (changed: boolean, label: string) => {
+        const view = f.viewport();
+        const actual = classifyLiveBottomWidget(agent, view);
+        const observed = f.tracker.onScreenSnapshot(view);
+        expect.soft(observed.actionableNotification?.kind ?? null, label).toBe(changed ? "needs_input" : null);
+        expect(observed.snapshot.waitFingerprint, label).toBe(actual?.fingerprint);
+        expect(observed.snapshot.reason, label).toBe(actual?.reason);
+        return observed.snapshot.occurrenceId;
+      };
+      const ids = [f.first.snapshot.occurrenceId, check(false, "identical"), check(false, "identical again")];
+      await f.paint('SELECT "5 s" TIMEOUT:', f.options, 1, f.footer, "⣯ Generating... (5 s)");
+      ids.push(check(false, "case, selector, caret, outside timer"));
+      for (const title of ['Select "5 S" timeout:', 'Select "9 s" timeout:', 'Select "A > B" mode:', 'Select "A B" mode:']) {
+        await f.paint(title);
+        ids.push(check(true, title), check(false, "repeated " + title));
+      }
+      const labels = [...f.options];
+      labels[8] = "9. A new ninth option";
+      await f.paint('Select "A B" mode:', labels);
+      ids.push(check(true, "option nine"));
+      labels[4] = "5. Value past the legacy character cap";
+      await f.paint('Select "A B" mode:', labels);
+      ids.push(check(true, "after 240 characters"));
+      await f.paint('Select "A B" mode:', labels, 0, f.footer + " · ↑/↓ to navigate");
+      ids.push(check(true, "footer"));
+      expect(ids).toEqual([1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8]);
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it("keeps chooser equality within the observed text and row roles", () => {
+    const footer = "Enter to select · Esc to cancel";
+    const compare = (before: readonly string[], after: readonly string[], equal: boolean, label: string, header = "Select a mode:") => {
+      const prepare = (choices: readonly string[]) => {
+        const lines = [header, ...choices, footer];
+        return prepareLiveScreenAnalysis({ ...screen(lines), cols: 1000, cursorX: 6, cursorY: Math.max(1, lines.findIndex(row => row.includes("❯"))),
+          wrappedLines: lines.map(() => false) });
+      };
+      const first = readAgyMenuDisplay(prepare(before));
+      const second = first && readAgyMenuDisplay(prepare(after), first);
+      expect(first, label).not.toBeNull();
+      expect(second, label).not.toBeNull();
+      expect.soft(first?.digest === second?.digest, label).toBe(equal);
+    };
+    const upperRun = "A".repeat(900);
+    for (const [before, after, equal] of [
+      ["Match user's files.", "MATCH  USER'S FILES.", true],
+      ["Match developers' files.", "MATCH  DEVELOPERS' FILES.", true],
+      ["Use exact key foo'BAR'", "Use exact key foo'bar'", false],
+      ["Use exact key foo'BARS'", "Use exact key foo'bars'", false],
+      ['Use the value "A"', 'USE  THE VALUE "A"', true],
+      ['Use the value "A"', 'Use the value "a"', false],
+      ['Open Main."ts"', 'Open main."ts"', false],
+      ["Run Env:`prod`", "Run env:`prod`", false],
+      ['Open "Main"."ts" Flag', 'Open "Main"."ts" flag', false],
+      ['Map "A""B" Flag', 'MAP "A""B" FLAG', false],
+      ['Use developers’"Mode"', 'Use DEVELOPERS’"Mode"', false],
+      ['Use cafe\u0301"Mode"', 'USE CAFE\u0301"Mode"', false],
+      ['Map: "A",  or "B".', 'MAP:\t"A",\u00a0OR\u00a0"B".', true],
+      ['Map "A"- to "B".', 'MAP "A"- TO "B".', true],
+      ["Read `a  b`", "Read `a b`", false],
+      ["Read 'a  b'", "Read 'a b'", false],
+      ['Use "Open', 'USE "Open', false],
+      ["Open repo\\Main.ts", "Open repo\\main.ts", false],
+      ["Use myValue", "Use myvalue", false],
+      ["Use b'a  b'", "Use b'a b'", false],
+      ["Use 8'AA BB'", "Use 8'aa bb'", false],
+      ["Use b'AA BB", "Use b'aa bb", false],
+      ["Use foo'BAR'baz", "Use foo'bar'baz", false],
+      ["Use ’a  b'", "Use ’a b'", false],
+      ["Use ’FOO", "Use ’foo", false],
+      ["Use key A'", "Use key a'", false],
+      ["Use br's  keys'", "Use br's keys'", false],
+      ["Use b\u0301r's keys", "USE B\u0301R'S KEYS", false],
+      ["See he'S ready", "See he's ready", false],
+      ['Use custom\'s  "Mode" keys\'', 'Use custom\'s "Mode" keys\'', false],
+      ["Use user's and don't erase keys'", "USE USER'S AND DON'T ERASE KEYS'", false],
+      ["Use XMLParser and UId", "Use xmlparser and uid", false],
+      ["Use cafe\u0301Menu", "Use cafe\u0301menu", false],
+      ["Use \u0301mark", "USE \u0301MARK", false],
+      ["Don't skip developers' files", "DON'T SKIP DEVELOPERS' FILES", true],
+      ["Read the user's and the editor's logs", "READ THE USER'S AND THE EDITOR'S LOGS", true],
+      ["I’m sure they’re ready and he's here", "I’M SURE THEY’RE READY AND HE'S HERE", true],
+      ["Use APIs and URLs", "USE APIS AND URLS", true],
+      ["Open cafe\u0301 menu", "OPEN CAFE\u0301 MENU", true],
+      ["Pick 42  17", "PICK 42 17", true],
+      ["Use " + upperRun, "USE " + upperRun.toLowerCase(), true],
+      ["Use " + upperRun + "\u0301x", "Use " + upperRun.toLowerCase() + "\u0301x", false],
+      ["Use b’AA BB’ " + "ordinary ".repeat(18), "Use b’aa bb’ " + "ordinary ".repeat(18), false],
+      ["Use " + "word'".repeat(150) + "A", "Use " + "word'".repeat(150) + "a", false],
+      ["Match " + "ordinary ".repeat(18) + "words", "MATCH " + "ORDINARY  ".repeat(18) + "WORDS", true],
+      ['Match "' + "A".repeat(150) + '"', 'MATCH "' + "A".repeat(150) + '"', false],
+    ] as const) compare(["❯ 1. " + before, "  2. Skip"], ["❯ 1. " + after, "  2. Skip"], equal, before);
+
+    compare(["❯ 1. Daily", "    ○ Leave logs", "  2. Weekly"],
+      ["❯ 1. Daily", "    Leave logs", "  2. Weekly"], false, "description circle is literal");
+    compare(["❯ [ ] [x] Tests", "  [ ] Outputs"], ["❯ [x] [x] Tests", "  [ ] Outputs"], true, "outer checkbox");
+    compare(["❯ [ ] [x] Tests", "  [ ] Outputs"], ["❯ [x] [ ] Tests", "  [ ] Outputs"], false, "nested checkbox");
+    compare(["❯ ( ) Daily", "  ( ) Weekly"], ["  ( ) Daily", "❯ (x) Weekly"], true, "radio state and navigation");
+    compare(["● Daily", "○ Weekly"], ["○ Daily", "● Weekly"], true, "uniform dot navigation");
+    for (const [first, second] of [["1. Daily", "2. Weekly"], ["[ ] Daily", "[ ] Weekly"], ["☑ Daily", "☐ Weekly"], ["( ) Daily", "( ) Weekly"]]) {
+      compare(["● " + first, "○ " + second], ["○ " + first, "● " + second], true, "marked hollow navigation: " + first);
+    }
+    compare(["❯ 1. ○ Daily", "  2. Weekly"], ["❯ 1. Daily", "  2. Weekly"], false, "numbered label's literal hollow");
+    compare(["❯ app.config", "  ○ main.ts", "  README.md"], ["❯ app.config", "  main.ts", "  README.md"], false, "mixed literal circle");
+    compare(["❯ Horizontal", "  ││ Vertical │", "  Dotted"], ["  Horizontal", "❯ ││ Vertical │", "  Dotted"], true, "literal bars while moving");
+    compare(["❯ Horizontal", "│   │ Vertical │", "  Dotted"], ["  Horizontal", "│ ❯ │ Vertical │", "  Dotted"], true, "proven cursor behind an isolated rail");
+    compare(["❯ Horizontal", "  │ Vertical │", "  Dotted"], ["❯ Horizontal", "  ┃ Vertical ┃", "  Dotted"], false, "unboxed literal bars");
+    compare(["│ ❯ 1. Alpha", "│   2. Beta │"], ["│ ❯ 1. Alpha", "│   2. Beta ┃"], false, "left-only frame, numbered literal suffix", "│ Select a mode:");
+    compare(["│ ❯ 1. Alpha │", "│   2. Bravo │"], ["│ ❯ 1. Alpha │", "│   2. Bravo ┃"], false, "aligned literal suffixes do not prove a right frame", "│ Select a mode:");
+    compare(["❯ 1. Light rule", "     │ Draws light", "  2. Heavy rule"],
+      ["❯ 1. Light rule", "     ┃ Draws light", "  2. Heavy rule"], false, "description's literal leading stroke");
+
+    const heavyBox = (row: string) => "┃ " + row.padEnd(50) + " ┃";
+    const heavyRule = "━".repeat(54);
+    compare([heavyRule, heavyBox("❯ Horizontal"), heavyBox("  │ Vertical │"), heavyRule],
+      [heavyRule, heavyBox("  Horizontal"), heavyBox("❯ │ Vertical │"), heavyRule], true, "full heavy frame navigation", heavyBox("Select a mode:"));
+    compare([heavyRule, heavyBox("❯ Horizontal"), heavyBox("  Keep Plain"), heavyRule],
+      [heavyRule, heavyBox("❯ HORIZONTAL"), heavyBox("  KEEP  PLAIN"), heavyRule], true, "full heavy frame cosmetic repaint", heavyBox("Select a mode:"));
+    compare([heavyRule, heavyBox("❯ Horizontal"), heavyBox("  Wide 界"), heavyRule],
+      [heavyRule, heavyBox("❯ Horizontal"), heavyBox("  Wide 界").slice(0, -1) + "│", heavyRule], false,
+      "unsafe raw lengths do not prove a right frame", heavyBox("Select a mode:"));
+  });
+
+  it("binds a wrapped left rail to every physical fragment and its exact projection", async () => {
+    const f = agyProofFixture(24, 100, true);
+    const title = "│ Select a mode:";
+    const footer = "Enter to select · Esc to cancel";
+    const bridge = (tail: string, head = "│ Details") => head.padEnd(f.term.cols) + tail;
+    const prepare = async (rows: readonly string[], selectedRaw: number) => {
+      await f.write("\x1b[2J\x1b[H" + rows.join("\r\n") + "\x1b[" + (selectedRaw + 1) + ";4H");
+      return prepareLiveScreenAnalysis(f.viewport());
+    };
+    const panel = (details: string, move = false, stroke = "│", junction = false) => [
+      title, details, ...(junction ? ["├" + "─".repeat(26)] : []),
+      move ? "│   1. Alpha" : "│ ❯1. Alpha", stroke + (move ? " ❯2. Beta" : "   2. Beta"), footer,
+    ];
+    const optionRows = panel("").slice(2, 4);
+    const wrappedTitle = bridge("plain details", "│ Question 1/2: Choose a workflow");
+    const wrappedOption = bridge("plain details", optionRows[0]!);
+    const trailingNote = bridge("plain details", "│      Trailing desc");
+    try {
+      for (const [id, before, after, active, equal] of [
+        ["bridge without a continuation rail", panel(bridge("plain details")), panel(bridge("plain details"), false, "┃"), 3, false],
+        ["independent junction after the break", panel(bridge("plain details"), false, "│", true),
+          panel(bridge("plain details"), false, "┃", true), 4, true],
+        ["repeated rail and ordinary Unicode", panel(bridge("│界 continuation")), panel(bridge("│界 continuation"), true), 3, true],
+        ["visible continuation content", panel(bridge("│ continuation")), panel(bridge("┃ continuation")), 3, false],
+        ["heading continuation breaks independent support",
+          [wrappedTitle, ...optionRows, footer], [wrappedTitle, optionRows[0]!, "┃   2. Beta", footer], 2, false],
+        ["option continuation breaks required coverage",
+          [title, wrappedOption, optionRows[1]!, footer], [title, wrappedOption, "┃   2. Beta", footer], 1, false],
+        ["downward break preserves the external footer rail",
+          [title, ...optionRows, trailingNote, "│ " + footer], [title, ...optionRows, trailingNote, "┃ " + footer], 1, false],
+      ] as const) {
+        const view = await prepare(before, active);
+        const updated = await prepare(after, active + Number(id === "repeated rail and ordinary Unicode"));
+        const original = readAgyMenuDisplay(view);
+        const next = original && readAgyMenuDisplay(updated, original);
+        expect(original, id).not.toBeNull();
+        expect(next, id).not.toBeNull();
+        expect.soft(original?.digest === next?.digest, id).toBe(equal);
+      }
+
+      const readLeft = (view: ReturnType<typeof prepareLiveScreenAnalysis>) =>
+        observeMenuDisplayFrame(view.logicalEntries, view.analysis.menu!.startIdx, view.analysis, undefined, view.screen)?.left ?? null;
+      for (const [suffix, expected] of [["界 text", true], [" text", true], ["\u0338 text", false], ["\u0301 text", false],
+        ["\ufe0f text", false], ["\u200d text", false], ["", true]] as const) {
+        const view = await prepare(panel(bridge("│" + suffix)), 3);
+        expect(view.analysis.menu, suffix).not.toBeNull();
+        expect(view.screen.wrappedLines?.[2], suffix).toBe(true);
+        expect(view.screen.lines[2], suffix).toBe("│" + suffix);
+        expect.soft(readLeft(view) !== null, JSON.stringify(suffix)).toBe(expected);
+      }
+
+      const view = await prepare(panel(bridge("│ exact continuation")), 3);
+      const i = view.logicalEntries.findIndex(row => row.startRawIdx < row.endRawIdx);
+      const entry = view.logicalEntries[i]!;
+      expect(entry.text).toBe(bridge("│ exact continuation"));
+      expect.soft(readLeft(view)).not.toBeNull();
+      const projection = (changes: Partial<typeof entry>) => ({
+        ...view, logicalEntries: view.logicalEntries.map((row, idx) => idx === i ? { ...row, ...changes } : row),
+      });
+      const changePhysical = (text: string) => ({
+        ...view, screen: { ...view.screen, lines: view.screen.lines.map((value, idx) => idx === entry.endRawIdx ? text : value) },
+      });
+      expect.soft(readLeft(changePhysical("│ other continuation"))).toBeNull();
+      expect.soft(readLeft(changePhysical(" │ exact continuation"))).toBeNull();
+      expect.soft(readLeft(changePhysical(""))).toBeNull();
+      expect.soft(readLeft(projection({ text: entry.text.replace("exact", "other") }))).toBeNull();
+      expect.soft(readLeft(projection({ endRawIdx: view.screen.lines.length }))).toBeNull();
+      expect.soft(readLeft({ ...view, screen: { ...view.screen, wrappedLines: undefined } })).toBeNull();
+      expect.soft(readLeft({ ...view, screen: { ...view.screen,
+        wrappedLines: view.screen.wrappedLines!.map((flag, idx) => idx === entry.endRawIdx ? false : flag),
+      } })).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("uses only independent frame evidence for a selected singleton chooser", async () => {
+    const f = agyProofFixture(24, 100, true);
+    const title = "Select a language:";
+    const footer = "Enter to select · Esc to cancel";
+    const box = (row: string, rail = "│") => rail + " " + row.padEnd(40) + " " + rail;
+    const rule = "├" + "─".repeat(42) + "┤";
+    const heavy = "━".repeat(44);
+    const full = (option: string) => [box(title), rule, box(option), rule, footer];
+    const cornerless = (option: string) => [box(title, "┃"), heavy, box(option, "┃"), heavy, footer];
+    const left = (option: string) => ["│ " + title, "│ " + option, footer];
+    const ended = (hint: string) => ["╭" + "─".repeat(42) + "╮", box(title), box("❯ English"), box(hint), "╰" + "─".repeat(42) + "╯"];
+    const aligned = (option: string, stroke = "│") => [box(title), rule, "│ " + option + "\x1b[44G" + stroke, rule, footer];
+    const prepare = async (rows: readonly string[], cursorX = 4) => {
+      const selected = rows.findIndex(row => row.includes("❯"));
+      await f.write("\x1b[2J\x1b[H" + rows.join("\r\n") + "\x1b[" + (selected + 1) + ";" + (cursorX + 1) + "H");
+      return prepareLiveScreenAnalysis(f.viewport());
+    };
+    try {
+      for (const [id, a, b, same] of [
+        ["full", full("❯ English"), full("❯ ENGLISH"), true],
+        ["heavy cornerless", cornerless("❯ Horizontal"), cornerless("❯ HORIZONTAL"), true],
+        ["left header", left("❯ Match all files"), left("❯ MATCH  ALL FILES"), true],
+        ["rounded boxed footer", ended(footer), ended(footer.toUpperCase()), true],
+        ["compact selected slot", full("❯English"), full("❯ English"), true],
+        ["quoted exterior", full('❯ Use the value "A"'), full('❯ USE  THE VALUE "A"'), true],
+        ["quoted literal", full('❯ Use the value "A"'), full('❯ USE THE VALUE "a"'), false],
+        ["genuine rename", full("❯ English"), full("❯ French"), false],
+        ["left-only literal suffix", left("❯ English │"), left("❯ English ┃"), false],
+        ["unboxed literal", [title, rule, "❯ │ English │", rule, footer], [title, rule, "❯ │ English ┃", rule, footer], false],
+        ["aligned wide trailing edge", aligned("❯ Alphé 界"), aligned("❯ ALPHÉ 界"), true],
+        ["aligned combining trailing edge", aligned("❯ Cafe\u0301"), aligned("❯ CAFE\u0301"), true],
+        ["ragged physical edge", aligned("❯ Cafe\u0301"), [box(title), rule, "│ ❯ Cafe\u0301\x1b[45G┃", rule, footer], false],
+      ] as const) {
+        const one = await prepare(a);
+        const two = await prepare(b);
+        expect(one.analysis.displayRoles, id).toMatchObject({ kind: "flat", first: one.analysis.displayRoles?.last });
+        const first = readAgyMenuDisplay(one);
+        const second = first && readAgyMenuDisplay(two, first);
+        expect(first, id).not.toBeNull();
+        expect(second, id).not.toBeNull();
+        expect.soft(first?.digest === second?.digest, id).toBe(same);
+      }
+      const normal = await prepare(aligned("❯ Alphé 界"));
+      const before = readAgyMenuDisplay(normal)?.digest;
+      await f.write("\x1b[5;1H" + footer.padEnd(f.term.cols));
+      const pendingWrap = f.viewport();
+      expect(pendingWrap.cursorX).toBe(f.term.cols);
+      expect.soft(readAgyMenuDisplay(prepareLiveScreenAnalysis(pendingWrap))?.digest).toBe(before);
+      expect(readAgyMenuDisplay(await prepare([title, footer]))).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("compares adjacent retained-rail control slots without replacing the actual display digest", async () => {
+    const f = agyProofFixture();
+    const title = "│\u0338 Question 1/2: Pick a separator";
+    const footer = "Enter to select · Esc to cancel";
+    const prepare = async (rows: readonly string[], cursorX = 4) => {
+      const selected = rows.findIndex(row => row.includes("❯") || row.includes("●"));
+      await f.write("\x1b[2J\x1b[H" + rows.join("\r\n") + "\x1b[" + (selected + 1) + ";" + (cursorX + 1) + "H");
+      const view = prepareLiveScreenAnalysis(f.viewport());
+      expect(view.analysis.menu, rows.join("\n")).not.toBeNull();
+      return view;
+    };
+    const rows = (a: string, b: string) => [title, a + "1. English", b + "2. German", footer];
+    const A = rows("│ ❯", "│   "), B = rows("│   ", "│ ❯"), C = rows("│  ❯", "│  ");
+    try {
+      const previous = readAgyMenuDisplay(await prepare(A))!;
+      expect(previous).not.toBeNull();
+      expect(previous.matchesPrevious).toBeUndefined();
+      const b = await prepare(B);
+      const next = readAgyMenuDisplay(b, previous)!;
+      expect(next.digest).toBe(readAgyMenuDisplay(b)?.digest);
+      expect.soft(next.digest, "A/B strict digest").not.toBe(previous.digest);
+      expect.soft(next.matchesPrevious, "A/B genuine navigation").toBe(true);
+      const c = await prepare(C);
+      expect.soft(readAgyMenuDisplay(c, next)?.matchesPrevious, "B/C genuine navigation").toBe(true);
+      expect.soft(readAgyMenuDisplay(c, previous)?.matchesPrevious, "A/C stationary prefix edit").toBe(false);
+      expect.soft(readAgyMenuDisplay(b, { ...previous, selectedSlot: null })?.matchesPrevious, "missing prior slot").toBe(false);
+      expect.soft(readAgyMenuDisplay({ ...b, screen: { ...b.screen, wrappedLines: undefined } }, previous)?.matchesPrevious,
+        "unproven current hard flags").toBe(false);
+      const nudged = { ...b, logicalEntries: b.logicalEntries.map(row =>
+        row.startRawIdx === 1 ? { ...row, text: row.text.replace("   ", "    ") } : row) };
+      expect.soft(readAgyMenuDisplay(nudged, previous)?.matchesPrevious, "synthetic former slot projection").toBe(false);
+      for (const [id, after] of [
+        ["semantic label during navigation", [B[0]!, B[1]!, "│ ❯2. French", footer]],
+        ["literal rail during navigation", [B[0]!, "┃   1. English", B[2]!, footer]],
+        ["non-ASCII gap", [B[0]!, B[1]!, "│ ❯\u00a02. German", footer]],
+        ["incompatible winner group", [B[0]!, "│   [ ] English", "│ ❯ [ ] German", footer]],
+      ] as const) {
+        expect.soft(readAgyMenuDisplay(await prepare(after), previous)?.matchesPrevious, id).toBe(false);
+      }
+
+      for (const [kind, labels] of [
+        ["flat", ["English", "German"]], ["numbered", ["1. English", "2. German"]],
+        ["checkbox", ["[ ] English", "[ ] German"]], ["radio", ["( ) English", "( ) German"]],
+      ] as const) for (const hollow of [false, true]) {
+        const active = hollow ? kind === "flat" ? "● " : "●" : "❯";
+        const passive = hollow ? "○  " : "  ";
+        const frame = (selected: number) => [title, ...labels.map((label, i) =>
+          "│ " + (i === selected ? active : passive) + label), footer];
+        const firstView = await prepare(frame(0));
+        const secondView = await prepare(frame(1));
+        expect(firstView.analysis.displayRoles?.kind).toBe(kind);
+        const first = readAgyMenuDisplay(firstView)!;
+        const second = readAgyMenuDisplay(secondView, first)!;
+        expect(second.digest).toBe(readAgyMenuDisplay(secondView)?.digest);
+        expect.soft(second.matchesPrevious, kind + (hollow ? " hollow" : " blank")).toBe(true);
+      }
+    } finally { f.dispose(); }
+  });
+
+  it("binds a previously visible hollow chooser slot to its own prefix", async () => {
+    const f = agyProofFixture();
+    const prepare = async (rows: readonly string[], selected: number) => {
+      await f.write("\x1b[2J\x1b[H" + ["Question 1/2: Pick a separator", ...rows, "Enter to select · Esc to cancel"].join("\r\n") +
+        "\x1b[" + (2 + selected) + ";3H");
+      return prepareLiveScreenAnalysis(f.viewport());
+    };
+    try {
+      for (const [kind, labels, active] of [
+        ["numbered", ["1. English", "2. German"], "❯"],
+        ["checkbox", ["[ ] English", "[ ] German"], "❯"],
+        ["radio", ["( ) English", "( ) German"], "❯"],
+        ["flat", ["English", "German"], "●"],
+      ] as const) {
+        for (const [name, before, after, selected, matches] of [
+          ["shrinks", ["│ ❯ ", "│  ○ "], ["│ ○  ", "│ ❯ "], 0, false],
+          ["grows", ["│ ❯ ", "│ ○  "], ["│ ○ ", "│  ❯  "], 0, false],
+          ["reverse shrink", ["│ ○  ", "│ ❯ "], ["│ ❯ ", "│  ○ "], 1, false],
+          ["reverse grow", ["│ ○ ", "│  ❯  "], ["│ ❯ ", "│ ○  "], 1, false],
+          ["uneven stable", ["│ ❯  ", "│  ○ "], ["│ ○ ", "│  ❯  "], 0, true],
+          ["uneven stable reverse", ["│ ○ ", "│  ❯  "], ["│ ❯  ", "│  ○ "], 1, true],
+        ] as const) {
+          const render = (prefixes: readonly string[]) => prefixes.map((prefix, i) => prefix.replace("❯", active) + labels[i]);
+          const a = await prepare(render(before), selected);
+          const b = await prepare(render(after), 1 - selected);
+          expect(a.analysis.displayRoles?.kind).toBe(kind);
+          expect(b.analysis.displayRoles?.kind).toBe(kind);
+          const first = readAgyMenuDisplay(a)!;
+          const next = readAgyMenuDisplay(b, first)!;
+          expect(next.digest).toBe(readAgyMenuDisplay(b)?.digest);
+          expect(next.digest).not.toBe(first.digest);
+          expect.soft(next.matchesPrevious, kind + " " + name).toBe(matches);
+        }
+      }
+
+      const mixed = (prefixes: readonly string[]) => prefixes.map((prefix, i) => prefix + (i + 1) + ". Choice " + i);
+      const a = await prepare(mixed(["│ ❯ ", "│  ○ ", "│     ", "│  ○ "]), 0);
+      const b = await prepare(mixed(["│   ", "│  ❯  ", "│     ", "│  ○ "]), 1);
+      const c = await prepare(mixed(["│   ", "│  ○ ", "│   ❯  ", "│  ○ "]), 2);
+      const last = await prepare(mixed(["│   ", "│  ○ ", "│     ", "│  ❯  "]), 3);
+      const shifted = await prepare(mixed(["│ ○  ", "│ ❯ ", "│     ", "│  ○ "]), 1);
+      const first = readAgyMenuDisplay(a)!;
+      const next = readAgyMenuDisplay(b, first)!;
+      expect(next.digest).not.toBe(first.digest);
+      expect(next.matchesPrevious).toBe(true);
+      expect(readAgyMenuDisplay(last, first)?.matchesPrevious).toBe(true);
+      expect(readAgyMenuDisplay(c, next)?.matchesPrevious).toBe(true);
+      expect(readAgyMenuDisplay(shifted, first)?.digest).not.toBe(first.digest);
+      expect.soft(readAgyMenuDisplay(shifted, first)?.matchesPrevious, "mixed group shifted hollow").toBe(false);
+    } finally { f.dispose(); }
+  });
+
+  it("preserves modified hard rail content across chooser roles", async () => {
+    const f = agyProofFixture();
+    const title = "Question 1/2: Pick a separator", head = "│ " + title;
+    const footer = "Enter to select · Esc to cancel", divider = "━".repeat(43), junction = "├" + "─".repeat(42);
+    const opt = "│ ❯ 1. Alpha", next = (stroke: string) => stroke + "   2. Beta";
+    try {
+      for (const [name, build, same] of [
+        ["heading", (stroke: string) => ["│\u0338 " + title, opt, next(stroke), footer], false],
+        ["bridge", (stroke: string) => [head, "│\u0301 NOTE", divider, opt, next(stroke), footer], false],
+        ["inactive flat label", (stroke: string) => [head, stroke + "\u0338 Archive", "│ ❯ Browse", footer], false],
+        ["footer", (stroke: string) => [head, opt, next("│"), stroke + "\u0301 " + footer], false],
+        ["closer independent junction", (stroke: string) => [head, "│\u0338 NOTE", junction, opt, next(stroke), footer], true],
+        ["one-option modified heading", (stroke: string) => ["│\u0338 " + title, stroke + " ❯ English", footer], false],
+      ] as const) {
+        const display = async (stroke: string) => {
+          const lines = build(stroke);
+          await f.write("\x1b[2J\x1b[H" + lines.join("\r\n") + "\x1b[" + (lines.findIndex(row => row.includes("❯")) + 1) + ";5H");
+          const sample = f.viewport();
+          expect(classifyLiveBottomWidget("agy", sample)?.status, name).toBe("needs_input");
+          return readAgyMenuDisplay(prepareLiveScreenAnalysis(sample));
+        };
+        const before = await display("│");
+        const after = await display("┃");
+        expect(before, name).not.toBeNull();
+        expect(after, name).not.toBeNull();
+        expect.soft(before?.digest === after?.digest, name).toBe(same);
+      }
+    } finally { f.dispose(); }
+  });
+
+  it("uses physical chooser rails and independently owned navigation slots", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 18, cols: 70 });
+    const esc = "\x1b[";
+    const column = 42;
+    const footer = "Enter to select · Esc to cancel";
+    const header = "Select an option:";
+    const rail = "├" + "─".repeat(column - 1) + "┤";
+    const heavy = "━".repeat(column + 1);
+    const at = (row: number, x: number) => esc + (row + 1) + ";" + (x + 1) + "H";
+    const edge = (text: string, physical = true, glyph = "│") => physical
+      ? text + esc + (column + 1) + "G" + glyph : text.padEnd(column) + glyph;
+    type Scene = { lines: string[]; active: number };
+    const framed = (labels: string[], selected = 0, physical = true, glyph = "│", trailing = ""): Scene => ({
+      active: 2 + selected,
+      lines: [edge("│ " + header), rail, ...labels.map((v, i) =>
+        edge("│ " + (i === selected ? "❯" : " ".repeat(i)) + (i + 1) + ". " + v, physical, i === 1 ? glyph : "│") + trailing),
+      rail, footer],
+    });
+    const flat = (one: string, two: string, selected = 0): Scene => ({
+      active: 2 + selected, lines: [header, heavy, one, two, heavy, footer],
+    });
+    const cornerless = (glyph: string, broken: boolean): Scene => ({
+      active: 3, lines: [edge("│ " + header), edge(broken ? "  Status note" : "│ Status note"), heavy,
+        edge("│ ❯1. Alpha"), edge("│  2. Beta", true, glyph), heavy, footer],
+    });
+    const independentRight = (second: string): Scene => ({
+      active: 2, lines: [header, "─".repeat(column) + "┤", edge("❯ Alphé"), edge(second),
+        "─".repeat(column) + "╯", footer],
+    });
+    const paint = (scene: Scene) => new Promise<void>(resolve => term.write(esc + "2J" + esc + "H" +
+      scene.lines.map((line, i) => at(i, 0) + line).join("") + at(scene.active, 4), resolve));
+    const prepare = async (scene: Scene) => {
+      await paint(scene);
+      return prepareLiveScreenAnalysis(captureXtermLiveBottomScreen(term));
+    };
+    try {
+      for (const [id, before, after, equal] of [
+        ["precomposed aligned", framed(["Alphé", "Bravé"]), framed(["Alphé", "Bravé"], 1), true],
+        ["wide aligned", framed(["Al界", "Br界"]), framed(["Al界", "Br界"], 1), true],
+        ["decomposed aligned", framed(["Ale\u0301", "Bre\u0301"]), framed(["Ale\u0301", "Bre\u0301"], 1), true],
+        ["wide inner literal stroke", framed(["Al界", "Br界│"]), framed(["Al界", "Br界┃"], 1), false],
+        ["wide ragged stroke", framed(["Al界", "Br界"], 0, false), framed(["Al界", "Br界"], 0, false, "┃"), false],
+        ["decomposed ragged stroke", framed(["Ale\u0301", "Bre\u0301"], 0, false), framed(["Ale\u0301", "Bre\u0301"], 0, false, "┃"), false],
+        ["mixed literal circle deletion", flat("● Horizontal", "  │ ○ Symbolic"), flat("● Horizontal", "  │   Symbolic"), false],
+        ["mixed literal circle navigation", flat("● Horizontal", "  │ ○ Symbolic"), flat("  Horizontal", "● │ ○ Symbolic", 1), true],
+        ["outer flat control before literal bar", flat("● │ First", "○ │ Second"), flat("○ │ First", "● │ Second", 1), true],
+        ["unproved common rail controls", flat("│ ● Horizontal", "│ ○ Symbolic"), flat("│ ○ Horizontal", "│ ● Symbolic", 1), true],
+        ["unequal gaps in common rail controls", flat("│ ● Horizontal", "│  ○ Symbolic"), flat("│ ○ Horizontal", "│  ● Symbolic", 1), true],
+        ["common rail literal stroke", flat("│ ● Horizontal", "│  ○ Symbolic │"), flat("│ ● Horizontal", "│  ○ Symbolic ┃"), false],
+        ["disconnected cornerless rail", cornerless("│", true), cornerless("┃", true), false],
+        ["connected cornerless rail", cornerless("│", false), cornerless("┃", false), true],
+        ["independent right rail", independentRight("  Bravé"), independentRight("  BRAVÉ"), true],
+        ["written trailing blanks", framed(["Alphé", "Bravé"], 0, true, "│", " \u00a0"),
+          framed(["Alphé", "Bravé"], 1, true, "│", " \u00a0"), true],
+      ] as const) {
+        const firstView = await prepare(before);
+        const secondView = await prepare(after);
+        const first = readAgyMenuDisplay(firstView);
+        const second = first && readAgyMenuDisplay(secondView, first);
+        expect(first, id).not.toBeNull();
+        expect(second, id).not.toBeNull();
+        expect(secondView.analysis.displayRoles?.kind, id).toBe(firstView.analysis.displayRoles?.kind);
+        expect.soft(first?.digest === second?.digest, id).toBe(equal);
+      }
+
+      const scene = framed(["Al界", "Br界"]);
+      await paint(scene);
+      const current = captureXtermLiveBottomScreen(term);
+      const liveDigest = readAgyMenuDisplay(prepareLiveScreenAnalysis(current))?.digest;
+      const footerRow = scene.lines.length - 1;
+      await new Promise<void>(resolve => term.write(at(footerRow, 0) + footer.padEnd(term.cols), resolve));
+      const pendingWrap = captureXtermLiveBottomScreen(term);
+      expect(pendingWrap.cursorX).toBe(term.cols);
+      expect(pendingWrap.lines).toEqual(current.lines);
+      expect.soft(readAgyMenuDisplay(prepareLiveScreenAnalysis(pendingWrap))?.digest, "pending-wrap footer caret").toBe(liveDigest);
+      await paint(scene);
+      const active = term.buffer.active;
+      const counts = { lines: 0, cells: 0 };
+      let uncertainty: "none" | "missing" | "concealed" | "invalid width" | "unknown wrap" = "none";
+      const monitored: XtermTerminalLike = {
+        rows: term.rows, cols: term.cols,
+        buffer: { active: {
+          type: active.type, viewportY: active.viewportY, baseY: active.baseY, length: active.length,
+          cursorY: active.cursorY, cursorX: active.cursorX,
+          getNullCell: () => active.getNullCell(),
+          getLine(y) {
+            counts.lines += 1;
+            const line = active.getLine(y);
+            if (!line) return undefined;
+            return {
+              length: line.length,
+              isWrapped: y === 3 && uncertainty === "unknown wrap" ? undefined : line.isWrapped,
+              getCell(x) {
+                counts.cells += 1;
+                const cell = line.getCell(x);
+                if (!cell || uncertainCell(y, x, uncertainty, "missing")) return undefined;
+                if (uncertainCell(y, x, uncertainty, "concealed")) {
+                  return { getChars: () => cell.getChars(), getWidth: () => cell.getWidth(), isInvisible: () => 1 };
+                }
+                if (uncertainCell(y, x, uncertainty, "invalid width")) {
+                  return { getChars: () => cell.getChars(), getWidth: () => 3, isInvisible: () => 0 };
+                }
+                return cell;
+              },
+            };
+          },
+        } },
+      };
+      function uncertainCell(y: number, x: number, mode: string, expected: string) {
+        return y === 3 && x === term.cols - 1 && mode === expected;
+      }
+      const fresh = captureXtermLiveBottomScreen(monitored);
+      expect(fresh).toEqual(captureXtermLiveBottomScreen(term));
+      expect(counts).toEqual({ lines: term.rows, cells: term.rows * term.cols });
+      const prepared = prepareLiveScreenAnalysis(fresh);
+      const digest = readAgyMenuDisplay(prepared)?.digest;
+      expect(digest).toBeDefined();
+      const unverified = readAgyMenuDisplay(prepareLiveScreenAnalysis({ ...fresh }))?.digest;
+      expect(unverified).toBeDefined();
+      expect.soft(unverified).not.toBe(digest);
+      const optionRaw = 3;
+      const raw = fresh.lines[optionRaw]!;
+      fresh.lines[optionRaw] = raw.slice(0, -1) + "┃";
+      const edited = prepareLiveScreenAnalysis(fresh);
+      expect.soft(readAgyMenuDisplay(edited)?.digest).toBe(readAgyMenuDisplay(prepareLiveScreenAnalysis({ ...fresh }))?.digest);
+      fresh.lines[optionRaw] = raw;
+      const modifiedProjection = { ...prepared, logicalEntries: prepared.logicalEntries.map(row =>
+        row.startRawIdx === optionRaw ? { ...row, text: row.text.slice(0, -1) + "┃" } : row) };
+      expect.soft(readAgyMenuDisplay(modifiedProjection)?.digest).not.toBe(digest);
+      fresh.wrappedLines![optionRaw + 1] = true;
+      expect.soft(readAgyMenuDisplay(prepared)?.digest).toBe(unverified);
+      fresh.wrappedLines![optionRaw + 1] = false;
+      fresh.baseY = 1;
+      expect.soft(readAgyMenuDisplay(prepareLiveScreenAnalysis(fresh))?.digest).toBe(unverified);
+      fresh.baseY = 0;
+      for (const mode of ["missing", "concealed", "invalid width", "unknown wrap"] as const) {
+        uncertainty = mode;
+        const capture = captureXtermLiveBottomScreen(monitored);
+        expect(capture.lines, mode).toEqual(fresh.lines);
+        expect.soft(readAgyMenuDisplay(prepareLiveScreenAnalysis(capture))?.digest, mode).toBe(unverified);
+      }
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it.each(["response", "new prompt", "interrupt"] as const)("bounds chooser redraw suppression after %s", async action => {
+    for (const changed of [false, true]) {
+      let clock = 10_000;
+      const f = await retiringAgyChooser("agy", 2, () => clock);
+      try {
+        if (action === "interrupt") f.tracker.onInterrupt();
+        else f.tracker.onRealSubmit("keyboard", { isWaitResponse: action === "response" });
+        clock += 100;
+        const stale = f.inspect();
+        expect.soft(stale.actionableNotification, "stale frame").toBeNull();
+        expect.soft(stale.snapshot.status).toBe(action === "interrupt" ? "needs_input" : "working");
+        if (action === "interrupt") {
+          expect(stale.snapshot.waitFingerprint).toBe(classifyLiveBottomWidget("agy", f.viewport())?.fingerprint);
+        }
+        if (changed) await f.paint('Select "9 s" timeout:');
+        else clock += 350;
+        const fresh = f.inspect();
+        expect.soft(fresh.actionableNotification?.occurrenceId).toBe(f.first.snapshot.occurrenceId + 1);
+        expect.soft(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each([
+    ["interrupt", "interrupt", "unchanged", 200],
+    ["response", "interrupt", "unchanged", 200],
+    ["interrupt", "response", "unchanged", 200],
+    ["response", "response", "unchanged", 200],
+    ["interrupt", "interrupt", "changed", 200],
+    ["interrupt", "interrupt", "unobserved", 200],
+    ["interrupt", "new prompt", "unchanged", 200],
+    ["interrupt", "interrupt", "unchanged", 460],
+  ] as const)("keeps the first chooser deadline for %s then %s on a %s display at %i ms", async (first, second, display, offset) => {
+    let clock = 10_000;
+    const f = await retiringAgyChooser("gemini", 2, () => clock);
+    try {
+      const input = (action: "interrupt" | "response" | "new prompt") => action === "interrupt"
+        ? f.tracker.onInterrupt() : f.tracker.onRealSubmit("keyboard", { isWaitResponse: action === "response" });
+      input(first);
+      clock += 50;
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (display === "unobserved") {
+        await f.write("\x1b[2J\x1b[HNo chooser.");
+        expect(f.inspect().actionableNotification).toBeNull();
+      }
+      clock = 10_000 + offset;
+      input(second);
+      if (display === "changed") await f.paint('Select "9 s" timeout:');
+      else if (display === "unobserved") await f.paint();
+      const expectedStatus = first === "interrupt" && second === "interrupt" ? "needs_input" : "working";
+      if (display === "unchanged" && second !== "new prompt" && offset < 450) {
+        const stale = f.inspect();
+        expect(stale.actionableNotification).toBeNull();
+        expect(stale.snapshot.status).toBe(expectedStatus);
+        clock = 10_450;
+      }
+      expect(f.inspect().actionableNotification?.occurrenceId).toBe(2);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each(["working", "null display", "resize", "clipping", "buffer round trip", "terminal", "slash", "role"] as const)(
+    "starts a new occurrence after chooser proof breaks on %s",
+    async boundary => {
+      const f = await retiringAgyChooser("gemini");
+      try {
+        expect.soft(f.inspect().actionableNotification).toBeNull();
+        if (boundary === "working") {
+          await f.redraw(["⣯ Generating..."], true);
+          expect(f.inspect().snapshot.status).toBe("working");
+        } else if (boundary === "null display") {
+          await f.write("\x1b[2J\x1b[HUnrelated text.");
+          expect(f.inspect().actionableNotification).toBeNull();
+        } else if (boundary === "resize") {
+          f.term.resize(79, 24);
+          f.term.resize(80, 24);
+        } else if (boundary === "clipping") {
+          await f.write("\x1b[24;1H" + "\r\n".repeat(10));
+          expect(f.viewport().baseY).toBe(10);
+        } else if (boundary === "terminal") {
+          const replacement = agyProofFixture();
+          try {
+            await replacement.write(f.viewport().lines.join("\r\n") + "\x1b[5;6H");
+            expect(f.tracker.onScreenSnapshot(replacement.viewport()).actionableNotification?.occurrenceId)
+              .toBe(f.first.snapshot.occurrenceId + 1);
+            expect(f.tracker.onScreenSnapshot(replacement.viewport()).actionableNotification).toBeNull();
+          } finally { replacement.dispose(); }
+          return;
+        } else if (boundary === "buffer round trip") await f.write("\x1b[?1049h\x1b[?1049l");
+        else if (boundary === "slash") f.tracker.onSlashCommand();
+        else f.tracker.onAgentChanged("agy");
+        await f.paint();
+        const fresh = f.inspect();
+        expect.soft(fresh.actionableNotification?.occurrenceId).toBe(f.first.snapshot.occurrenceId + 1);
+        expect.soft(f.inspect().actionableNotification).toBeNull();
+      } finally { f.dispose(); }
+    },
+  );
+
+  it("reacquires a chooser display only from a new session's retiring draft", async () => {
+    const f = await retiringAgyChooser("gemini");
+    try {
+      f.tracker.onSessionStart();
+      const scope = { ...f.scope, sessionId: "replacement", generation: 2 };
+      const fresh = await f.open(scope);
+      expect(fresh.actionableNotification?.occurrenceId).toBe(1);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.paint('Select "9 s" timeout:');
+      expect(f.inspect().actionableNotification?.occurrenceId).toBe(2);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
   });
 
   it("requires rendered approval widget rather than OSC alone, and corroborates subsequent matching OSC without duplicate alerts", () => {
@@ -3759,6 +4535,2688 @@ describe("createAgentTurnTracker end-to-end and partial provider hook flows", ()
     expect(wrappedProse.classified?.status).toBe("idle");
     expect(wrappedProse.classified?.completionEvidence).toBeUndefined();
   });
+
+  it("finishes consecutive Agy 1.5.23 turns only after the tool spinner clears and the reply renders", () => {
+    const rule = "─".repeat(80);
+    const ready = "? for shortcuts                                      auto · Gemini 4 Neon · xhigh";
+    const cancel = "esc to cancel                                       auto · Gemini 4 Neon · xhigh";
+    const rendered = (lines: string[], footer: string): LiveScreenSnapshot => ({
+      ...screen([...lines, rule, ">", rule, footer]),
+      cols: 80,
+      cursorY: lines.length + 1,
+      cursorX: 2,
+      baseY: 0,
+    });
+    const osc = parseOsc9Payload("Antigravity CLI is ready for input");
+    if (osc?.kind !== "notification") throw new Error("expected OSC 9 notification");
+    let clock = 5_000;
+    const tracker = createAgentTurnTracker({ now: () => clock });
+    tracker.onAgentChanged("agy");
+    expect(tracker.onOscNotification({ title: "", body: osc.body }).handledAsAgentEvent).toBe(false);
+    tracker.onScreenSnapshot(rendered([], ready));
+
+    const transcript: string[] = [];
+    for (const command of ['echo "hello world"', 'echo "goodbye world"']) {
+      tracker.onRealSubmit("keyboard");
+      const current = [
+        ...transcript,
+        `> Run the command ${command}. Do not edit any files.`,
+        "○ Thought for 7.2s (...)",
+        "  I'll run the requested command.",
+      ];
+      const running = [...current, `● Running (${command}) (ctrl+o to expand)`, "⣯  Running command..."];
+      clock += 450;
+      expect(tracker.onScreenSnapshot(rendered(running, cancel)).snapshot.status).toBe("working");
+      const toolOnly = [...current, `● Ran (${command}) (ctrl+o to expand)`];
+      const laterTool = [...toolOnly, "  Intermediate tool result.", '● Ran (echo verify) (ctrl+o to expand)'];
+      expect(classifyLiveBottomWidget("agy", rendered(laterTool, ready))?.completionEvidence).toBeUndefined();
+      expect(classifyLiveBottomWidget("agy", rendered([
+        ...toolOnly, "  Partial output.", "  Request cancelled",
+      ], ready))?.completionEvidence).toBeUndefined();
+      const hint = tracker.onOscNotification({ title: "", body: osc.body });
+      expect(hint.transition.snapshot.status).toBe("working");
+      expect(hint.transition.actionableNotification).toBeNull();
+      const noReply = tracker.onScreenSnapshot(rendered(toolOnly, ready));
+      expect(noReply.snapshot.status).toBe("working");
+      expect(noReply.actionableNotification).toBeNull();
+      for (const spinner of ["⣯  Running command...", "⠯  Running command..."]) {
+        const earlyReady = rendered([...toolOnly, "  The command ran successfully.", spinner], ready);
+        expect(classifyLiveBottomWidget("agy", earlyReady)?.status).toBe("working");
+        expect(tracker.onScreenSnapshot(earlyReady).actionableNotification).toBeNull();
+      }
+
+      transcript.splice(0, transcript.length, ...toolOnly, "  The command ran successfully.");
+      const final = rendered(transcript, ready);
+      const complete = tracker.onScreenSnapshot(final);
+      expect(complete.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(complete.actionableNotification?.kind).toBe("done");
+      expect(tracker.onOscNotification({ title: "", body: osc.body }).handledAsAgentEvent).toBe(true);
+      expect(tracker.onScreenSnapshot(final).actionableNotification).toBeNull();
+    }
+  });
+
+  it("completes a plain Agy reply after a tool turn without a new divider", () => {
+    const rule = "─".repeat(80);
+    const ready = "? for shortcuts                                      auto · Gemini 4 Neon · xhigh";
+    const cancel = "esc to cancel                                       auto · Gemini 4 Neon · xhigh";
+    const frame = (history: string[], footer = ready) => ({
+      ...screen([...history, rule, ">", rule, footer]),
+      cols: 80,
+      cursorY: history.length + 1,
+      cursorX: 2,
+    });
+    const tracker = createAgentTurnTracker({ now: () => 10_000 });
+    tracker.onAgentChanged("agy");
+    tracker.onScreenSnapshot(frame([]));
+    tracker.onRealSubmit("keyboard");
+    const toolPrompt = ["> Run echo hello.", "○ Thought for 1.0s (...)"];
+    tracker.onScreenSnapshot(frame([...toolPrompt, "● Running (echo hello) (ctrl+o to expand)", "⣯  Running command..."], cancel));
+    const previous = [...toolPrompt, "● Ran (echo hello) (ctrl+o to expand)", "  hello"];
+    expect(tracker.onScreenSnapshot(frame(previous)).actionableNotification?.kind).toBe("done");
+
+    tracker.onRealSubmit("keyboard");
+    const second = [...previous, "> Reply with hello without a tool."];
+    tracker.onScreenSnapshot(frame([...second, "⣯ Generating..."], cancel));
+    const stale = tracker.onScreenSnapshot(frame(second));
+    expect(stale.snapshot.status).toBe("working");
+    expect(stale.actionableNotification).toBeNull();
+    const done = tracker.onScreenSnapshot(frame([...second, "  hello"]));
+    expect(done.snapshot).toMatchObject({ status: "idle", turnActive: false, confirmedCompletion: true });
+    expect(done.actionableNotification?.kind).toBe("done");
+  });
+
+  it("completes clipped Agy tool and plain turns through trusted incremental scrolling", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 180 });
+    const tracker = createAgentTurnTracker({ now: () => 10_000 });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+    const rule = "─".repeat(70);
+    const ready = "? for shortcuts".padEnd(49) + "auto · Gemini 4 Carbon · high";
+    const cancel = "esc to cancel".padEnd(49) + "auto · Gemini 4 Carbon · high";
+    const frame = (rows: string[], footer: string) => [...rows, rule, ">", rule, footer].join("\r\n");
+    const prompt = "> Run echo test.";
+    const running = "● Running (echo test) (ctrl+o to expand)";
+    const ran = "● Ran (echo test) (ctrl+o to expand)";
+    const output = Array.from({ length: 28 }, (_, i) => `  Result line ${i + 1}.`);
+    try {
+      tracker.onAgentChanged("agy");
+      await write(frame([], ready));
+      inspect();
+      for (const redraw of ["line erase", "partial erase", "plain"]) {
+        const useTool = redraw !== "plain";
+        tracker.onRealSubmit("keyboard");
+        // The spinner and OSC text are intact 1.5.23 capture slices. The Carbon footer and expanded
+        // body are fixtures because the recorded response has truncation placeholders.
+        const spinner = "⣯  Standard Markdown rendering engines collapse unpunctuated newline-sepa... 21s";
+        await write("\x1b[3A\r\x1b[J" + frame([prompt, ...(useTool ? [running] : []), spinner], cancel));
+        expect(inspect().snapshot.status).toBe("working");
+        const replaceTool = redraw === "partial erase" ? "\x1b[J" : "\x1b[K";
+        const replaceSpinner = useTool ? `\x1b[5A\r${replaceTool}${ran}\r\n` : "\x1b[4A\r";
+        await write(replaceSpinner + "\x1b[J" + frame(output, cancel));
+        expect(inspect().snapshot.status).toBe("working");
+        const hint = tracker.onOscNotification({ title: "", body: "Antigravity CLI is ready for input" });
+        expect(hint.transition.actionableNotification).toBeNull();
+        await write("\r\x1b[K" + ready + "\x1b[2A\r\x1b[2C");
+        const visible = captureXtermLiveBottomScreen(term);
+        expect(visible.lines.some((line) => [prompt, ran, running].includes(line.trimEnd()))).toBe(false);
+        const done = tracker.onScreenSnapshot(visible);
+        expect(done.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true });
+        expect(done.actionableNotification?.kind).toBe("done");
+        expect(inspect().actionableNotification).toBeNull();
+        await write("\x1b[2B");
+      }
+    } finally {
+      tracker.dispose();
+      term.dispose();
+    }
+  });
+
+  it.each([false, true])("verifies the entire clipped wrapped Agy prompt, changed suffix %s", async (changed) => {
+    const f = agyProofFixture();
+    try {
+      await f.start(["> " + "x".repeat(78) + "Original prompt suffix"]);
+      expect(f.viewport().wrappedLines?.[1]).toBe(true);
+      if (changed) await f.write("\x1b[2;1H\x1b[KDifferent prompt suffix");
+      await f.write("\x1b[3;1H\x1b[J" + f.frame(Array.from({ length: 28 }, (_, i) => `  Result line ${i}`)));
+      expect(f.viewport().baseY).toBeGreaterThan(1);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(!changed);
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "same echo", true],
+    ["gemini", "foreign echo", false],
+    ["agy", "absent echo", false],
+    ["gemini", "no Working", false],
+  ] as const)("requires %s identity acquired around a split Working frame: %s", async (agent, scenario, done) => {
+    const f = agyProofFixture();
+    const prompt = "> Explain the current result.";
+    try {
+      await f.ready(agent);
+      if (scenario !== "no Working") {
+        await f.write("\x1b[2J\x1b[H" + (scenario === "absent echo" ? "" : prompt + "\r\n") + "⣯ Generating...");
+        expect(f.inspect().snapshot.status).toBe("working");
+      }
+      await f.redraw([done || scenario === "no Working" ? prompt : "> Earlier unrelated prompt.", "  Here is the answer."]);
+      const observed = f.inspect();
+      expect(observed.snapshot.confirmedCompletion).toBe(done);
+      expect(observed.actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["different", true],
+    ["identical", true],
+    ["stale", false],
+  ] as const)("binds the echo replacing the next composer top after interruption: %s", async (scenario, done) => {
+    const f = agyProofFixture();
+    const prior = "> Prompt from the interrupted turn.";
+    const current = scenario === "identical" ? prior : "> New submitted prompt.";
+    try {
+      await f.start([prior]);
+      f.tracker.onInterrupt();
+      await f.redraw([prior]);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      f.tracker.onRealSubmit("keyboard");
+      await f.write("\x1b[2;1H\x1b[J" + f.frame(["⣯ Generating..."], true));
+      expect(f.inspect().snapshot.status).toBe("working");
+      await f.write("\x1b[2;1H\x1b[J" + f.frame(done ? [current, "  A new answer."] : ["  Stale answer redraw."]));
+      const observed = f.inspect();
+      expect(observed.snapshot.confirmedCompletion).toBe(done);
+      expect(observed.actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    { words: 320, burst: 0, scrollEvents: true, done: true },
+    { words: 320, burst: 0, scrollEvents: true, mutate: true, done: false },
+    { words: 1, burst: 24, scrollEvents: false, done: true },
+    { words: 1, burst: 100, scrollEvents: true, done: true },
+    { words: 1, burst: 100, scrollEvents: false, done: false },
+    { words: 1100, burst: 0, scrollEvents: true, done: false },
+  ])("acquires a clipped first echo, wrapped words $words, burst $burst, scroll $scrollEvents, changed $mutate", async (test) => {
+    const f = agyProofFixture(24, 220, test.scrollEvents);
+    try {
+      await f.ready();
+      const prompt = "> " + "word ".repeat(test.words);
+      const output = Array.from({ length: test.burst }, (_, i) => `  Output row ${i}.`);
+      // Replace the originally observed top rule with the first physical row of the submitted echo.
+      await f.write("\x1b[H\x1b[J" + f.frame([prompt, ...output, "⣯ Generating..."], true));
+      const working = f.viewport();
+      expect(working.baseY).toBeGreaterThan(0);
+      expect(working.lines.some((line) => line.startsWith("> word"))).toBe(false);
+      expect(f.inspect().snapshot.status).toBe("working");
+      if (test.mutate) {
+        // The clipped wrapped prefix stays byte-identical while its last visible row changes.
+        await f.write(`\x1b[${20 - working.baseY!};1H\x1b[Kaltered suffix\x1b[${working.cursorY + 1};1H`);
+      }
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  The current answer."]));
+      const observed = f.inspect();
+      expect(observed.snapshot.confirmedCompletion).toBe(test.done);
+      expect(observed.actionableNotification?.kind === "done").toBe(test.done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    { fence: "```", clipped: true, after: "answer", done: true },
+    { fence: "~~~", clipped: false, after: "answer", done: true },
+    { fence: "~~~", clipped: true, after: "answer", done: true },
+    { fence: "```", clipped: true, after: "running tool", done: false },
+    { fence: "~~~", clipped: true, after: "foreign echo", done: false },
+  ])("uses the current turn's $fence fence in a clipped=$clipped viewport before $after", async (test) => {
+    const f = agyProofFixture();
+    const prompt = "> Explain a shell transcript.";
+    try {
+      await f.start([prompt]);
+      const codeBody = test.clipped ? Array.from({ length: 28 }, (_, i) => `  code row ${i}`) : [];
+      const following = test.after === "running tool" ? "● Running (echo real) (ctrl+o to expand)"
+        : test.after === "foreign echo" ? "> A genuinely different submitted prompt." : "";
+      await f.write("\x1b[2;1H\x1b[J" + f.frame([
+        `  ${test.fence}text`, ...codeBody,
+        "> A quoted prompt in the example.", "● Running (quoted output) (ctrl+o to expand)",
+        `  ${test.fence}`, following, "  The explanation is finished.",
+      ]));
+      expect(Boolean(f.viewport().baseY)).toBe(test.clipped);
+      const observed = f.inspect();
+      expect(observed.snapshot.confirmedCompletion).toBe(test.done);
+      expect(observed.actionableNotification?.kind === "done").toBe(test.done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("uses the next composer boundary below a prior turn's orphaned closing fence", async () => {
+    const f = agyProofFixture();
+    const prior = "> Show a shell example.";
+    try {
+      await f.start([prior]);
+      await f.redraw([
+        prior, "  ```sh", ...Array.from({ length: 14 }, (_, i) => `  echo ${i}`),
+        "  ```", "  The shell example is complete.",
+      ]);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      f.tracker.onRealSubmit("keyboard");
+      await f.write("\x1b[3F\x1b[J" + f.frame(["> Show a TypeScript example.", "⣯ Generating..."], true));
+      expect(f.inspect().snapshot.status).toBe("working");
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  Here is the snippet.", "  ```ts", "  const x = 1;", "  ```"]));
+      expect(f.viewport().baseY).toBeGreaterThan(1);
+      expect(f.viewport().lines.includes("  ```sh")).toBe(false);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([false, true])("uses a typed composer after cancellation only when the echo actually replaces it: %s", async (submitted) => {
+    const f = agyProofFixture();
+    const draft = "> Repeat the task.";
+    try {
+      await f.start([draft]);
+      f.tracker.onInterrupt();
+      const ready = f.frame([draft, "Request cancelled."]).replace("\r\n>\r\n", `\r\n${draft}\r\n`);
+      await f.write("\x1b[2J\x1b[H" + ready);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      f.tracker.onRealSubmit("keyboard");
+      if (submitted) {
+        await f.write("\x1b[3;1H\x1b[J" + f.frame([draft, "⣯ Generating..."], true));
+        expect(f.inspect().snapshot.status).toBe("working");
+        await f.write("\x1b[4F\x1b[J" + f.frame(["  Current answer."]));
+      } else {
+        await f.write("\x1b[6;1H\x1b[Kesc to cancel");
+        expect(f.inspect().snapshot.status).toBe("working");
+        await f.write("\x1b[6;1H\x1b[K? for shortcuts");
+      }
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(submitted);
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["un-erased", true],
+    ["viewport erase", true],
+    ["scrollback erase", false],
+    ["partial erase", false],
+    ["foreign after viewport erase", false],
+  ] as const)("validates an ACK-first Agy launch with %s", async (kind, done) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "session-a", generation: 1, roleIncarnation: 4 };
+    const old = "> Echo test.";
+    try {
+      await f.write([old, "  Earlier answer.", "PS C:\\repo> "].join("\r\n"));
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "launch", literalPrompt: "Echo test." });
+      expect(token).not.toBeNull();
+      f.tracker.onAgentChanged("agy", { hasInitialPromptArg: true, agySubmission: { ...context, roleIncarnation: 5, token } });
+      const body = [kind.startsWith("foreign") ? "> Other task." : old, "⣯ Generating..."];
+      if (kind === "un-erased") {
+        await f.write("\r\n" + f.frame(body, true));
+      } else if (kind === "scrollback erase" || kind === "partial erase") {
+        const erase = kind === "scrollback erase" ? "\x1b[3J" : "\x1b[J";
+        await f.write("\x1b[H" + erase + f.frame(body, true));
+      } else {
+        await f.redraw(body, true);
+      }
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (kind === "un-erased") await f.write("\x1b[5;1H\x1b[J" + f.frame(["  Current answer."]));
+      else await f.redraw([body[0]!, "  Current answer."]);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each(["working", "idle resize"])("stages fresh Ready for a new Agy submit while prior tracker state is %s", async (prior) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "session-a", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged("agy", { hasInitialPromptArg: prior === "working" });
+      await f.redraw(["> Earlier task.", "  An older answer."]);
+      const stale = f.inspect();
+      expect(stale.actionableNotification).toBeNull();
+      if (prior === "idle resize") f.term.resize(79, 24);
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[3;1H\x1b[J" + f.frame(["> New task.", "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4;1H\x1b[J" + f.frame(["  A new answer."]));
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+    } finally { f.dispose(); }
+  });
+
+  it("caches a structurally Ready composer even when the previous turn cannot complete", async () => {
+    const f = agyProofFixture();
+    try {
+      f.tracker.onAgentChanged("agy", { hasInitialPromptArg: true });
+      await f.redraw(["> Earlier task.", "  An older answer."]);
+      expect(f.inspect().snapshot.status).toBe("working");
+      f.tracker.onRealSubmit("keyboard");
+      await f.write("\x1b[3;1H\x1b[J" + f.frame(["> New task.", "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4;1H\x1b[J" + f.frame(["  A new answer."]));
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+    } finally { f.dispose(); }
+  });
+
+  it("keeps an acknowledged Agy slash origin through bare Ready until real Working appears", async () => {
+    const f = agyProofFixture();
+    const context = { sessionId: "session-a", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.redraw([]);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "slash" });
+      expect(token).not.toBeNull();
+      f.tracker.onSlashCommand({ ...context, token });
+      expect(f.inspect().snapshot.status).toBe("idle");
+      await f.redraw(["> /compact", "⣯ Compacting..."], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      await f.redraw(["> /compact", "  The context is compacted."]);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+    } finally { f.dispose(); }
+  });
+
+  it.each(["moved", "unmoved", "clipped without frame"])("correlates an acknowledged same-row typed echo only with a %s composer", async (geometry) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "session-a", generation: 1, roleIncarnation: 0 };
+    const prompt = "> Same typed question.";
+    try {
+      f.tracker.onAgentChanged("agy");
+      const typed = "\x1b[2J\x1b[H" + f.frame([]).replace("\r\n>\r\n", `\r\n${prompt}\r\n`);
+      await f.write(typed);
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      if (geometry === "moved") {
+        await f.write("\x1b[1;1H\x1b[J\r\n" + f.frame([prompt, "⣯ Generating..."], true));
+        f.inspect();
+        await f.write("\x1b[3;1H\x1b[J" + f.frame(["  The answer is complete."]));
+      } else if (geometry === "unmoved") {
+        await f.write("\x1b[4;1H\x1b[Kesc to cancel");
+        f.inspect();
+        await f.write(typed);
+      } else {
+        const lines = Array.from({ length: 28 }, (_, i) => `  Output row ${i}.`);
+        await f.write("\x1b[3;1H\x1b[J" + ["⣯ Generating...", ...lines].join("\r\n"));
+        expect(f.viewport().baseY).toBeGreaterThan(1);
+        f.inspect();
+        await f.redraw(["  An output line only."]);
+      }
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(geometry === "moved");
+    } finally { f.dispose(); }
+  });
+
+  it.each(["no write attempt", "local slash", "interrupted stage"])("does not confirm unsolicited work after %s", async (scenario) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "session-a", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.redraw([]);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      if (scenario !== "no write attempt") {
+        const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, {
+          kind: scenario === "local slash" ? "slash" : "prompt",
+        });
+        expect(token).not.toBeNull();
+        if (scenario === "local slash") {
+          f.tracker.onSlashCommand({ ...context, token });
+          await f.redraw(["  Use /help to display shortcuts."]);
+          expect(f.inspect().snapshot.status).toBe("idle");
+        } else {
+          f.tracker.onInterrupt();
+          expect(f.tracker.hasStagedAgySubmission()).toBe(false);
+        }
+      }
+      if (scenario !== "local slash") {
+        await f.redraw(["> A displaced prompt.", "⣯ Generating..."], true);
+        expect(f.inspect().actionableNotification).toBeNull();
+        await f.redraw(["> A displaced prompt.", "  An unrelated answer."]);
+      }
+      expect(f.inspect().actionableNotification).toBeNull();
+      expect(f.tracker.snapshot().confirmedCompletion).toBe(false);
+    } finally { f.dispose(); }
+  });
+
+  it.each([true, false])("bounds an exact-width clipped echo at the real wrapped composer rule, activity=%s", async (activity) => {
+    const f = agyProofFixture();
+    try {
+      await f.ready();
+      const prompt = "> " + "x".repeat(22 * 80 - 2);
+      await f.write("\x1b[H\x1b[J" + prompt + f.frame([], true));
+      const working = f.viewport();
+      expect(working.baseY).toBeGreaterThan(0);
+      expect(working.wrappedLines?.[22 - working.baseY!]).toBe(true);
+      expect(observeAgyTurnRows(prepareLiveScreenAnalysis(working)).frameTop).toBe(22 - working.baseY!);
+      expect(f.inspect().snapshot.status).toBe("working");
+      const replaceBelowEcho = (rows: string[], working: boolean) =>
+        f.write(`\x1b[${23 - f.term.buffer.active.baseY};1H\x1b[J` + f.frame(rows, working));
+      if (activity) {
+        await replaceBelowEcho(["⣯ Generating..."], true);
+        expect(f.inspect().snapshot.status).toBe("working");
+      }
+      await replaceBelowEcho(["  Here is the full answer."], false);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(activity);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", false, "before Work"],
+    ["agy", true, "after Work"],
+    ["agy", true, "after Ready"],
+    ["gemini", false, "after Work"],
+    ["gemini", true, "before Work"],
+    ["gemini", true, "after Ready"],
+  ] as const)("tracks %s across saturated scroll, clipped %s, ACK %s", async (agent, clipped, ack) => {
+    const f = agyProofFixture(24, 64);
+    const context = { sessionId: "ring-test", generation: 1, roleIncarnation: 0 };
+    const prompt = "> Inspect the current result.";
+    const running = "● Running (echo real) (ctrl+o to expand)";
+    const ran = "● Ran (echo real) (ctrl+o to expand)";
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw(Array.from({ length: 110 }, (_, i) => `Finished unrelated line ${i}.`));
+      expect(f.viewport().baseY).toBe(64);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      const submit = () => f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      if (ack === "before Work") submit();
+      await f.write("\x1b[3F\x1b[J" + f.frame([prompt, running, "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (ack === "after Work") submit();
+      const answer = clipped
+        ? Array.from({ length: 38 }, (_, i) => `  The current answer line ${i}.`)
+        : ["  Here is the full answer."];
+      let scrolls = 0;
+      const onScroll = f.term.onScroll(() => { scrolls += 1; });
+      const rowReads = vi.spyOn(f.term.buffer.active, "getLine");
+      await f.write("\x1b[5F\x1b[K" + ran + "\r\n\x1b[J" + f.frame(answer));
+      if (clipped) expect(scrolls).toBeGreaterThan(0);
+      expect(rowReads.mock.calls.length).toBeLessThanOrEqual(2 * scrolls);
+      rowReads.mockRestore();
+      onScroll.dispose();
+      expect(f.viewport().baseY).toBe(64);
+      expect(f.viewport().lines.includes(prompt)).toBe(!clipped);
+      if (ack === "after Ready") {
+        expect(f.inspect().actionableNotification).toBeNull();
+        submit();
+      }
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it.each(["wrapped echo", "same-row typed draft"])("rebases a saturated %s during acquisition", async (kind) => {
+    const f = agyProofFixture(24, 64);
+    const context = { sessionId: "ring-test", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.redraw(Array.from({ length: 110 }, (_, i) => `Prior transcript ${i}.`));
+      expect(f.viewport().baseY).toBe(64);
+      const typed = kind === "same-row typed draft";
+      const prompt = typed ? "> A typed task." : "> " + "x".repeat(20 * 80 - 2);
+      if (typed) await f.write("\x1b[2F\x1b[K" + prompt + "\x1b[2B\r");
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[" + (typed ? "1" : "3") + "F\x1b[J" +
+        f.frame(typed ? ["⣯ Generating..."] : [prompt, "⣯ Generating..."], true));
+      if (!typed) expect(f.viewport().wrappedLines?.[0]).toBe(true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  Here is the full answer."]));
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+    } finally { f.dispose(); }
+  });
+
+  it.each(["L", "M", "S"])("does not mistake CSI %s and a user scroll for a normal trim", async (operation) => {
+    const f = agyProofFixture(24, 64);
+    const context = { sessionId: "ring-test", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.redraw(Array.from({ length: 110 }, (_, i) => `Prior transcript ${i}.`));
+      f.inspect();
+      const before = new Set(f.term.markers);
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      const origin = f.term.markers.find((marker) => !before.has(marker) && marker.line >= 64)!;
+      const oldOrigin = origin.line;
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[19;1H\x1b[" + operation);
+      expect(origin.line).toBe(oldOrigin + (operation === "L" ? 1 : -1));
+      const shiftedOrigin = origin.line;
+      f.term.scrollLines(-1);
+      expect(f.viewport().baseY).toBe(64);
+      await f.write(`\x1b[${shiftedOrigin - 64 + 1};1H\x1b[J` + f.frame(["> Repainted task.", "⣯ Generating..."], true));
+      f.inspect();
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  This stale reply cannot complete."]));
+      expect(f.inspect().actionableNotification).toBeNull();
+      expect(f.tracker.snapshot().status).toBe("working");
+    } finally { f.dispose(); }
+  });
+
+  it("fails closed when the owned echo is evicted and completes the next submit at capacity", async () => {
+    const f = agyProofFixture(24, 12);
+    const context = { sessionId: "ring-test", generation: 1, roleIncarnation: 0 };
+    const old = "> The first task.";
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.redraw([]);
+      f.inspect();
+      const first = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(first).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token: first } });
+      await f.write("\x1b[H\x1b[J" + f.frame([old, "⣯ Generating..."], true));
+      f.inspect();
+      const oldMarker = f.term.markers.find((marker) => marker.line === 0)!;
+      expect(oldMarker.isDisposed).toBe(false);
+      await f.write("\x1b[4F\x1b[J" + f.frame(Array.from({ length: 74 }, (_, i) => `  Large answer row ${i}.`)));
+      expect(f.viewport().baseY).toBe(12);
+      expect(oldMarker.isDisposed).toBe(true);
+      expect(f.inspect().snapshot.status).toBe("working");
+
+      const second = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(second).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token: second } });
+      await f.write("\x1b[3F\x1b[J" + f.frame(["> The next task.", "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  Here is the new answer."]));
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("uses a full closed-double-quoted punctuation literal in a verified Agy launch", async () => {
+    const f = agyProofFixture();
+    const literal = "Show #42 (one): [x] {y} <z> * ? ~ A & B | C; D ^ E.";
+    const command = `agy -i "${literal}"`;
+    const context = { sessionId: "literal-launch", generation: 1, roleIncarnation: 0 };
+    try {
+      await f.write("PS C:\\repo> " + command);
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, {
+        kind: "launch", literalPrompt: readAgyLaunchLiteral(command),
+      });
+      expect(token).not.toBeNull();
+      f.tracker.onAgentChanged("agy", {
+        hasInitialPromptArg: commandHasAgentPromptArg(command),
+        agySubmission: { ...context, roleIncarnation: 1, token },
+      });
+      await f.redraw([`> ${literal}`, "⣯ Generating..."], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.redraw([`> ${literal}`, "  Here is the current answer."]);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", 64, 0, "intact"], ["gemini", 65, 0, "intact"], ["agy", 80, 15, "intact"],
+    ["gemini", 80, 0, "lower text"], ["agy", 80, 0, "lower wrap"],
+  ] as const)("checks %s's complete pristine %s-row live suffix at %s with %s", async (agent, height, top, variant) => {
+    const f = agyProofFixture(height);
+    const context = { sessionId: "tall-ready", generation: 1, roleIncarnation: 0 };
+    const prompt = "> Run the current task.";
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.write(f.frame(Array.from({ length: top }, (_, i) => `Earlier row ${i}.`)));
+      f.inspect();
+      expect(f.viewport().baseY).toBe(0);
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      if (variant === "lower text") await f.write("\x1b[71;1HChanged below the composer.");
+      if (variant === "lower wrap") {
+        await f.write("\x1b[71;1H" + " ".repeat(81));
+        expect(f.viewport().wrappedLines?.[71]).toBe(true);
+      }
+      const reads = vi.spyOn(f.term.buffer.active, "getLine");
+      await f.redraw([prompt, "⣯ Generating..."], true);
+      expect(reads.mock.calls.every(([row]) => row >= 0 && row < height)).toBe(true);
+      reads.mockRestore();
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.redraw([prompt, "  The genuine answer."]);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(variant === "intact");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("keeps a literal launch from a pristine tall shell viewport", async () => {
+    const f = agyProofFixture(80);
+    const context = { sessionId: "tall-launch", generation: 1, roleIncarnation: 0 };
+    const literal = "Inspect the current fixture.";
+    try {
+      await f.write(`PS C:\\repo> agy -i "${literal}"`);
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "launch", literalPrompt: literal });
+      expect(token).not.toBeNull();
+      f.tracker.onAgentChanged("agy", { hasInitialPromptArg: true, agySubmission: { ...context, roleIncarnation: 1, token } });
+      await f.redraw([`> ${literal}`, "⣯ Generating..."], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.redraw([`> ${literal}`, "  The genuine answer."]);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("keeps a proved clipped draft across a tall pristine erase", async () => {
+    const f = agyProofFixture(65);
+    const context = { sessionId: "tall-clipped-draft", generation: 1, roleIncarnation: 0 };
+    const rule = "─".repeat(70);
+    const lines = Array.from({ length: 63 }, (_, i) => `Draft row ${i}.`);
+    const draft = lines.join("\n");
+    const body = lines.map((line, i) => (i === 0 ? "> " : "  ") + line);
+    try {
+      f.tracker.onAgentChanged("gemini");
+      await f.write(f.frame(["Earlier reply A.", "Earlier reply B."]) + "\x1b[2A\r\x1b[1C");
+      f.inspect();
+      f.tracker.syncAcknowledgedDraft(draft, draft.length, context);
+      await f.write("\x1b[1A\r\x1b[J" + [rule, ...body, rule, "? for shortcuts"].join("\r\n") + "\x1b[2A\r\x1b[12C");
+      const viewport = f.viewport();
+      const base = viewport.baseY!;
+      expect(base).toBeGreaterThan(2);
+      const proof = f.tracker.readClippedAgyExpectedDraft(viewport, context, draft);
+      expect(proof).not.toBeNull();
+      const token = f.tracker.stageAgySubmission(viewport, "gemini", context, { kind: "prompt", clippedDraftProof: proof });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.redraw([...body, "⣯ Generating..."], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write(`\x1b[${base + body.length - f.viewport().baseY! + 1};1H\x1b[J` + f.frame(["  The genuine answer."]));
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "unchanged"], ["gemini", "unchanged"], ["agy", "changed"], ["gemini", "unavailable"],
+  ] as const)("checks the adjacent offscreen witness for %s at the top live row: %s", async (agent, witness) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "top-ready", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.write(Array.from({ length: 42 }, (_, i) => `Prior distinct row ${i}.`).join("\r\n"));
+      await f.write("\x1b[H\x1b[J" + f.frame([]));
+      const base = f.viewport().baseY!;
+      expect(base).toBeGreaterThan(0);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      const buffer = f.term.buffer.active;
+      const get = buffer.getLine.bind(buffer);
+      const lines = vi.spyOn(buffer, "getLine");
+      if (witness === "unavailable") lines.mockImplementation((row) => row === base - 1 ? undefined : get(row));
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token !== null).toBe(witness !== "unavailable");
+      if (witness === "changed") lines.mockImplementation((row) => get(row === base - 1 ? base - 2 : row));
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[3F\x1b[2K" + f.frame(["> Inspect the current task.", "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4F\x1b[2K" + f.frame(["  The real answer is complete."]));
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(witness === "unchanged");
+      lines.mockRestore();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "at cap", true, 29], ["gemini", "64 authored rows", true, 32],
+    ["agy", "evicted", false, 40], ["gemini", "resized", false, 31], ["gemini", "trimmed witness", false, 31],
+    ["agy", "foreign generation", false, 31], ["gemini", "foreign session", false, 31],
+    ["agy", "missing origin", false, 31], ["gemini", "changed origin", false, 31],
+    ["agy", "foreign draft", false, 31], ["gemini", "actual modal", false, 31],
+    ["agy", "extra read limit", false, 49],
+  ] as const)("stages %s clipped drafts only with the full bounded origin proof: %s", async (agent, proof, allowed, count) => {
+    const f = agyProofFixture(24, ["at cap", "evicted", "trimmed witness"].includes(proof) ? 10 : 220);
+    const context = { sessionId: "clipped-editor", generation: 1, roleIncarnation: 0 };
+    const rule = "─".repeat(70);
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.write(f.frame(["Earlier reply A.", "Earlier reply B."]) + "\x1b[2A\r\x1b[1C");
+      expect(f.inspect().snapshot.status).toBe("idle");
+      const earlier = f.term.markers.find((marker) => marker.line === 2)!;
+      expect(earlier).toBeDefined();
+      const wraps = proof === "64 authored rows" || proof === "extra read limit";
+      const lines = Array.from({ length: count }, (_, i) => wraps ? `Draft ${i}.`.padEnd(79, "x") : `Draft ${i}.`);
+      const draft = lines.join("\n");
+      f.tracker.syncAcknowledgedDraft(draft, draft.length, context);
+      await f.write("\x1b[1A\r\x1b[J" + [rule, ...lines.map((line, i) => (i ? "  " : "> ") + line), rule, "? for shortcuts"].join("\r\n") +
+        `\x1b[2A\r\x1b[${wraps ? 1 : lines[lines.length - 1]!.length + 2}C`);
+      expect(f.viewport().baseY!).toBeGreaterThan(2);
+      if (proof === "at cap" || proof === "trimmed witness") expect(f.viewport().baseY).toBe(10);
+      expect(earlier.isDisposed).toBe(proof === "evicted");
+      if (proof === "trimmed witness") expect(earlier.line).toBe(0);
+      if (proof === "missing origin") earlier.dispose();
+      if (proof === "resized") f.term.resize(85, 24);
+      if (proof === "foreign draft") await f.write("\r\x1b[2K  Different editable draft.\x1b[3C");
+      if (proof === "actual modal") {
+        await f.write("\r\x1b[JDo you want to run this command?\r\n❯ 1. Yes\r\n  2. No\r\nEnter to select · Esc to cancel");
+        expect(classifyLiveBottomWidget(agent, f.viewport())?.status).toBe("needs_approval");
+      }
+
+      const screen = f.viewport();
+      if (proof === "foreign draft" || proof === "actual modal") {
+        expect(earlier.isDisposed).toBe(false);
+        expect(f.tracker.readClippedAgyExpectedDraft(screen, context, draft)).toBeNull();
+      }
+      const buffer = f.term.buffer.active;
+      const get = buffer.getLine.bind(buffer);
+      const spy = vi.spyOn(buffer, "getLine").mockImplementation((row) => get(proof === "changed origin" && row === 2 ? 1 : row));
+      const token = f.tracker.stageAgySubmission(screen, agent, {
+        ...context,
+        sessionId: proof === "foreign session" ? "other-session" : context.sessionId,
+        generation: proof === "foreign generation" ? 2 : context.generation,
+      }, { kind: "prompt" });
+      const extraRows = new Set(spy.mock.calls.map(([row]) => row).filter((row) => row < screen.baseY!));
+      expect(extraRows.size).toBeLessThanOrEqual(65); // readXtermAnchorRow also checks the next row's wrap flag.
+      if (proof === "extra read limit") expect(extraRows.size).toBe(65);
+      expect(token !== null).toBe(allowed);
+      spy.mockRestore();
+    } finally { f.dispose(); }
+  });
+
+  it.each(["same dispatch", "different snapshot", "different role", "after output"] as const)(
+    "shares the clipped draft guard's reads with staging for %s",
+    async (handoff) => {
+      const f = agyProofFixture();
+      const context = { sessionId: "same-write", generation: 1, roleIncarnation: 4 };
+      const rule = "─".repeat(70);
+      try {
+        f.tracker.onAgentChanged("gemini");
+        await f.write(f.frame(["Earlier reply A.", "Earlier reply B."]) + "\x1b[2A\r\x1b[1C");
+        f.inspect();
+        const draft = Array.from({ length: 32 }, (_, i) => `Draft ${i}.`.padEnd(79, "x"));
+        const text = draft.join("\n");
+        f.tracker.syncAcknowledgedDraft(text, text.length, context);
+        await f.write("\x1b[1A\r\x1b[J" + [rule, ...draft.map((line, i) => (i ? "  " : "> ") + line), rule,
+          "? for shortcuts"].join("\r\n") + "\x1b[2A\r\x1b[1C");
+        const screen = f.viewport();
+        const markerCount = f.term.markers.length;
+        const spy = vi.spyOn(f.term.buffer.active, "getLine");
+        const proof = f.tracker.readClippedAgyExpectedDraft(screen, context, text);
+        expect(proof).not.toBeNull();
+        const offscreenCalls = () => spy.mock.calls.filter(([row]) => row < screen.baseY!);
+        const guardReads = offscreenCalls().length;
+        expect(guardReads).toBeGreaterThan(64); // a separate pass would exceed 64 decoded rows
+        expect(new Set(offscreenCalls().map(([row]) => row)).size).toBeLessThanOrEqual(65);
+        if (handoff === "after output") await f.write("\x1b[K");
+        const token = f.tracker.stageAgySubmission(handoff === "different snapshot" ? f.viewport() : screen, "gemini", {
+          ...context, roleIncarnation: handoff === "different role" ? 5 : 4,
+        }, { kind: "prompt", clippedDraftProof: proof });
+        expect(offscreenCalls()).toHaveLength(guardReads);
+        expect(token !== null).toBe(handoff === "same dispatch");
+        f.tracker.cancelAgySubmission(token);
+        expect(f.tracker.hasStagedAgySubmission()).toBe(false);
+        expect(f.term.markers).toHaveLength(markerCount);
+        spy.mockRestore();
+      } finally { f.dispose(); }
+    },
+  );
+
+  it.each([
+    ["agy", "```", 3], ["gemini", "~~~", 3], ["agy", "~~~", 20], ["gemini", "```", 20],
+  ] as const)("recovers %s through the ordered %s fence below row %s after ED2", async (agent, fence, opener) => {
+    const f = agyProofFixture();
+    const prompt = "> Inspect the current task.";
+    try {
+      await f.ready(agent);
+      await f.redraw([prompt, "⣯ Generating..."], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      const body = [prompt, "● Running (verify) (ctrl+o to expand)",
+        ...Array.from({ length: 26 }, (_, i) => `  example ${i}`), prompt, "  This fenced reply is not complete."];
+      body[opener] = "  " + fence + "md";
+      await f.redraw(body);
+      const snapshot = f.viewport();
+      expect(snapshot.baseY).toBe(10);
+      expect(snapshot.lines.includes(prompt)).toBe(true);
+      expect(f.term.buffer.active.getLine(1)?.translateToString(true)).toContain("Running");
+      expect(f.tracker.onScreenSnapshot(snapshot).actionableNotification).toBeNull();
+      expect(f.tracker.snapshot().status).toBe("working");
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "matched", true], ["gemini", "no reply", false], ["agy", "wrong seam", false],
+    ["gemini", "reprinted Running", false], ["agy", "retained cancellation", false],
+    ["gemini", "foreign prompt", false], ["agy", "different tool prefix", false],
+  ] as const)("requires %s's original ownership before accepting a clipped ED2 echo: %s", async (agent, variant, done) => {
+    const f = agyProofFixture();
+    const prompt = "> Verify both tools.";
+    const first = "● Ran (first) (ctrl+o to expand)";
+    const second = "● Ran (second) (ctrl+o to expand)";
+    const answer = "  The real answer is complete.";
+    try {
+      await f.ready(agent);
+      await f.redraw([prompt, "● Running (first) (ctrl+o to expand)", second, "⣯ Generating..."], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      const retained = variant === "retained cancellation" ? ["  Request cancelled"]
+        : variant === "foreign prompt" ? ["> A different prompt."] : [];
+      await f.write("\x1b[2;1H\x1b[K" + first);
+      await f.write("\x1b[4;1H\x1b[J" + f.frame([
+        ...retained, ...Array.from({ length: 28 }, (_, i) => `  Verified output ${i}.`), answer,
+      ], true));
+      const base = f.viewport().baseY!;
+      expect(base).toBeGreaterThan(3);
+      expect(base).toBeLessThan(64);
+      expect(f.inspect().snapshot.status).toBe("working");
+      await f.redraw([
+        ...(variant === "wrong seam" ? ["unrelated row"] : []), prompt,
+        ...(variant === "different tool prefix" ? [second, first]
+          : variant === "reprinted Running" ? [first.replace("Ran", "Running"), second] : [first, second]),
+        ...(variant === "no reply" ? [] : [answer]),
+      ]);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each(["agy", "gemini"] as const)("observes %s's outgoing viewport before the ED2 in the same PTY batch", async (agent) => {
+    for (const variant of [
+      "control", "cancelled", "tool omitted", "tool accounted", "foreign prompt", "gap over budget",
+      "retained fence", "post-clear cancellation", "no full clear",
+    ]) {
+      const f = agyProofFixture();
+      const context = { sessionId: "same-batch-erase", generation: 1, roleIncarnation: 0 };
+      const prompt = "> Run both tools.";
+      const running = (name: string) => `● Running (echo ${name}) (ctrl+o to expand)`;
+      const ran = (name: string) => `● Ran (echo ${name}) (ctrl+o to expand)`;
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw([]);
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        await f.redraw([prompt, running("A"), running("B"), "⣯ Generating..."], true);
+        expect(f.inspect().actionableNotification).toBeNull();
+        const results = Array.from({ length: 112 }, (_, i) => variant === "retained fence" && i === 0
+          ? (agent === "agy" ? "  ```md" : "  ~~~md") : `  Result line ${i}`);
+        await f.write("\x1b[3;1H\x1b[J" + f.frame([ran("B"), ...results]));
+        expect(f.viewport().baseY).toBe(95);
+        expect(f.term.buffer.active.getLine(1)?.translateToString(true)).toBe(running("A"));
+        expect(f.inspect().actionableNotification).toBeNull();
+
+        const outgoing = variant === "cancelled" ? "  Request cancelled"
+          : variant === "foreign prompt" ? "> Another instruction."
+            : variant === "tool omitted" || variant === "tool accounted" ? running("C") : null;
+        if (variant === "gap over budget") {
+          await f.redraw(Array.from({ length: 85 }, (_, i) => `  Suffix repaint ${i}`));
+          expect(f.viewport().baseY! - 95).toBeGreaterThan(64);
+          expect(f.inspect().actionableNotification).toBeNull();
+        }
+        const base = f.term.buffer.active.baseY;
+        const reads = vi.spyOn(f.term.buffer.active, "getLine");
+        const clear = variant === "no full clear" ? "\x1b[H\x1b[J" : "\x1b[2J\x1b[H";
+        await f.write((outgoing === null ? "" : "\x1b[H\x1b[2K" + outgoing) + clear + f.frame([
+          prompt, ran("A"), ran("B"), ...(variant === "tool accounted" ? [ran("C")] : []),
+          ...(variant === "post-clear cancellation" ? ["  Request cancelled"] : []), "  Here is the genuine answer.",
+        ]));
+        const historicalReads = new Set(reads.mock.calls.map(([row]) => row).filter((row) => row < base));
+        expect(historicalReads.size, variant).toBeLessThanOrEqual(65);
+        if (variant !== "gap over budget") expect(historicalReads.size, variant).toBeLessThan(12);
+        reads.mockRestore();
+        expect(f.inspect().actionableNotification, variant).toBeNull();
+        f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+        const done = variant === "control" || variant === "tool accounted";
+        expect(f.inspect().actionableNotification?.kind === "done", variant).toBe(done);
+        expect(f.inspect().actionableNotification, variant).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it("does not read the viewport at ED2 without an owned Agy turn", async () => {
+    const f = agyProofFixture();
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.redraw([]);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      const reads = vi.spyOn(f.term.buffer.active, "getLine");
+      await f.write("\x1b[2J");
+      expect(reads).not.toHaveBeenCalled();
+      expect(f.term.markers).toHaveLength(0);
+      reads.mockRestore();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "plain"], ["gemini", "plain"],
+    ["agy", "quote"], ["gemini", "quote"],
+    ["agy", "wrapped quote"], ["gemini", "wrapped quote"],
+    ["agy", "wrapped authored rule"], ["gemini", "wrapped authored rule"],
+  ] as const)("keeps %s's actual clipped composer origin for %s", async (agent, tail) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "clipped-rails", generation: 1, roleIncarnation: 0 };
+    const rule = "─".repeat(70);
+    const lines = ["Heading.", ...Array.from({ length: 22 }, (_, i) => `Details ${i}.`),
+      tail === "plain" ? "Plain continuation." : "─".repeat(40),
+      tail === "wrapped quote" ? "> " + "q".repeat(76) : tail === "wrapped authored rule" ? "─".repeat(78)
+        : tail === "quote" ? "> quoted prompt line" : "End."];
+    const draft = lines.join("\n");
+    const rendered = lines.map((line, i) => (i === 0 ? "> " : "  ") + line);
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.write(f.frame(["Earlier reply A.", "Earlier reply B."]) + "\x1b[2A\r\x1b[1C");
+      f.inspect();
+      const marker = f.term.markers.find((candidate) => candidate.line === 2)!;
+      expect(marker).toBeDefined();
+      f.tracker.syncAcknowledgedDraft(draft, draft.length, context);
+      const editor = tail.startsWith("wrapped")
+        ? [...rendered.slice(0, -1), rendered[rendered.length - 1]! + "─".repeat(80)] : [...rendered, rule];
+      await f.write("\x1b[1A\r\x1b[J" + [rule, ...editor, "? for shortcuts"].join("\r\n") + "\x1b[2A\r\x1b[10C");
+      const viewport = f.viewport();
+      const prepared = prepareLiveScreenAnalysis(viewport, { acknowledgedDraftLines: lines, agyDraft: true });
+      expect(viewport.baseY).toBeGreaterThan(2);
+      expect(observeAgyTurnRows(prepared).readyTop).toBeNull();
+      expect(extractPreFooterAnchor(viewport, agent)).toEqual({ evidence: null, lastContentEntry: null });
+      f.inspect();
+      expect(marker.isDisposed).toBe(false);
+      const proof = f.tracker.readClippedAgyExpectedDraft(viewport, context, draft);
+      expect(proof).not.toBeNull();
+      expect(f.tracker.stageAgySubmission(viewport, agent, context, {
+        kind: "prompt", prepared, clippedDraftProof: proof,
+        pendingInput: { bytes: "extra\r", startingBody: { text: draft, caretOffset: draft.length } },
+      })).toBeNull();
+      const guarded = f.tracker.stageAgySubmission(viewport, agent, context, { kind: "prompt", prepared, clippedDraftProof: proof });
+      expect(guarded).not.toBeNull();
+      f.tracker.cancelAgySubmission(guarded);
+      expect(f.tracker.stageAgySubmission(viewport, agent, context, { kind: "prompt", prepared, clippedDraftProof: proof })).toBeNull();
+      const token = f.tracker.stageAgySubmission(viewport, agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      await f.write("\r\n\x1b[J" + f.frame(["⣯ Generating..."], true) + "\x1b[2A\r\x1b[2C");
+      f.inspect();
+      await f.write("\x1b[2A\r\x1b[J" + f.frame(["  This is the genuine answer."]));
+      expect(f.inspect().actionableNotification).toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("requires %s activity to be an unboxed work row", (agent) => {
+    const rule = "─".repeat(60);
+    const footer = [rule, ">", rule, "? for shortcuts"];
+    for (const genuine of ["⣯ Generating...", "⣯  Inspect the fixture... 8s"]) {
+      expect(classifyLiveBottomWidget(agent, screen(["> Run the fixture.", genuine, ...footer]))?.status).toBe("working");
+    }
+    for (const negative of ["│ ⣯ Generating...", "┃ ⣯ Generating...", "⣯ Generating... ┃", "  ⣯ Generating...",
+      "  │ ⣯  Inspect the fixture... 8s", "⣯  Inspect the fixture... 8s │", "  Unrelated outgoing reply."]) {
+      const widget = classifyLiveBottomWidget(agent, screen(["> Run the fixture.", negative, ...footer]));
+      expect(widget?.status).toBe("idle");
+      if (negative.includes("⣯")) expect(widget?.completionEvidence).toBeUndefined();
+    }
+    const fenced = classifyLiveBottomWidget(agent, screen(["> Run the fixture.", "  ~~~md", "⣯ Generating...", "  ~~~", ...footer]));
+    expect(fenced?.status).toBe("idle");
+    expect(fenced?.completionEvidence).toBeUndefined();
+  });
+
+  it.each(["agy", "gemini"] as const)("requires %s erase work evidence from the status row itself", async (agent) => {
+    for (const phase of ["unframed", "pre-echo", "framed echo"]) {
+      for (const row of ["⣯ Generating...", "⣯  Inspecting the file... 8s", "│ ⣯ Generating...", "┃ ⣯ Generating...",
+        "⣯ Generating... ┃", "  ⣯ Generating...", "Running 1 hook", "~~~md", "  Unrelated outgoing reply."]) {
+        const f = agyProofFixture();
+        const context = { sessionId: "work-row", generation: 1, roleIncarnation: 0 };
+        const previous = "> Earlier task.";
+        const prompt = "> Run the current task.";
+        try {
+          f.tracker.onAgentChanged(agent);
+          await f.redraw(phase === "pre-echo" ? [previous] : []);
+          f.inspect();
+          const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+          expect(token).not.toBeNull();
+          if (phase === "pre-echo") {
+            await f.redraw([previous, row], true);
+            expect(f.inspect().actionableNotification).toBeNull();
+            await f.redraw([previous, prompt, "⣯ Generating..."], true);
+            expect(f.inspect().actionableNotification).toBeNull();
+          } else if (phase === "framed echo") {
+            await f.redraw([prompt, row], true);
+            expect(f.inspect().actionableNotification).toBeNull();
+          } else {
+            await f.write("\x1b[2J\x1b[H" + prompt + "\r\n" + row);
+            expect(f.inspect().actionableNotification).toBeNull();
+          }
+          await f.redraw([...(phase === "pre-echo" ? [previous] : []), prompt, "  The genuine answer."]);
+          expect(f.inspect().actionableNotification).toBeNull();
+          f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+          expect(f.inspect().actionableNotification?.kind === "done", `${phase}: ${row}`).toBe(row.startsWith("⣯") && !row.endsWith("┃"));
+          expect(f.inspect().actionableNotification).toBeNull();
+        } finally { f.dispose(); }
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("counts %s's verified current Running tool with cancel chrome", async (agent) => {
+    const prompt = "> Run the current task.";
+    const tool = "● Running (echo test) (ctrl+o to expand)";
+    const ran = "● Ran (echo test) (ctrl+o to expand)";
+    const cases = [
+      { rows: [prompt, tool], done: true },
+      { rows: [prompt, ran], done: false },
+      { rows: [prompt, `│ ${tool}`], done: false },
+      { rows: [prompt, `  ${tool}`], done: false },
+      { rows: [prompt, "~~~", tool, "~~~"], done: false },
+      { rows: [prompt, "> A foreign prompt.", tool], done: false },
+      { rows: [prompt, tool, "  Request cancelled."], done: false },
+    ];
+    for (const { rows, done } of cases) {
+      for (const sampled of [true, false]) {
+        const f = agyProofFixture();
+        const context = { sessionId: "owned-running-tool", generation: 1, roleIncarnation: 0 };
+        try {
+          f.tracker.onAgentChanged(agent);
+          await f.redraw([]);
+          expect(f.inspect().snapshot.status).toBe("idle");
+          const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+          expect(token).not.toBeNull();
+          if (sampled) f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+          await f.redraw(rows, true);
+          if (sampled) expect(f.inspect().snapshot.status).toBe("working");
+          await f.redraw([prompt, ran, "  Here is the full answer."]);
+          if (!sampled) {
+            expect(f.inspect().actionableNotification).toBeNull();
+            f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+          }
+          expect(f.inspect().actionableNotification?.kind === "done", `${sampled}: ${rows.join(" | ")}`).toBe(done);
+          expect(f.inspect().actionableNotification).toBeNull();
+        } finally {
+          f.tracker.dispose();
+          expect(f.term.markers).toHaveLength(0);
+          f.term.dispose();
+        }
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's literal working text separate from a real ready answer", async (agent) => {
+    for (const literal of ["  Working (2s)", "  esc to interrupt", "  Running 1 hook", "┃ Running 1 hook", "  ● Ran (echo example) (ctrl+o to expand)"]) {
+      for (const answered of [false, true]) {
+        const f = agyProofFixture();
+        try {
+          const prompt = "> Run the current task.";
+          await f.ready(agent);
+          await f.redraw([prompt, "⣯ Generating...", "Running 1 hook"], true);
+          expect(f.inspect().actionableNotification).toBeNull();
+          await f.redraw([prompt, "⣯ Generating..."], true);
+          expect(f.inspect().snapshot.status).toBe("working");
+          await f.redraw([prompt, literal, ...(answered ? ["  The genuine answer."] : [])]);
+          expect(f.inspect().actionableNotification?.kind === "done", literal).toBe(answered);
+          expect(f.inspect().actionableNotification).toBeNull();
+        } finally { f.dispose(); }
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("classifies %s activity, preparation and provider errors above short and tall drafts", async (agent) => {
+    const f = agyProofFixture(30);
+    const rule = "─".repeat(70);
+    const prompt = "> Run the current task.";
+    const spinner = "⣯ Generating...";
+    const reply = "● The genuine assistant reply.";
+    const error = "■ Quota exceeded. Check your plan and billing details.";
+    const cases = [
+      { body: [prompt, spinner], cancelFooter: true, status: "working", prep: false, replyBeforePrep: false },
+      { body: [prompt, reply, "Running 1 hook"], cancelFooter: true, status: "working", prep: true, replyBeforePrep: true },
+      { body: [prompt, "~~~", reply, "~~~", "Running 1 hook"], cancelFooter: true, status: "working", prep: true, replyBeforePrep: false },
+      { body: ["> Earlier task.", spinner, prompt, "  The genuine answer."], cancelFooter: false, status: "idle", prep: false, replyBeforePrep: false },
+      { body: [prompt, spinner, ...Array(4).fill("  The current stream output.")], cancelFooter: false, status: "idle", prep: false, replyBeforePrep: false },
+      { body: [prompt, error], cancelFooter: false, status: "blocked", prep: false, replyBeforePrep: false },
+      { body: [prompt, "~~~", error, "~~~"], cancelFooter: false, status: "idle", prep: false, replyBeforePrep: false },
+      { body: [prompt, "  > " + error], cancelFooter: false, status: "idle", prep: false, replyBeforePrep: false },
+    ];
+    try {
+      for (const height of [3, 16]) {
+        const draft = Array.from({ length: height }, (_, i) => i === 1 ? error : `Next draft line ${i}.`);
+        const editor = draft.map((line, i) => (i === 0 ? "> " : "  ") + line);
+        for (const c of cases) {
+          const caret = `\x1b[${c.body.length + 1 + height};${editor[height - 1].length + 1}H`;
+          await f.write("\x1b[2J\x1b[H" + [...c.body, rule, ...editor, rule, c.cancelFooter ? "esc to cancel" : "? for shortcuts"].join("\r\n") + caret);
+          const viewport = f.viewport();
+          const prepared = prepareLiveScreenAnalysis(viewport, { acknowledgedDraftLines: draft, agyDraft: true });
+          const rows = observeAgyTurnRows(prepared);
+          expect(prepared.analysis.matchedAcknowledgedDraft).toBe(true);
+          expect(rows.frameTop).toBe(c.body.length);
+          const classified = classifyLiveBottomWidget(agent, viewport, prepared, { agyRows: rows });
+          expect(classified?.status, `${height}: ${c.body.join(" | ")}`).toBe(c.status);
+          expect(Boolean(classified?.isPreparationWork)).toBe(c.prep);
+          expect(Boolean(classified?.hasReplyBeforePrep)).toBe(c.replyBeforePrep);
+          if (c.cancelFooter && !c.prep) expect(classified?.isFooterOnlyWork).toBeUndefined();
+        }
+      }
+    } finally { f.dispose(); }
+  });
+
+  it.each(["agy", "gemini"] as const)("uses %s's acknowledged draft through pre-echo clears only while it is eligible", async (agent) => {
+    const ctx = { sessionId: "session-a", generation: 1 };
+    const prompt = "> Run the current task.";
+    const draft = Array.from({ length: 5 }, (_, i) => `${i + 1}. Draft item ${i + 1}.`);
+    const text = draft.join("\n");
+    for (const provenance of ["ACK before echo", "lost match", "unretained", "session end", "role change"]) {
+      const f = agyProofFixture();
+      const state = () => f.tracker.getAcknowledgedDraftState(ctx.sessionId, ctx.generation);
+      const editor = (rows: string[], working: boolean) => f.frame(rows, working).replace("\r\n>\r\n",
+        ["", `> ${draft[0]}`, ...draft.slice(1).map(line => `  ${line}`), ""].join("\r\n")) + `\x1b[${rows.length + 2};5H`;
+      try {
+        await f.ready(agent);
+        if (provenance === "ACK before echo") f.tracker.syncAcknowledgedDraft(text, text.length, ctx);
+        await f.redraw([prompt, "⣯ Generating..."], true);
+        if (provenance === "ACK before echo") {
+          expect(state()?.screenMatchLost).toBeUndefined();
+        } else {
+          f.inspect();
+          const acknowledged = provenance === "unretained" ? text + "x".repeat(4096) : text;
+          f.tracker.syncAcknowledgedDraft(acknowledged, acknowledged.length, ctx);
+          if (provenance === "lost match") {
+            f.inspect();
+            expect(state()?.screenMatchLost).toBe(true);
+          } else if (provenance === "unretained") {
+            expect(state()).toMatchObject({ lines: [""], unretained: expect.any(Object) });
+          } else {
+            if (provenance === "session end") f.tracker.onSessionEnd();
+            else f.tracker.onAgentChanged(agent === "agy" ? "gemini" : "agy");
+            expect(state()).toBeNull();
+          }
+        }
+        await f.write("\x1b[H\x1b[J" + editor([prompt, "⣯ Generating..."], true));
+        await f.write("\x1b[2J\x1b[H" + editor([prompt, "  The answer is complete."], false));
+        expect(f.inspect().actionableNotification?.kind === "done", provenance).toBe(provenance === "ACK before echo");
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's single-choice navigation footer outside Working geometry", async (agent) => {
+    const rail = "─".repeat(70);
+    const prompt = "> Run the current task.";
+    for (const footer of ["Enter to select · Esc to cancel", "esc to cancel · Enter to select"]) {
+      const f = agyProofFixture();
+      try {
+        await f.ready(agent);
+        await f.redraw([prompt, "⣯ Generating..."], true);
+        expect(f.inspect().snapshot.status).toBe("working");
+        await f.write("\x1b[2;1H\x1b[J" + ["⣯ Generating...", "Select a mode:", rail, "❯ Default", rail, footer].join("\r\n") + "\x1b[5;5H");
+        const viewport = f.viewport();
+        const prepared = prepareLiveScreenAnalysis(viewport);
+        expect(prepared.analysis.menu?.hasHeader).toBe(true);
+        expect(observeAgyTurnRows(prepared).frameTop).toBeNull();
+        expect(classifyLiveBottomWidget(agent, viewport, prepared)?.status).toBe("needs_input");
+        await f.redraw([prompt, "  The answer is complete."]);
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s activity only after a recognized menu", async (agent) => {
+    const f = agyProofFixture();
+    const reasoning = "⣯  Evaluating tradeoffs... 2s";
+    const menu = ["Run this command? npm test", "▶ 1. Allow once", "  2. Deny", "Enter to select · Esc to cancel"];
+    try {
+      for (const activity of ["⣯ Generating...", "Running 1 hook", reasoning]) {
+        await f.write("\x1b[2J\x1b[H" + ["> Run the current task.", activity, ...menu].join("\r\n"));
+        const viewport = f.viewport();
+        const prepared = prepareLiveScreenAnalysis(viewport);
+        expect(prepared.analysis.menu?.hasHeader).toBe(true);
+        expect(classifyLiveBottomWidget(agent, viewport, prepared)?.status, activity).toBe("needs_approval");
+      }
+      await f.write("\x1b[2J\x1b[H" + ["> Run the current task.", ...menu, reasoning].join("\r\n"));
+      const viewport = f.viewport();
+      const prepared = prepareLiveScreenAnalysis(viewport);
+      expect(prepared.analysis.menu?.hasHeader).toBe(true);
+      expect(classifyLiveBottomWidget(agent, viewport, prepared)?.status).toBe("working");
+    } finally { f.dispose(); }
+  });
+
+  it.each(["agy", "gemini"] as const)("retains %s's privately observed cancellation and ordered tool obligations", async (agent) => {
+    const prompt = "> Run the current task.";
+    const runningA = "● Running (echo A) (ctrl+o to expand)";
+    const ranA = "● Ran (echo A) (ctrl+o to expand)";
+    const ranB = "● Ran (echo B) (ctrl+o to expand)";
+    const cases = [
+      { observed: ["  Request cancelled"], latest: [], framed: false, staged: false, done: false },
+      { observed: ["  Request cancelled"], latest: [], framed: true, staged: true, done: false },
+      { observed: [runningA, "> A later invalid prompt."], latest: [], framed: true, staged: true, done: false },
+      { observed: [runningA, "~~~text"], latest: [ranA], framed: true, staged: false, done: true },
+      { observed: [ranA, ranB, "Running 1 hook"], latest: [ranB, ranA], framed: true, staged: false, done: false },
+      { observed: [runningA, ranA, "Running 1 hook"], latest: [ranA, ranA], framed: true, staged: true, done: true },
+    ];
+    for (const { observed, latest, framed, staged, done } of cases) {
+      const f = agyProofFixture();
+      const context = { sessionId: "private-observation", generation: 1, roleIncarnation: 0 };
+      const repaint = (rows: string[], working = false) => f.write("\x1b[H\x1b[J" + f.frame(rows, working));
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw([]);
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        const ack = () => f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+        if (!staged) ack();
+        if (framed) await repaint([prompt, ...observed], true);
+        else await f.write("\x1b[H\x1b[J" + [prompt, ...observed].join("\r\n"));
+        expect(f.inspect().actionableNotification).toBeNull();
+        await repaint([prompt, ...latest, "⣯ Generating..."], true);
+        expect(f.inspect().actionableNotification).toBeNull();
+        await repaint([prompt, ...latest, "  The genuine answer."]);
+        if (staged) {
+          expect(f.inspect().actionableNotification).toBeNull();
+          ack();
+        }
+        expect(f.inspect().actionableNotification?.kind === "done", observed.join(" | ")).toBe(done);
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("does not attribute %s cancellation-like editor text to the turn", async (agent) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "still-editing", generation: 1, roleIncarnation: 0 };
+    const text = "Inspect the example.\nRequest cancelled";
+    const echo = ["> Inspect the example.", "  Request cancelled"];
+    const rule = "─".repeat(70);
+    try {
+      f.tracker.onAgentChanged(agent);
+      f.tracker.syncAcknowledgedDraft(text, text.length, context);
+      await f.write([rule, ...echo, rule, "? for shortcuts"].join("\r\n") + "\x1b[3;20H");
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[4;1H\x1b[J\x1b[3;20H");
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[H\x1b[J" + f.frame([...echo, "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[H\x1b[J" + f.frame([...echo, "  The genuine answer."]));
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "active", "intact"], ["gemini", "late ACK", "intact"],
+    ["agy", "active", "mutation"], ["gemini", "late ACK", "mutation"],
+    ["agy", "active", "restore"], ["gemini", "late ACK", "restore"],
+    ["agy", "ACK before mutation", "restore"], ["gemini", "late ACK", "before ED2"],
+    ["agy", "failed ACK", "intact"], ["gemini", "stale ACK", "intact"],
+  ] as const)("keeps %s's skipped erase history live until binding, %s with %s", async (agent, timing, variant) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "replay-dependency", generation: 1, roleIncarnation: 0 };
+    const previous = ["> Earlier task.", "  Earlier answer."];
+    const prompt = "> Run the current task.";
+    const spinner = "⣯ Generating...";
+    const initial = () => f.redraw([...previous, spinner], true);
+    const replacePrefix = (rows: string[]) => "\x1b[1;1H" + rows.map((row) => "\x1b[2K" + row).join("\r\n");
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw(previous);
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      const ack = () => f.tracker.onRealSubmit("keyboard", {
+        agySubmission: { ...context, generation: timing === "stale ACK" ? 2 : 1, token },
+      });
+      if (timing === "active") ack();
+      await initial();
+      expect(f.inspect().actionableNotification).toBeNull();
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (timing === "ACK before mutation") ack();
+      if (variant !== "intact") {
+        const bad = replacePrefix(["> A foreign prompt.", "  Request cancelled"]);
+        if (variant === "before ED2") await f.write(bad + "\x1b[2J\x1b[H" + f.frame([...previous, spinner], true));
+        else await f.write(bad);
+        expect(f.inspect().actionableNotification).toBeNull();
+        if (variant === "restore") {
+          await f.write(replacePrefix(previous));
+          expect(f.inspect().actionableNotification).toBeNull();
+        }
+      }
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([prompt, spinner], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([prompt, "  The genuine answer."]));
+      if (timing === "failed ACK") f.tracker.cancelAgySubmission(token);
+      else if (timing === "late ACK" || timing === "stale ACK") {
+        expect(f.inspect().actionableNotification).toBeNull();
+        ack();
+      }
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(variant === "intact" && timing !== "failed ACK" && timing !== "stale ACK");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it.each([["agy", false], ["gemini", true]] as const)("rebases %s's unbound replay on normal ring trim, evicted=%s", async (agent, evicted) => {
+    const f = agyProofFixture(24, 12);
+    const context = { sessionId: "replay-ring-trim", generation: 1, roleIncarnation: 0 };
+    const prior = ["> Earlier task.", "  Earlier answer."];
+    const spinner = "⣯ Generating...";
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.write(Array.from({ length: 28 }, (_, i) => `Prior terminal row ${i}.`).join("\r\n"));
+      await f.write("\x1b[H\x1b[J" + f.frame(prior));
+      f.inspect();
+      const base = f.viewport().baseY!;
+      expect(base).toBe(4);
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.redraw([...prior, spinner], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      const marker = f.term.markers.find((candidate) => candidate.line === base)!;
+      expect(marker).toBeDefined();
+      const transcript = Array.from({ length: evicted ? 31 : 25 }, (_, i) => `  Work output ${i}.`);
+      await f.write("\x1b[3;1H\x1b[J" + f.frame(["> Run the current task.", ...transcript, spinner], true));
+      expect(f.viewport().baseY).toBe(12);
+      expect(marker.isDisposed).toBe(evicted);
+      if (!evicted) expect(marker.line).toBe(base - 1);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  The genuine answer."]));
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(!evicted);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's bound redraw dependency live until independently rebound", async (agent) => {
+    for (const mutated of [false, true]) {
+      const f = agyProofFixture();
+      const context = { sessionId: "bound-replay", generation: 1, roleIncarnation: 0 };
+      const prior = ["> Earlier task.", "  Earlier answer."];
+      const prompt = "> Run the current task.";
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw(prior);
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+        await f.write("\x1b[3;1H\x1b[J" + f.frame([prompt, "⣯ Generating..."], true));
+        expect(f.inspect().actionableNotification).toBeNull();
+        await f.redraw([...prior, prompt], true);
+        expect(f.inspect().actionableNotification).toBeNull();
+        if (mutated) {
+          await f.write("\x1b[H\x1b[J" + f.frame(["> Foreign task.", "  Request cancelled", prompt], true));
+          expect(f.inspect().actionableNotification).toBeNull();
+        }
+        await f.write("\x1b[H\x1b[J" + f.frame([...prior, prompt, "  The genuine answer."]));
+        expect(f.inspect().actionableNotification?.kind === "done").toBe(!mutated);
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("separates %s's current rendered draft from the receipt after retirement", async (agent) => {
+    const scope = { sessionId: "current-draft", generation: 1, roleIncarnation: 0 };
+    for (const [scenario, expectedLost] of [
+      ["foreign", true], ["verified clear", true], ["uncertain clear", false], ["concealed witness", false], ["concealed gap", false],
+      ["resize", false], ["alternate buffer", false], ["incomplete capture", false], ["intact blocked", false],
+    ] as const) {
+      const f = agyProofFixture();
+      const paint = (input: string[], caret: string, prefix: string[] = [], footer?: string) => {
+        let frame = f.frame(prefix).replace("\r\n>\r\n", ["", ...input, ""].join("\r\n"));
+        if (footer) frame = frame.replace(/\? for shortcuts[^\r\n]*/, footer);
+        return f.write("\x1b[H\x1b[J" + frame + `\x1b[${caret}H`);
+      };
+      try {
+        f.tracker.onAgentChanged(agent);
+        await paint([">"], "2;3");
+        f.inspect();
+        const receipt = f.tracker.prepareAgyDraftInput(agent, scope, { screen: f.viewport(), completeEmpty: true });
+        expect(receipt).toBeDefined();
+        const first = scenario === "intact blocked" ? "1. Allow once\n2. Deny" : "1. Allow once";
+        f.tracker.onAcknowledgedDraftInput(`\x1b[200~${first}\x1b[201~`, { ...scope, agyProof: receipt });
+        if (scenario === "intact blocked") await paint(["> 1. Allow once", "  2. Deny"], "3;10");
+        else {
+          const input = ["> 1. Allow once" + (scenario === "concealed witness" ? "\x1b[8mhidden\x1b[0m" : "")];
+          if (scenario === "concealed gap") input.push("\x1b[8mhidden\x1b[0m");
+          await paint(input, "2;16");
+        }
+        f.inspect();
+        f.inspect();
+        expect(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBeUndefined();
+        if (scenario !== "intact blocked") f.tracker.retireAgyDraftReceipt();
+
+        if (scenario === "intact blocked") {
+          await paint(["> 1. Allow once", "  2. Deny"], "4;10", ["■ Rate limit exceeded"]);
+        } else if (scenario === "verified clear" || scenario === "uncertain clear") {
+          await paint([">"], scenario === "verified clear" ? "2;3" : "2;9");
+        } else {
+          if (scenario === "resize") { f.term.resize(81, 24); f.term.resize(80, 24); }
+          if (scenario === "alternate buffer") await f.write("\x1b[?1049h\x1b[?1049l");
+          await paint(["> Foreign content"], "2;18");
+        }
+        const buffer = f.term.buffer.active;
+        const row = buffer.baseY + buffer.cursorY;
+        const getLine = buffer.getLine.bind(buffer);
+        const partial = scenario === "incomplete capture" ? vi.spyOn(buffer, "getLine").mockImplementation(
+          y => y === row ? undefined : getLine(y),
+        ) : undefined;
+        const screen = f.viewport();
+        partial?.mockRestore();
+        f.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+        expect(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBeUndefined();
+        f.tracker.onScreenSnapshot(screen);
+        expect.soft(Boolean(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost), scenario)
+          .toBe(expectedLost);
+        expect(f.tracker.prepareAgyDraftInput(agent, scope)).toBeUndefined();
+        if (scenario === "intact blocked") expect(f.tracker.snapshot().status).toBe("blocked");
+        if (scenario === "foreign") {
+          f.tracker.onAcknowledgedDraftInput("\x1b\r2. Deny", scope);
+          await paint(["❯ 1. Allow once", "  2. Deny"], "2;5", [], "Enter to select · Esc to cancel");
+          expect.soft(f.tracker.prepareAcknowledgedScreen(f.viewport(), agent, scope).analysis.menu).not.toBeNull();
+        }
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("checks %s's substantive text at the correct submit boundary", async (agent) => {
+    const scope = { sessionId: "blank-submit", generation: 1, roleIncarnation: 0 };
+    for (const [seed, pending, expected] of [
+      ["\x1b\r", "Line B\r", true], [" ", "Line B\r", true],
+      ["\x1b\r", "\x7f\r", false], ["\x1b\r", null, false],
+    ] as const) {
+      const f = agyProofFixture();
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.write(f.frame([]) + "\x1b[2;3H");
+        f.inspect();
+        const agyProof = f.tracker.prepareAgyDraftInput(agent, scope, { screen: f.viewport(), completeEmpty: true });
+        expect(agyProof).toBeDefined();
+        f.tracker.onAcknowledgedDraftInput(seed, { ...scope, agyProof });
+        expect(f.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+        const screen = f.viewport();
+        const prepared = f.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+        const token = f.tracker.stageAgySubmission(screen, agent, scope, pending === null
+          ? { kind: "prompt", prepared, standaloneEnter: true, confirmEmptyField: () => true }
+          : { kind: "prompt", prepared, pendingInput: { bytes: pending, startingBody: null, firstEditOnEmpty: true } });
+        expect.soft(token !== null, JSON.stringify([seed, pending])).toBe(expected);
+        expect(f.tracker.prepareAgyDraftInput(agent, scope)).toBeUndefined();
+        f.tracker.cancelAgySubmission(token);
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it("projects a fresh mixed edit without reading the terminal or minting a receipt", async () => {
+    const f = agyProofFixture();
+    const scope = { sessionId: "initial-edit-projection", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged("agy");
+      await f.write(f.frame([]) + "\x1b[2;3H");
+      const before = f.inspect().snapshot;
+      const reads = vi.spyOn(f.term.buffer.active, "getLine");
+      for (const data of ["\x1b\r\x1b\r", "\x1b[D\x1b\r", "a\x1b\rb"]) {
+        expect(f.tracker.canStartAgyDraftWithChunk(data), JSON.stringify(data)).toBe(true);
+      }
+      for (const data of ["\x1b[D", "\x7f", "a\x7f", "\x1b\r\x7f", "\x1b[A\x1b\r", "a\x1b[A", "a\r",
+        "\x1b\r".repeat(64), "a".repeat(4097)]) {
+        expect(f.tracker.canStartAgyDraftWithChunk(data), JSON.stringify(data.slice(0, 16))).toBe(false);
+      }
+      expect(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)).toBeNull();
+      expect(f.tracker.prepareAgyDraftInput("agy", scope)).toBeUndefined();
+      expect(f.tracker.snapshot()).toEqual(before);
+      expect(reads).not.toHaveBeenCalled();
+      reads.mockRestore();
+    } finally { f.dispose(); }
+  });
+
+  it.each(["agy", "gemini"] as const)("observes 40 verified current-draft replacements for %s", async (agent) => {
+    const scope = { sessionId: "replacement-table", generation: 1, roleIncarnation: 0 };
+    const first = "1. Allow once", second = "2. Deny";
+    const rail = "─".repeat(70);
+    let cases = 0;
+    for (const preClear of [false, true]) for (const retired of [false, true]) for (const structural of [false, true]) {
+      const fields = [
+        ["> Different", 0], ["> Different\n  Tail", 0], ["> Different\n  Tail", 1],
+        ["> Different\n\n  Tail", 2], [`> ${first}\n  Different tail`, 1],
+      ] as const;
+      for (const [field, cursor] of fields) {
+        const f = agyProofFixture();
+        const prefix = preClear ? ["> first", "● Running (npm test) (ctrl+o to expand)"] : [];
+        const writeField = (lines: string[], caretRow: number, erase = false) => f.write(
+          (erase ? "\x1b[2J\x1b[H" : "\x1b[H\x1b[J") + [...prefix, rail, ...lines, rail, "? for shortcuts"].join("\r\n") +
+          `\x1b[${prefix.length + caretRow + 2};${Math.max(3, lines[caretRow]!.length + 1)}H`,
+        );
+        const lost = () => f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost;
+        try {
+          f.tracker.onAgentChanged(agent);
+          await f.redraw([]);
+          f.inspect();
+          if (preClear) {
+            const token = f.tracker.stageAgySubmission(f.viewport(), agent, scope, {
+              kind: "prompt", pendingInput: { bytes: "first\r", startingBody: { text: "", caretOffset: 0 } },
+            });
+            expect(token).not.toBeNull();
+            f.tracker.onRealSubmit("keyboard", { agySubmission: { ...scope, token } });
+          }
+          await writeField([">"], 0, true);
+          f.inspect();
+          const proof = f.tracker.prepareAgyDraftInput(agent, scope, { screen: f.viewport(), completeEmpty: true });
+          expect(proof).toBeDefined();
+          const authored = structural ? [first, second] : [first];
+          f.tracker.onAcknowledgedDraftInput(`\x1b[200~${authored.join("\n")}\x1b[201~`, { ...scope, agyProof: proof });
+          await writeField(structural ? [`> ${first}`, `  ${second}`] : [`> ${first}`], authored.length - 1);
+          f.inspect();
+          expect(f.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+          if (retired) f.tracker.retireAgyDraftReceipt();
+          await writeField(field.split("\n"), cursor);
+          f.tracker.prepareAcknowledgedScreen(f.viewport(), agent, scope);
+          expect(lost()).toBeUndefined();
+          if (preClear) await writeField([">"], 0, true);
+          else f.inspect();
+          expect.soft(lost(), `${preClear}/${retired}/${structural}/${field}/${cursor}`).toBe(true);
+          cases += 1;
+        } finally {
+          f.tracker.dispose();
+          expect(f.term.markers).toHaveLength(0);
+          f.term.dispose();
+        }
+      }
+    }
+    expect(cases).toBe(40);
+  });
+
+  it("derives private cursor evidence in the existing masked capture pass", async () => {
+    const f = agyProofFixture();
+    const buffer = f.term.buffer.active;
+    const cell = buffer.getNullCell();
+    const getChars = cell.getChars.bind(cell);
+    const chars = vi.spyOn(cell, "getChars").mockImplementation(() => {
+      expect(cell.isInvisible()).toBe(0);
+      return getChars();
+    });
+    const nullCell = vi.spyOn(buffer, "getNullCell").mockReturnValue(cell);
+    const getLine = buffer.getLine.bind(buffer);
+    const lines = vi.spyOn(buffer, "getLine");
+    try {
+      await f.write("\x1b[H\x1b[J" + f.frame([]).replace("\r\n>\r\n", "\r\n> \r\n\r\n") + "\x1b[2;3H");
+      const clean = f.viewport();
+      expect(getLiveScreenCursorEvidence(clean)?.emptyFieldThrough).toBe(3);
+      expect(lines).toHaveBeenCalledTimes(f.term.rows);
+      expect(getLiveScreenCursorEvidence({ ...clean })).toBeUndefined();
+      expect(Object.keys(clean)).toEqual(["lines", "wrappedLines", "baseY", "cursorY", "cursorX", "rows", "cols", "bufferType"]);
+      await f.write("\x1b[3;1H\x1b[8mconcealed\x1b[0m\x1b[2;3H");
+      lines.mockClear();
+      const masked = f.viewport();
+      expect(masked.lines).toEqual(clean.lines);
+      expect(lines).toHaveBeenCalledTimes(f.term.rows);
+      expect(getLiveScreenCursorEvidence(masked)?.emptyFieldThrough).toBe(2);
+      expect(chars).toHaveBeenCalled();
+
+      lines.mockImplementation(y => y === buffer.baseY + buffer.cursorY ? undefined : getLine(y));
+      const partial = f.viewport();
+      expect(getLiveScreenCursorEvidence(partial)?.emptyFieldThrough).toBeUndefined();
+      lines.mockRestore();
+      f.term.resize(1001, 24);
+      const clamped = f.viewport();
+      expect(clamped.cols).toBe(1000);
+      expect(getLiveScreenCursorEvidence(clamped)?.emptyFieldThrough).toBeUndefined();
+    } finally {
+      lines.mockRestore();
+      nullCell.mockRestore();
+      chars.mockRestore();
+      f.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("requires physical evidence for the whole foreign hard field of %s", async (agent) => {
+    const scope = { sessionId: "whole-field", generation: 1, roleIncarnation: 0 };
+    const rail = "─".repeat(70), conceal = "\x1b[8mhidden\x1b[0m";
+    for (const [label, rows, cursor, outside, expected] of [
+      ["blank first authored row", [">", "  Different"], 1, false, true],
+      ["concealed head", ["> Different" + conceal, "  Tail"], 1, false, false],
+      ["concealed tail", ["> Different", "  Tail" + conceal], 0, false, false],
+      ["concealed gap", ["> Different", conceal, "  Tail"], 2, false, false],
+      ["written padding", ["> Different", "  Tail   "], 0, false, false],
+      ["outside field only", ["> Different", "  Tail"], 0, true, true],
+      ["only an extra blank row", ["> First", ""], 0, false, false],
+      ["wrapped continuation", ["> " + "x".repeat(100)], 1, false, false],
+    ] as const) {
+      const f = agyProofFixture();
+      const paint = (body: readonly string[], cursorRow: number, preceding: string[] = []) => {
+        const col = body[cursorRow]?.replace(/\x1b\[[0-9;]*m/g, "").trimEnd().length ?? 4;
+        return f.write("\x1b[H\x1b[J" + [...preceding, rail, ...body, rail, "? for shortcuts"].join("\r\n") +
+          `\x1b[${preceding.length + cursorRow + 2};${Math.max(3, col + 1)}H`);
+      };
+      try {
+        f.tracker.onAgentChanged(agent);
+        await paint([">"], 0);
+        f.inspect();
+        const receipt = f.tracker.prepareAgyDraftInput(agent, scope, { screen: f.viewport(), completeEmpty: true });
+        expect(receipt).toBeDefined();
+        f.tracker.onAcknowledgedDraftInput("First", { ...scope, agyProof: receipt });
+        await paint(["> First"], 0);
+        f.inspect();
+        f.tracker.retireAgyDraftReceipt();
+        await paint(rows, cursor, outside ? [conceal] : []);
+        f.tracker.prepareAcknowledgedScreen(f.viewport(), agent, scope);
+        expect(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBeUndefined();
+        f.inspect();
+        expect.soft(Boolean(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost), label).toBe(expected);
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's rendered receipt history through edits and witnessed pre-clear frames", async (agent) => {
+    const scope = { sessionId: "rendered-receipt", generation: 1, roleIncarnation: 0 };
+    const tool = "● Running (npm test) (ctrl+o to expand)";
+    for (const history of ["single line", "extension after multiline", "pre-write exact caret", "qualified pre-clear",
+      "qualified pre-clear wait", "qualified pre-clear blocked intact", "qualified pre-clear blocked intact retired"]) {
+      const f = agyProofFixture();
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw([]);
+        f.inspect();
+        const preClear = history.startsWith("qualified pre-clear");
+        if (preClear) {
+          const token = f.tracker.stageAgySubmission(f.viewport(), agent, scope, {
+            kind: "prompt", pendingInput: { bytes: "first\r", startingBody: { text: "", caretOffset: 0 } },
+          });
+          expect(token).not.toBeNull();
+          f.tracker.onRealSubmit("keyboard", { agySubmission: { ...scope, token } });
+          await f.redraw(["> first", tool]);
+          f.inspect();
+        }
+        const multiline = history !== "single line";
+        const draft = multiline ? "line1\nline2" : "hello";
+        const receipt = f.tracker.prepareAgyDraftInput(agent, scope, { screen: f.viewport(), completeEmpty: true });
+        expect(receipt).toBeDefined();
+        f.tracker.onAcknowledgedDraftInput(`\x1b[200~${draft}\x1b[201~`, { ...scope, agyProof: receipt });
+        if (history === "qualified pre-clear wait") {
+          const wait = f.frame(["Waiting for your answer"]).replace(/\? for shortcuts[^\r\n]*/, "Enter to submit · Esc to cancel");
+          await f.write("\x1b[3;1H\x1b[J" + wait + "\x1b[5;3H");
+          const screen = f.viewport();
+          const prepared = f.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+          expect(classifyLiveBottomWidget(agent, screen, prepared)?.status).toBe("needs_input");
+        } else {
+          const rows = multiline ? ["> line1", "  line2"] : ["> hello"];
+          const blocked = history.startsWith("qualified pre-clear blocked intact");
+          const paint = f.frame(blocked ? ["■ Rate limit exceeded"] : []).replace("\r\n>\r\n", ["", ...rows, ""].join("\r\n"));
+          const offset = preClear ? 2 : 0;
+          await f.write(`\x1b[${offset + 1};1H\x1b[J` + paint + `\x1b[${offset + rows.length + 1 + Number(blocked)};8H`);
+          if (blocked) {
+            const screen = f.viewport();
+            const prepared = f.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+            expect(prepared.analysis.matchedAcknowledgedDraft).toBe(true);
+            expect(classifyLiveBottomWidget(agent, screen, prepared)?.status).toBe("blocked");
+            if (history.endsWith("retired")) f.tracker.retireAgyDraftReceipt();
+          }
+        }
+        if (history === "pre-write exact caret") {
+          const extend = f.tracker.prepareAgyDraftInput(agent, scope, {
+            screen: f.viewport(), completeEmpty: false, body: { text: draft, caretOffset: draft.length },
+          });
+          expect(extend).toBeDefined();
+          f.tracker.onAcknowledgedDraftInput("!", { ...scope, agyProof: extend });
+        } else if (!preClear) {
+          f.inspect();
+          if (history === "extension after multiline") {
+            const extend = f.tracker.prepareAgyDraftInput(agent, scope);
+            expect(extend).toBeDefined();
+            f.tracker.onAcknowledgedDraftInput("!", { ...scope, agyProof: extend });
+          }
+        }
+        const afterClear = preClear ? ["> first", "● Ran (npm test) (ctrl+o to expand)", "  Done."] : [];
+        if (history.startsWith("qualified pre-clear blocked intact")) {
+          await f.write("\x1b[2J\x1b[H" + f.frame(["> first", tool]) + "\x1b[4;3H");
+          expect(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost, history).toBeUndefined();
+          expect(f.tracker.prepareAgyDraftInput(agent, scope), history).toBeUndefined();
+        }
+        await f.write("\x1b[2J\x1b[H" + f.frame(afterClear) + "\x1b[2A\r\x1b[2C");
+        if (history.startsWith("qualified pre-clear blocked intact")) {
+          expect.soft(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost, history).toBe(true);
+        }
+        f.inspect();
+        expect(f.tracker.prepareAgyDraftInput(agent, scope), history).toBeUndefined();
+        if (!multiline) f.tracker.onAcknowledgedDraftInput("\x1b\rworld", scope);
+        expect(f.tracker.stageAgySubmission(f.viewport(), agent, scope, {
+          kind: "prompt", standaloneEnter: true, confirmEmptyField: () => true,
+        })).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("rejects %s's unretained placeholder as a staged empty draft", async (agent) => {
+    const f = agyProofFixture();
+    const scope = { sessionId: "unretained-input", generation: 1, roleIncarnation: 0 };
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw([]);
+      f.inspect();
+      f.tracker.syncAcknowledgedDraft("x".repeat(4097), 4097, scope);
+      expect(f.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.unretained).toBeDefined();
+      expect(f.tracker.stageAgySubmission(f.viewport(), agent, scope, { kind: "prompt" })).toBeNull();
+      expect(f.tracker.hasStagedAgySubmission()).toBe(false);
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("attributes %s's repainted heading when its head has scrolled above the viewport", async (agent) => {
+    const f = agyProofFixture(8);
+    const scope = { sessionId: "clipped-reprint", generation: 1, roleIncarnation: 0 };
+    const first = ["Document the visible interface.", "Permission required"];
+    const echo = ["> " + first[0], "  " + first[1]];
+    const next = ["1. Check build", "2. Report results", "3. Verify status"];
+    const clear = "\x1b[2J\x1b[H", spinner = "⣯ Generating...";
+    const editor = (body: string[], draft: string[], working = false) => f.frame(body, working).replace("\r\n>\r\n",
+      ["", `> ${draft[0]}`, ...draft.slice(1).map(text => "  " + text), ""].join("\r\n"));
+    try {
+      f.tracker.onAgentChanged(agent);
+      f.tracker.syncAcknowledgedDraft(first.join("\n"), 4, scope);
+      await f.write(clear + editor([], first) + "\x1b[3;20H");
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, scope, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...scope, token } });
+      await f.redraw([...echo, spinner], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      const filler = Array.from({ length: 10 }, (_, i) => `  Progress row ${i}`);
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([...filler, spinner], true));
+      expect(f.inspect().snapshot.status).toBe("working");
+      const retired = f.term.buffer.active.baseY;
+      expect(retired).toBeGreaterThan(2);
+      f.tracker.syncAcknowledgedDraft(next.join("\n"), 4, scope);
+      await f.write(clear + editor([...echo, spinner], next, true) + "\x1b[4;5H");
+      const screen = f.viewport();
+      expect(screen.baseY).toBe(retired + 1);
+      expect(screen.lines[0]?.trimEnd()).toBe(echo[1]);
+      const prepared = f.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+      expect(prepared.analysis.menu).toBeNull();
+      expect(prepared.analysis.matchedAcknowledgedDraft).toBe(true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      expect(f.tracker.snapshot().status).toBe("working");
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("records %s's replay dependency in normal observation but not in an editor query", async (agent) => {
+    const scope = { sessionId: "session-a", generation: 1, roleIncarnation: 0 };
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H", inplace = "\x1b[H\x1b[J";
+    const prior = ["> Previous task.", "  The earlier reply."];
+    const authored = ["Document the visible interface.", "Permission required"];
+    const echo = ["> " + authored[0], "  " + authored[1]];
+    const next = ["1. Check build", "2. Report results"];
+    const draw = (body: string[], draft: string[], working = false) => [
+      ...body, rail, "> " + draft[0], ...draft.slice(1).map(text => "  " + text), rail,
+      working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n") + `\x1b[${body.length + 2};5H`;
+    for (const phase of ["intact", "query before mutation", "normal observation before mutation"]) {
+      const f = agyProofFixture();
+      try {
+        f.tracker.onAgentChanged(agent);
+        f.tracker.syncAcknowledgedDraft(authored.join("\n"), 4, scope);
+        await f.write(clear + draw(prior, authored));
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, scope, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        f.tracker.onRealSubmit("keyboard", { agySubmission: { ...scope, token } });
+        await f.write(clear + draw([...prior, ...echo], next, true));
+        f.tracker.syncAcknowledgedDraft(next.join("\n"), 4, scope);
+        const preview = () => f.tracker.prepareAcknowledgedScreen(f.viewport(), agent, scope);
+        expect(preview().analysis.menu?.hasHeader).toBe(true);
+        if (phase !== "query before mutation") {
+          expect(f.inspect().snapshot.status).toBe("working");
+          expect(preview().analysis.menu).toBeNull();
+        }
+        const spinner = "⣯ Generating...";
+        if (phase === "intact") {
+          await f.write(inplace + draw([...prior, ...echo, spinner], next, true));
+          f.inspect();
+        } else {
+          await f.write(inplace + draw([...echo, spinner], next, true));
+          expect(f.inspect().actionableNotification?.kind).not.toBe("done");
+          if (phase === "normal observation before mutation") {
+            await f.write(inplace + draw([...prior, ...echo, spinner], next, true));
+            expect(f.inspect().actionableNotification?.kind).not.toBe("done");
+          }
+        }
+        await f.redraw([...echo, "  The answer is complete."]);
+        expect(f.inspect().actionableNotification?.kind === "done", phase).toBe(phase !== "normal observation before mutation");
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("does not attribute %s's pending or rejected submission to an editor query", async (agent) => {
+    const scope = { sessionId: "session-a", generation: 1, roleIncarnation: 0 };
+    const first = ["Document the visible interface.", "Permission required"];
+    const next = ["1. Check build", "2. Report results"];
+    const clear = "\x1b[2J\x1b[H";
+    for (const disposition of ["rejection", "stale role ACK"]) {
+      const f = agyProofFixture();
+      const editor = (body: string[], draft: string[], working = false) => f.frame(body, working).replace("\r\n>\r\n",
+        ["", `> ${draft[0]}`, `  ${draft[1]}`, ""].join("\r\n")) + `\x1b[${body.length + 2};5H`;
+      try {
+        f.tracker.onAgentChanged(agent);
+        f.tracker.syncAcknowledgedDraft(first.join("\n"), 4, scope);
+        await f.write(clear + editor([], first));
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, scope, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        const echo = ["> " + first[0], "  " + first[1]];
+        await f.write(clear + editor([...echo, "⣯ Generating..."], next, true));
+        f.tracker.syncAcknowledgedDraft(next.join("\n"), 4, scope);
+        const query = () => f.tracker.prepareAcknowledgedScreen(f.viewport(), agent, scope);
+        expect(query().analysis.menu?.hasHeader).toBe(true);
+        expect(f.inspect().actionableNotification?.kind).not.toBe("done");
+        expect(f.tracker.hasStagedAgySubmission()).toBe(true);
+        if (disposition === "rejection") f.tracker.cancelAgySubmission(token);
+        else f.tracker.onRealSubmit("keyboard", { agySubmission: { ...scope, token, roleIncarnation: 1 } });
+        expect(f.tracker.hasStagedAgySubmission()).toBe(false);
+        f.tracker.syncAcknowledgedDraft(next.join("\n"), 4, scope);
+        expect(query().analysis.menu?.hasHeader).toBe(true);
+        await f.redraw([...echo, "  The answer is complete."]);
+        expect(f.inspect().actionableNotification?.kind).not.toBe("done");
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("retires %s's rejected predecessor without disturbing a marked completion", async (agent) => {
+    const prior = ["> Earlier task.", "  Request cancelled.", "  Prior reference A.", "  Prior reference B."];
+    const neutral = prior.map((_line, i) => `Neutral row ${i}.`);
+    const prompt = "> Run the current task.";
+    const spinner = "⣯ Generating...";
+    const answer = "  The genuine answer.";
+    for (const phase of ["acquiring", "bound", "rebound after neutral redraw"]) {
+      for (const direct of [false, true]) {
+        const f = agyProofFixture();
+        const context = { sessionId: "retired-predecessor", generation: 1, roleIncarnation: 0 };
+        const repaint = (rows: string[], working = false) => f.write("\x1b[5;1H\x1b[J" + f.frame(rows, working));
+        const replacePrefix = (rows: string[]) => f.write("\x1b[H" + rows.map(row => "\x1b[2K" + row).join("\r\n"));
+        try {
+          f.tracker.onAgentChanged(agent);
+          await f.redraw(prior);
+          f.inspect();
+          const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+          expect(token).not.toBeNull();
+          f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+          if (phase !== "acquiring") {
+            await repaint([prompt, spinner], true);
+            expect(f.inspect().actionableNotification).toBeNull();
+          }
+          if (phase === "rebound after neutral redraw") {
+            await f.redraw([...neutral, prompt, spinner], true);
+            expect(f.inspect().actionableNotification).toBeNull();
+          } else {
+            await replacePrefix(["> Foreign task.", "  A different prior result.", "  No longer the same witness.", prior[3]!]);
+            expect(f.inspect().actionableNotification).toBeNull();
+          }
+          await replacePrefix(prior);
+          expect(f.inspect().actionableNotification).toBeNull();
+          if (phase === "acquiring") {
+            await repaint([prompt, spinner], true);
+            expect(f.inspect().actionableNotification).toBeNull();
+          }
+          if (direct) await f.write("\x1b[6;1H\x1b[J" + f.frame([answer]));
+          else await f.redraw([...prior, prompt, answer]);
+          expect(f.inspect().actionableNotification?.kind === "done", phase).toBe(direct);
+          expect(f.inspect().actionableNotification).toBeNull();
+        } finally {
+          f.tracker.dispose();
+          expect(f.term.markers).toHaveLength(0);
+          f.term.dispose();
+        }
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("preserves %s's qualified erase during a prospective write", async (agent) => {
+    for (const clipped of [false, true]) {
+      const f = agyProofFixture();
+      const context = { sessionId: "qualified-overlap-erase", generation: 1, roleIncarnation: 0 };
+      const prompt = "> Run the current task.";
+      const running = "● Running (echo test) (ctrl+o to expand)";
+      const ran = "● Ran (echo test) (ctrl+o to expand)";
+      try {
+        await f.ready(agent);
+        await f.redraw([prompt, running, "⣯ Generating..."], true);
+        expect(f.inspect().snapshot.status).toBe("working");
+        const padding = clipped ? Array.from({ length: 34 }, () => "  Running 1 hook") : [];
+        await f.write("\x1b[2;1H\x1b[J" + f.frame([ran, ...padding]));
+        expect(f.inspect().actionableNotification).toBeNull();
+        expect(f.viewport().baseY! > 0).toBe(clipped);
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        await f.redraw([prompt, ran, "  The genuine answer."]);
+        expect(f.inspect().actionableNotification).toBeNull();
+        f.tracker.cancelAgySubmission(token);
+        expect(f.inspect().actionableNotification?.kind).toBe("done");
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each([["agy", false], ["gemini", true]] as const)("rebases %s's bound replay on normal ring trim, evicted=%s", async (agent, evicted) => {
+    const f = agyProofFixture(24, 12);
+    const context = { sessionId: "bound-replay-ring-trim", generation: 1, roleIncarnation: 0 };
+    const prior = ["> Earlier task.", "  Earlier answer."];
+    const prompt = "> Run the current task.";
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.write(Array.from({ length: 28 }, (_, i) => `Prior terminal row ${i}.`).join("\r\n"));
+      await f.write("\x1b[H\x1b[J" + f.frame(prior));
+      f.inspect();
+      const base = f.viewport().baseY!;
+      expect(base).toBe(4);
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([prompt, "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.redraw([...prior, prompt], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      const marker = f.term.markers.find(candidate => candidate.line === base)!;
+      expect(marker).toBeDefined();
+      const rows = Array.from({ length: evicted ? 31 : 25 }, (_, i) => `  Work output ${i}.`);
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([prompt, ...rows, "⣯ Generating..."], true));
+      expect(f.viewport().baseY).toBe(12);
+      expect(marker.isDisposed).toBe(evicted);
+      if (!evicted) expect(marker.line).toBe(base - 1);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[4F\x1b[J" + f.frame(["  The genuine answer."]));
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(!evicted);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("uses %s's real pre-echo layout across a second clear", async (agent) => {
+    for (const replayed of [false, true]) {
+      const f = agyProofFixture();
+      const context = { sessionId: "repeat-pre-echo", generation: 1, roleIncarnation: 0 };
+      const prior = ["> Earlier task.", "  Earlier answer."];
+      const prefix = replayed ? prior : [];
+      const prompt = "> Run the current task.";
+      const clear = "\x1b[2J\x1b[H";
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw(prior);
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        await f.write(clear + f.frame([...prefix, "⣯ Thinking..."], true) + clear + f.frame([...prefix, prompt, "⣯ Generating..."], true));
+        expect(f.inspect().actionableNotification).toBeNull();
+        await f.redraw([...prefix, prompt, "  The genuine answer."]);
+        expect(f.inspect().actionableNotification).toBeNull();
+        f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+        expect(f.inspect().actionableNotification?.kind).toBe("done");
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally { f.dispose(); }
+    }
+  });
+
+  it.each([
+    ["agy", false], ["agy", true], ["gemini", false], ["gemini", true],
+  ] as const)("keeps %s's unsampled first Working evidence across ED2, staged=%s", async (agent, staged) => {
+    for (const variant of ["clean", "cancelled", "tool omitted", "tool resolved"]) {
+      const f = agyProofFixture();
+      const context = { sessionId: "first-working-erase", generation: 1, roleIncarnation: 0 };
+      const prompt = "> Run the current task.";
+      const running = "● Running (echo C) (ctrl+o to expand)";
+      const outgoing = variant === "cancelled" ? ["  Request cancelled"] : variant.startsWith("tool") ? [running] : [];
+      const replacement = variant === "tool resolved" ? [running.replace("Running", "Ran")] : [];
+      const redraw = (lines: string[], working = false) => "\x1b[2J\x1b[H" + f.frame(lines, working);
+      try {
+        f.tracker.onAgentChanged(agent);
+        await f.redraw([]);
+        f.inspect();
+        const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+        expect(token).not.toBeNull();
+        const ack = () => f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+        if (!staged) ack();
+        await f.write(redraw([prompt, ...outgoing, "⣯ Generating..."], true) +
+          redraw([prompt, ...replacement, "  The genuine answer."]));
+        if (staged) {
+          expect(f.inspect().actionableNotification).toBeNull();
+          ack();
+        }
+        expect(f.inspect().actionableNotification?.kind === "done", variant).toBe(variant === "clean" || variant === "tool resolved");
+        expect(f.inspect().actionableNotification).toBeNull();
+      } finally {
+        f.tracker.dispose();
+        expect(f.term.markers).toHaveLength(0);
+        f.term.dispose();
+      }
+    }
+  });
+
+  it.each([
+    ["agy", "current at top", true], ["gemini", "current at top", true],
+    ["agy", "exact history", true], ["gemini", "neutral wrapped padding", true],
+    ["agy", "changed history", false], ["gemini", "foreign fenced copy", false],
+    ["agy", "exact history then foreign", false], ["gemini", "current at top after scroll", true],
+    ["gemini", "mutated outgoing history", false],
+  ] as const)("rebuilds %s's next turn from the witnessed ED2 top with %s", async (agent, prefix, done) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "clear-prefix", generation: 1, roleIncarnation: 0 };
+    const prior = ["> First task.", "● Ran (echo first) (ctrl+o to expand)", "  First task finished."];
+    const current = "> The current task.";
+    try {
+      await f.ready(agent);
+      await f.redraw([prior[0]!, prior[1]!.replace("Ran", "Running"), "⣯ Generating..."], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      await f.redraw(prior);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      await f.write("\x1b[4;1H\x1b[J" + f.frame([current, "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      const preceding = prefix === "exact history" ? prior
+        : prefix === "neutral wrapped padding" ? ["x".repeat(82), ""]
+          : prefix === "changed history" || prefix === "mutated outgoing history"
+            ? [prior[0]!, prior[1]!, "  Changed historical answer."]
+            : prefix === "foreign fenced copy" ? ["> A foreign prompt.", "  Request cancelled", "  ```md"]
+              : prefix === "exact history then foreign" ? [...prior, "> A foreign prompt."] : [];
+      const answer = prefix === "current at top after scroll"
+        ? Array.from({ length: 28 }, (_, i) => `  Verified response line ${i}.`) : ["  The genuine answer."];
+      const mutate = prefix === "mutated outgoing history" ? "\x1b[3;1H\x1b[2K" + preceding[2] : "";
+      await f.write(mutate + "\x1b[2J\x1b[H" + f.frame([...preceding, current, ...answer]));
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", false, "working", true], ["gemini", true, "working", true],
+    ["agy", true, "ready only", false], ["gemini", false, "cancelled", false],
+    ["agy", false, "tool", false], ["gemini", true, "foreign", false],
+    ["agy", false, "prose with Working footer", false], ["gemini", true, "prose with Working footer", false],
+  ] as const)("keeps %s's exact history and pre-echo Working private, staged=%s, %s", async (agent, staged, variant, done) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "pre-echo-working", generation: 1, roleIncarnation: 0 };
+    const prior = "> First unanswered task.";
+    const current = "> The current task.";
+    const spinner = "⣯ Generating...";
+    const middle = variant === "cancelled" ? ["  Request cancelled"] : variant === "tool"
+      ? ["● Running (echo C) (ctrl+o to expand)"] : variant === "foreign" ? ["> A foreign prompt."] : [];
+    try {
+      await f.ready(agent);
+      await f.redraw([prior, spinner], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      f.tracker.onInterrupt();
+      await f.redraw([prior]);
+      expect(f.inspect().snapshot.status).toBe("idle");
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      const ack = () => f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      if (!staged) ack();
+      await f.redraw([prior, ...middle, variant === "prose with Working footer" ? "  Unrelated outgoing reply." : spinner], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (variant !== "ready only") {
+        await f.redraw([prior, current, spinner], true);
+        expect(f.inspect().actionableNotification).toBeNull();
+      }
+      await f.redraw([prior, current, "  The genuine answer."]);
+      if (staged) {
+        expect(f.inspect().actionableNotification).toBeNull();
+        ack();
+      }
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", false, false, "working"], ["gemini", true, false, "working"],
+    ["agy", true, false, "working"], ["gemini", false, false, "working"],
+    ["agy", false, true, "working"], ["gemini", false, true, "working"],
+    ["agy", true, false, "ready only"], ["gemini", false, true, "ready only"],
+    ["agy", false, false, "cancelled"], ["gemini", true, false, "tool"], ["agy", false, true, "fence"],
+  ] as const)("keeps %s's pre-echo row private with history=%s, previously erased=%s, %s", async (agent, withHistory, erased, variant) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "pre-echo-origin", generation: 1, roleIncarnation: 0 };
+    const prior = withHistory ? ["> A previous task.", "  The previous task is complete."] : [];
+    const current = "> The current task.";
+    const spinner = "⣯ Generating...";
+    const extra = variant === "cancelled" ? ["  Request cancelled"] : variant === "tool"
+      ? ["● Running (echo C) (ctrl+o to expand)"] : variant === "fence" ? ["  ~~~md"] : [];
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw(prior);
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      if (erased) {
+        await f.redraw([...prior, ...extra, spinner], true);
+      } else {
+        const working = f.frame([...extra, spinner], true).split("\r\n").map((line) => "\x1b[2K" + line).join("\r\n");
+        await f.write(`\x1b[${prior.length + 1};1H` + working);
+      }
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (variant !== "ready only") {
+        await f.redraw([...prior, current, spinner], true);
+        expect(f.inspect().actionableNotification).toBeNull();
+      }
+      await f.redraw([...prior, current, "  The genuine answer."]);
+      expect(f.inspect().actionableNotification).toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(variant === "working");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", false, "cancelled", false], ["gemini", false, "tool omitted", false],
+    ["agy", true, "cancelled", false], ["gemini", true, "tool accounted", true],
+    ["agy", false, "unframed", false], ["gemini", true, "foreign then cancelled", false],
+    ["agy", false, "foreign", false], ["gemini", true, "clean", true],
+  ] as const)("keeps %s's outgoing evidence across viewport ED2s, staged=%s, %s", async (agent, staged, variant, done) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "viewport-erases", generation: 1, roleIncarnation: 0 };
+    const prompt = "> Run the current task.";
+    const first = "● Running (echo A) (ctrl+o to expand)";
+    const extra = "● Running (echo C) (ctrl+o to expand)";
+    const redraw = (body: string[], working = false) => "\x1b[2J\x1b[H" + f.frame(body, working);
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw([]);
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      const ack = () => f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      if (!staged) ack();
+      await f.redraw([prompt, first, "⣯ Generating..."], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      const middle = variant === "cancelled" ? ["  Request cancelled"]
+        : variant === "foreign" ? ["> A different prompt."]
+          : variant === "foreign then cancelled" ? ["> A different prompt.", "  Request cancelled"]
+            : variant === "tool omitted" || variant === "tool accounted" ? [extra] : [];
+      const outgoing = variant === "unframed" ? "\x1b[3;1H\x1b[J" + extra + "\r\n"
+        : redraw([prompt, first, ...middle, "⣯ Generating..."], true);
+      await f.write(outgoing + redraw([prompt, first.replace("Running", "Ran"),
+        ...(variant === "tool accounted" ? [extra.replace("Running", "Ran")] : []), "  The genuine answer."]));
+      expect(f.viewport().baseY).toBe(0);
+      if (staged) {
+        expect(f.inspect().actionableNotification).toBeNull();
+        ack();
+      }
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", false, "● Running (echo C) (ctrl+o to expand)"],
+    ["gemini", true, "● Running (echo C) (ctrl+o to expand)"],
+    ["agy", true, "  Request cancelled"], ["gemini", false, "  Request cancelled"],
+    ["agy", false, "> A foreign prompt."], ["gemini", true, "> A foreign prompt."],
+    ["agy", true, "  Incomplete reply text."], ["gemini", false, "  Incomplete reply text."],
+  ] as const)("rejects an extra row in %s's split Working render, staged=%s, %s", async (agent, staged, extra) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "split-work-check", generation: 1, roleIncarnation: 0 };
+    const prompt = "> Run the current task.";
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw([]);
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      const ack = () => f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      if (!staged) ack();
+      await f.write("\x1b[2J\x1b[H" + prompt + "\r\n⣯ Generating...");
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\r\n" + extra + "\x1b[2J\x1b[H" + f.frame([prompt, "  The genuine answer."]));
+      expect(f.inspect().actionableNotification).toBeNull();
+      if (staged) ack();
+      expect(f.inspect().actionableNotification).toBeNull();
+      expect(f.tracker.snapshot().confirmedCompletion).toBe(false);
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "sampled Working", "omit tool", false], ["gemini", "sampled early Ready", "omit tool", false],
+    ["agy", "sampled early Ready", "resolve tool", true], ["gemini", "sampled Working", "resolve tool", true],
+    ["agy", "sampled Working", "redraw", true], ["gemini", "same write", "redraw", true],
+    ["agy", "same write", "next seam", true], ["gemini", "sampled Working", "next seam", true],
+    ["agy", "sampled early Ready", "no answer", false],
+  ] as const)("carries %s's qualified repaint through %s to %s", async (agent, observation, final, done) => {
+    const f = agyProofFixture();
+    const context = { sessionId: "clipped-erases", generation: 1, roleIncarnation: 0 };
+    const prompt = "> Run the current task.";
+    const running = (name: string) => `● Running (echo ${name}) (ctrl+o to expand)`;
+    const ran = (name: string) => running(name).replace("Running", "Ran");
+    const redraw = (body: string[], working = false) => "\x1b[2J\x1b[H" + f.frame(body, working);
+    try {
+      f.tracker.onAgentChanged(agent);
+      await f.redraw([]);
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), agent, context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      await f.redraw([prompt, running("A"), running("B"), "⣯ Generating..."], true);
+      expect(f.inspect().actionableNotification).toBeNull();
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([ran("B"), ...Array.from({ length: 112 }, (_, i) => `  Result line ${i}`)]));
+      expect(f.viewport().baseY).toBe(95);
+      expect(f.inspect().actionableNotification).toBeNull();
+      const working = observation !== "sampled early Ready";
+      const middle = redraw([prompt, ran("A"), ran("B"), running("C"),
+        ...(final === "next seam" ? Array.from({ length: 28 }, (_, i) => `  Current output ${i}`) : []),
+        ...(working ? ["⣯ Generating..."] : [])], working);
+      const answer = final === "no answer" ? [] : ["  The genuine answer."];
+      const last = final === "redraw" || final === "next seam" ? redraw([prompt, ran("A"), ran("B"), ran("C"), ...answer])
+        : "\x1b[4;1H\x1b[J" + f.frame([...(final === "omit tool" ? [] : [ran("C")]), ...answer]);
+      if (observation === "same write") await f.write(middle + last);
+      else {
+        await f.write(middle);
+        expect(f.inspect().actionableNotification).toBeNull();
+        await f.write(last);
+      }
+      expect(f.viewport().baseY! > 95).toBe(final === "next seam");
+      expect(f.inspect().actionableNotification).toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally {
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+      f.term.dispose();
+    }
+  });
+
+  it("keeps active and staged Agy ownership separate during one bounded ED2 observation", async () => {
+    const f = agyProofFixture();
+    const context = { sessionId: "dual-erase", generation: 1, roleIncarnation: 0 };
+    const first = "> The earlier request.";
+    const second = "> The submitted request.";
+    const tool = "● Running (check second) (ctrl+o to expand)";
+    try {
+      await f.start([first, "● Running (check first) (ctrl+o to expand)"]);
+      const earlier = f.term.markers.find((marker) => marker.line === 0)!;
+      await f.write("\x1b[3;1H\x1b[J" + f.frame(Array.from({ length: 38 }, (_, i) => `  Earlier output ${i}.`)));
+      f.inspect();
+      const token = f.tracker.stageAgySubmission(f.viewport(), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      await f.write("\x1b[3F\x1b[J" + f.frame([second, tool, "⣯ Generating..."], true));
+      expect(f.inspect().actionableNotification).toBeNull();
+      const buffer = f.term.buffer.active;
+      const base = buffer.baseY;
+      expect(earlier.isDisposed).toBe(false);
+      const current = f.term.markers.find((marker) => marker.line >= base && buffer.getLine(marker.line)?.translateToString(true) === second)!;
+      expect(current).toBeDefined();
+      const reads = vi.spyOn(buffer, "getLine");
+      await f.write(`\x1b[2J\x1b[${current.line - base + 1};1H` +
+        f.frame([second, tool.replace("Running", "Ran"), "  The submitted request is complete."]));
+      const belowViewport = reads.mock.calls.filter(([row]) => row < base);
+      expect(belowViewport.length).toBeGreaterThan(0);
+      expect(new Set(belowViewport.map(([row]) => row)).size).toBeLessThanOrEqual(65);
+      expect(f.inspect().actionableNotification).toBeNull();
+      f.tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+      reads.mockRestore();
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "prompt", false, false], ["gemini", "prompt", true, false],
+    ["agy", "command", true, false], ["gemini", "command", false, false],
+    ["gemini", "prompt", false, true], ["agy", "prompt", true, true],
+    ["gemini", "command", true, true], ["agy", "command", false, true],
+  ] as const)("checks the full horizontally wrapped %s %s identity, changed %s, clipped %s", async (agent, kind, changed, clipped) => {
+    const f = agyProofFixture();
+    const head = "> " + "x".repeat(78);
+    const ordinary = "> Check the command.";
+    const suffix = "─".repeat(80);
+    const finalSuffix = changed ? "━".repeat(80) : suffix;
+    const tool = (state: "Running" | "Ran", body: string) => {
+      return `● ${state} (` + "x".repeat(80 - "● Running (".length) + body + "end) (ctrl+o to expand)";
+    };
+    try {
+      await f.ready(agent);
+      await f.redraw(kind === "prompt"
+        ? [head + suffix, "⣯ Generating..."]
+        : [ordinary, tool("Running", suffix), "⣯ Generating..."], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      const answer = clipped ? Array.from({ length: 36 }, (_, i) => `  Verified answer line ${i}.`) : ["  The real answer is complete."];
+      const result = kind === "prompt" ? [head + finalSuffix, ...answer] : [ordinary, tool("Ran", finalSuffix), ...answer];
+      if (clipped) {
+        const firstReply = kind === "prompt" ? 3 : 5;
+        if (changed && kind === "prompt") await f.write("\x1b[H" + head + finalSuffix);
+        if (kind === "command") await f.write("\x1b[2;1H\x1b[K" + tool("Ran", finalSuffix) + "\x1b[K\r\n\x1b[J" + f.frame(answer));
+        else await f.write(`\x1b[${firstReply};1H\x1b[J` + f.frame(answer));
+        expect(f.viewport().baseY!).toBeGreaterThan(4);
+        expect(f.term.buffer.active.getLine(kind === "prompt" ? 1 : 2)?.isWrapped).toBe(true);
+      } else {
+        await f.redraw(result);
+        expect(f.viewport().wrappedLines?.some(Boolean)).toBe(true);
+      }
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(!changed);
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    ["agy", "Searching the relevant files"],
+    ["gemini", "I found the relevant files"],
+    ["agy", "Reviewing the match in git.ts"],
+  ] as const)("keeps %s working during a prose-bearing spinner on an early Ready footer", async (agent, thought) => {
+    const f = agyProofFixture();
+    const prompt = "> Inspect the fixture.";
+    const answer = "  The verified answer.";
+    const spinner = `⣯  ${thought}... 21s`;
+    try {
+      await f.ready(agent);
+      await f.redraw([prompt, "⣯ Generating..."], true);
+      expect(f.inspect().snapshot.status).toBe("working");
+      await f.redraw([prompt, answer, spinner]);
+      expect(f.inspect().snapshot).toMatchObject({ status: "working", confirmedCompletion: false });
+      expect(classifyLiveBottomWidget("claude", f.viewport())?.status).toBe("idle");
+      await f.redraw([prompt, "  ~~~text", spinner, "  ~~~", "  " + spinner, "  ⣯ Generating...", "X".repeat(80) + spinner, answer]);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("uses the same Agy fence grammar without a terminal, and excludes editable spinner text", async () => {
+    const f = agyProofFixture();
+    const spinner = "⣯  Reviewing the match in git.ts... 21s";
+    const draft = f.frame([]).replace("\r\n>\r\n", `\r\n> Explain this example.\r\n  ${spinner}\r\n`);
+    try {
+      await f.write(draft + "\x1b[2A\r\x1b[8C");
+      expect(classifyLiveBottomWidget("agy", f.viewport())?.status).toBe("idle");
+    } finally { f.dispose(); }
+    const content = [
+      "> Explain this example.", "  ~~~~text", "  ~~~", "> A quoted command.",
+      "● Running (quoted output) (ctrl+o to expand)", spinner,
+    ];
+    const footer = ["─".repeat(70), ">", "─".repeat(70), "? for shortcuts"];
+    expect(classifyLiveBottomWidget("gemini", screen([
+      ...content, "  ~~~~", "  The explanation is finished.", ...footer,
+    ]))?.completionEvidence).toBeDefined();
+    expect(classifyLiveBottomWidget("gemini", screen([
+      ...content, "  The fence is still open.", ...footer,
+    ]))?.completionEvidence).toBeUndefined();
+  });
+
+  it.each(["same", "different"])("re-observes the %s full Agy turn identity after resize and erase", async (identity) => {
+    const f = agyProofFixture();
+    const prompt = "> Inspect the fixture.";
+    const tool = "● Ran (echo test) (ctrl+o to expand)";
+    try {
+      await f.start([prompt, tool]);
+      f.term.resize(79, 24);
+      await f.redraw([identity === "same" ? prompt : "> An older prompt.", tool, "  The new answer."]);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(identity === "same");
+      expect(f.inspect().actionableNotification).toBeNull();
+      f.tracker.dispose();
+      expect(f.term.markers).toHaveLength(0);
+    } finally { f.dispose(); }
+  });
+
+  it.each([false, true])("verifies a wrapped tool after Running changes wrap count, changed command %s", async (changed) => {
+    const f = agyProofFixture();
+    const command = "x".repeat(129) + "a";
+    try {
+      await f.start(["> Run one command.", `● Running (${command}) (ctrl+o to expand)`]);
+      expect(f.viewport().wrappedLines?.slice(1, 4)).toEqual([false, true, true]);
+      const ran = changed ? `● Ran (${command.slice(0, -1)}b) (ctrl+o to expand)` : `● Ran (${command}) (ctrl+o to expand)`;
+      await f.write("\x1b[2;1H\x1b[K" + ran + "\x1b[K\r\n\x1b[J" + f.frame(Array.from({ length: 28 }, (_, i) => `  Result line ${i}`)));
+      expect(f.term.buffer.active.getLine(3)?.isWrapped).toBe(false);
+      expect(f.viewport().baseY).toBeGreaterThan(3);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(!changed);
+    } finally { f.dispose(); }
+  });
+
+  it.each([false, true])("uses physical coordinates with blanks and a wrapped predecessor: %s", async (displaced) => {
+    const f = agyProofFixture();
+    const prompt = "> Send a short answer.";
+    try {
+      await f.start([prompt]);
+      const padding = displaced ? ["x".repeat(82), ...Array<string>(6).fill("")] : [];
+      await f.redraw([...padding, prompt, "  This is the current answer."]);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+    } finally { f.dispose(); }
+  });
+
+  it.each([
+    { seen: ["A"], next: ["A", "B"], done: true },
+    { seen: ["A"], next: ["B"], done: false },
+    { seen: ["A", "B"], next: ["B", "A"], done: false },
+    { seen: ["A", "B"], next: ["A", "A", "B"], done: false },
+    { seen: ["A", "B"], next: ["A", "B", "A"], done: false },
+    { seen: ["A"], next: ["A", "B"], running: true, done: false },
+    { seen: ["A"], next: ["A", "B"], noAnswer: true, done: false },
+  ])("requires the same ordered tool prefix after erase: $seen to $next $running $noAnswer", async (test) => {
+    const f = agyProofFixture();
+    const prompt = "> Run my commands.";
+    const tool = (id: string, running = false) => `● ${running ? "Running" : "Ran"} (echo ${id}) (ctrl+o to expand)`;
+    try {
+      await f.start([prompt, ...test.seen.map((id) => tool(id))]);
+      await f.redraw([
+        prompt,
+        ...test.next.map((id, i) => tool(id, Boolean(test.running) && i === test.next.length - 1)),
+        ...(test.noAnswer ? [] : ["  Here is the current answer."]),
+      ]);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(test.done);
+    } finally { f.dispose(); }
+  });
+
+  it.each([false, true])("holds a ready Agy turn while an earlier tool is Running, clipped %s", async (clipped) => {
+    const f = agyProofFixture();
+    const prompt = "> Run both tools.";
+    const first = "● Running (echo A) (ctrl+o to expand)";
+    const firstRan = "● Ran (echo A) (ctrl+o to expand)";
+    const secondRan = "● Ran (echo B) (ctrl+o to expand)";
+    try {
+      await f.start([prompt, first, "● Running (echo B) (ctrl+o to expand)"]);
+      const answer = clipped ? Array.from({ length: 112 }, (_, i) => `  Result line ${i}`) : ["  Here is the current answer."];
+      await f.write("\x1b[3;1H\x1b[J" + f.frame([secondRan, ...answer]));
+      const final = f.viewport();
+      expect(final.lines.includes(first)).toBe(!clipped);
+      const pending = f.tracker.onScreenSnapshot(final);
+      expect(pending.snapshot).toMatchObject({ status: "working", confirmedCompletion: false });
+      expect(pending.actionableNotification).toBeNull();
+
+      if (clipped) await f.redraw([prompt, firstRan, secondRan, "  Here is the current answer."]);
+      else await f.write("\x1b[2;1H\x1b[K" + firstRan);
+      expect(f.inspect().actionableNotification?.kind).toBe("done");
+      expect(f.inspect().actionableNotification).toBeNull();
+    } finally { f.dispose(); }
+  });
+
+  it("rejects earlier Running tool evidence without xterm and confines the veto to the submitted turn", () => {
+    const tracker = createAgentTurnTracker({ now: () => 10_000 });
+    const prompt = "> Run both tools.";
+    const first = "● Running (echo A) (ctrl+o to expand)";
+    const firstRan = "● Ran (echo A) (ctrl+o to expand)";
+    const secondRan = "● Ran (echo B) (ctrl+o to expand)";
+    const rule = "─".repeat(70);
+    const rendered = (lines: string[]) => screen([
+      ...lines, "  Here is the current answer.", rule, ">", rule, "? for shortcuts",
+    ]);
+    tracker.onAgentChanged("agy");
+    tracker.onRealSubmit("keyboard");
+    tracker.onScreenSnapshot(screen(["⣯ Generating..."]));
+    const pending = rendered([prompt, first, secondRan]);
+    expect(classifyLiveBottomWidget("agy", pending)?.completionEvidence).toBeUndefined();
+    expect(tracker.onScreenSnapshot(pending).actionableNotification).toBeNull();
+    expect(tracker.onScreenSnapshot(rendered([
+      "> An older prompt.", first, prompt, firstRan, secondRan,
+    ])).actionableNotification?.kind).toBe("done");
+    tracker.dispose();
+  });
+
+  it.each(["agy", "gemini"] as const)("does not count the generic Working bar as detached %s activity", (agent) => {
+    const tracker = createAgentTurnTracker({ now: () => 10_000 });
+    const rule = "─".repeat(70);
+    try {
+      tracker.onAgentChanged(agent);
+      tracker.onRealSubmit("keyboard");
+      expect(classifyLiveBottomWidget(agent, WORKING_BAR)).toBeNull();
+      tracker.onScreenSnapshot(WORKING_BAR);
+      expect(tracker.onScreenSnapshot(screen([
+        "> Run both tools.", "● Ran (echo A) (ctrl+o to expand)", "  Here is the current answer.",
+        rule, ">", rule, "? for shortcuts",
+      ])).actionableNotification).toBeNull();
+    } finally { tracker.dispose(); }
+  });
+
+  it.each([
+    { rows: ["  ```literal``` is one example."], done: true },
+    { rows: ["  ```text", "● Running (quoted output) (ctrl+o to expand)", "  ```"], done: true },
+    { rows: ["  ```text", "  The quote is still open."], done: false },
+  ])("recognizes Agy fence rows without treating inline code as an opener: $rows", async ({ rows, done }) => {
+    const f = agyProofFixture();
+    const prompt = "> Explain the example.";
+    try {
+      await f.start([prompt]);
+      await f.redraw([prompt, ...rows, "  Here is the current answer."]);
+      expect(f.inspect().actionableNotification?.kind === "done").toBe(done);
+    } finally { f.dispose(); }
+  });
+
+  it("proves a long scroll burst and distinguishes hidden structural rows with byte-identical viewports", async () => {
+    let tail: string[] | undefined;
+    for (const hidden of ["A status line", "> An unowned submitted prompt", "● Running (echo unexpected) (ctrl+o to expand)"]) {
+      const f = agyProofFixture();
+      try {
+        await f.start(["> Submit one prompt."]);
+        const getLine = vi.spyOn(f.term.buffer.active, "getLine");
+        const priorBase = f.term.buffer.active.baseY;
+        await f.write("\x1b[2;1H\x1b[J" + f.frame([
+          hidden, ...Array.from({ length: 112 }, (_, i) => `  Visible answer line ${i}`),
+        ]));
+        const retired = f.term.buffer.active.baseY - priorBase;
+        expect(retired).toBeGreaterThan(64);
+        expect(getLine.mock.calls.length).toBeLessThanOrEqual(2 * retired);
+        getLine.mockRestore();
+        const snap = f.viewport();
+        if (tail) expect(snap.lines).toEqual(tail);
+        else tail = snap.lines;
+        expect(f.tracker.onScreenSnapshot(snap).actionableNotification?.kind === "done").toBe(hidden === "A status line");
+      } finally { f.dispose(); }
+    }
+  });
+
+  it.each([64, 65])("caps fallback proof reads at 64 additional physical rows, needed %s", async (retired) => {
+    const f = agyProofFixture(24, 220, false);
+    try {
+      await f.start(["> Submit one prompt."]);
+      await f.write("\x1b[2;1H\x1b[J" + f.frame(Array.from({ length: retired + 19 }, (_, i) => `  Answer line ${i}`)));
+      const snap = f.viewport();
+      expect(snap.baseY).toBe(retired);
+      expect(f.tracker.onScreenSnapshot(snap).actionableNotification?.kind === "done").toBe(retired === 64);
+    } finally { f.dispose(); }
+  });
+
+  it("invalidates a pending Agy turn after scrollback trims its proof marker", async () => {
+    const f = agyProofFixture(24, 16);
+    try {
+      await f.start(["> Submit one prompt."]);
+      const marker = f.term.markers[0]!;
+      await f.write("\x1b[2;1H\x1b[J" + f.frame(Array.from({ length: 68 }, (_, i) => `  Answer line ${i}`)));
+      expect(marker.isDisposed).toBe(true);
+      expect(f.inspect().snapshot).toMatchObject({ status: "working", confirmedCompletion: false });
+    } finally { f.dispose(); }
+  });
+
+  it.each(["erase", "partial erase", "resize", "alternate", "session", "cancelled", "approval"])(
+    "does not complete clipped Agy output after %s invalidates the turn evidence",
+    async (kind) => {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 180 });
+      const tracker = createAgentTurnTracker({ now: () => 10_000 });
+      const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+      const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+      const rule = "─".repeat(70);
+      const ready = "? for shortcuts                                     auto · Gemini 4 Neon · xhigh";
+      const cancel = "esc to cancel                                       auto · Gemini 4 Neon · xhigh";
+      const frame = (rows: string[], footer: string) => [...rows, rule, ">", rule, footer].join("\r\n");
+      try {
+        tracker.onAgentChanged("agy");
+        await write(frame([], ready));
+        inspect();
+        tracker.onRealSubmit("keyboard");
+        await write("\x1b[3A\r\x1b[J" + frame(["> Run echo test.", "● Running (echo test) (ctrl+o to expand)", "⣯  Running command..."], cancel));
+        expect(inspect().snapshot.status).toBe("working");
+        const replaceTool = kind === "partial erase" ? "\x1b[6A\r\x1b[J" : "\x1b[5A\r\x1b[K";
+        const output = Array.from({ length: 28 }, (_, i) => `  Result line ${i + 1}.`);
+        await write(`${replaceTool}● Ran (echo test) (ctrl+o to expand)\r\n\x1b[J` + frame([
+          ...output,
+          ...(kind === "cancelled" ? ["  Request cancelled"] : []),
+        ], cancel));
+        expect(inspect().snapshot.status).toBe("working");
+        if (kind === "resize") term.resize(79, 24);
+        if (kind === "alternate") await write("\x1b[?1049h\x1b[?1049l");
+        if (kind === "session") {
+          tracker.onSessionEnd();
+          tracker.onSessionStart();
+          tracker.onAgentChanged("agy");
+        }
+        if (kind === "erase") await write("\x1b[2J\x1b[H" + frame(output, ready));
+        else if (kind === "approval") await write("\x1b[3A\r\x1b[JDo you want to run this command?\r\n❯ 1. Yes\r\n  2. No\r\nEnter to select · Esc to cancel");
+        else await write("\r\x1b[K" + ready);
+        const result = inspect();
+        if (kind === "approval") expect(result.snapshot.status).toBe("needs_approval");
+        expect(result.snapshot.confirmedCompletion).toBe(false);
+        expect(result.actionableNotification?.kind).not.toBe("done");
+        if (kind === "erase") {
+          await write("\x1b[2J\x1b[H" + frame([
+            "> Run echo test.", "● Ran (echo test) (ctrl+o to expand)", "  Result line 28.",
+          ], ready));
+          expect(inspect().actionableNotification?.kind).toBe("done");
+        }
+      } finally {
+        tracker.dispose();
+        term.dispose();
+      }
+    },
+  );
 
   it("completes genuine Agy 1.5.20 live interactive turns (both agy and gemini aliases), handles two consecutive identical replies and Escape cancel, and rejects negative lookalikes (P4 Agy live)", async () => {
     const shortRule = "─".repeat(60);

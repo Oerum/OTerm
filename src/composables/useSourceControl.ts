@@ -17,6 +17,7 @@ import {
   syncGitRepo,
   unstageGitPaths,
 } from "../lib/gitApi";
+import { createGitRefreshQueue } from "../lib/gitRefreshQueue";
 import type { GitBranchList, GitCommitEntry, GitOperation, GitSourceControlStatus } from "../types/git";
 import { GIT_OPERATION_LABELS } from "../types/git";
 
@@ -41,100 +42,167 @@ const emptyBranches = (): GitBranchList => ({
   remote: [],
 });
 
-export function useSourceControl(cwd: Ref<string | undefined>) {
+export function useSourceControl(cwd: Ref<string | undefined>, pollingEnabled: Readonly<Ref<boolean>>) {
   // ⚡ Bolt Optimization: Use shallowRef for Git status and branches as they are completely reassigned, preventing deep reactivity overhead on large git diffs or branch lists
   const status = shallowRef<GitSourceControlStatus>(emptyStatus());
   const branches = shallowRef<GitBranchList>(emptyBranches());
   // ⚡ Bolt Optimization: Use shallowRef for large arrays of commits to prevent deep reactivity overhead
   const history = shallowRef<GitCommitEntry[]>([]);
   const loadedCwd = ref<string | undefined>(undefined);
-  const loading = ref(false);
-  const operation = ref<GitOperation | null>(null);
+  const activeCheckout = ref<string>();
+  const operations = shallowRef<{ kind: GitOperation; scope: string }[]>([]);
+  const operation = computed(() => (
+    operations.value.find(({ kind, scope }) => kind !== "refresh" && scope === activeCheckout.value)?.kind
+    ?? operations.value.find(({ kind, scope }) => kind === "refresh" && scope === cwd.value)?.kind
+    ?? null
+  ));
+  const loading = computed(() => operation.value !== null);
   let refreshTimer: number | undefined;
-  let pollingInterval: number | undefined;
-  let requestId = 0;
+  let generation = 0;
+  let disposed = false;
+  const checkouts = new Map<string, string>();
+  const mutations = new Map<string, Set<Promise<void>>>();
+  const lastMutation = new Map<string, number>();
+  const waiting = new Map<string, { full: boolean; explicit: boolean; dispatching: boolean; result: Promise<void> }>();
+  let mutationRevision = 0;
 
   const operationLabel = computed(() =>
     operation.value ? GIT_OPERATION_LABELS[operation.value] : null,
   );
 
-  const busy = computed(() => loading.value || operation.value !== null);
-
-  async function loadBranches(root: string) {
-    try {
-      branches.value = await listGitBranches(root);
-    } catch {
-      branches.value = emptyBranches();
-    }
-  }
-
   const graphRefreshToken = ref(0);
 
-  async function refreshData(includeHistory = false) {
-    const path = cwd.value;
-    if (!path || path === "~") {
-      status.value = emptyStatus();
-      branches.value = emptyBranches();
-      history.value = [];
-      loadedCwd.value = path;
+  function clearData(path?: string) {
+    status.value = emptyStatus();
+    branches.value = emptyBranches();
+    history.value = [];
+    loadedCwd.value = path;
+  }
+
+  const refreshes = createGitRefreshQueue(async ({ full, explicit, scope: path }) => {
+    if (!path || path === "~" || cwd.value !== path || (!explicit && !pollingEnabled.value)) return;
+    const knownCheckout = checkouts.get(path);
+    if (knownCheckout && mutations.has(knownCheckout)) {
+      void waitForMutation(path, knownCheckout, full, explicit);
       return;
     }
 
-    const current = ++requestId;
+    const current = generation;
+    const readingAt = mutationRevision;
+    const isCurrent = () => current === generation && !disposed;
     try {
       const next = await getSourceControlStatus(path);
-      if (current !== requestId) return;
+      if (!isCurrent()) return;
+      const checkout = next.worktreeId ?? next.repoRoot;
+      if (checkout && next.repoRoot) {
+        checkouts.set(path, checkout);
+        checkouts.set(next.repoRoot, checkout);
+        activeCheckout.value = checkout;
+        if (mutations.has(checkout)) {
+          void waitForMutation(path, checkout, full, explicit);
+          return;
+        }
+        if ((lastMutation.get(checkout) ?? 0) > readingAt) {
+          void waitForMutation(path, checkout, full, explicit);
+          return;
+        }
+      } else {
+        activeCheckout.value = undefined;
+      }
       status.value = next;
       loadedCwd.value = path;
       if (next.isRepo && next.repoRoot) {
-        await loadBranches(next.repoRoot);
-        if (includeHistory) {
-          history.value = await getGitLog(next.repoRoot);
-        }
+        const [nextBranches, nextHistory] = await Promise.all([
+          listGitBranches(next.repoRoot).catch(emptyBranches),
+          full ? getGitLog(next.repoRoot) : null,
+        ]);
+        if (!isCurrent() || (checkout && (lastMutation.get(checkout) ?? 0) > readingAt)) return;
+        branches.value = nextBranches;
+        if (nextHistory) history.value = nextHistory;
         graphRefreshToken.value += 1;
       } else {
         branches.value = emptyBranches();
         history.value = [];
       }
     } catch {
-      if (current === requestId) {
-        status.value = emptyStatus();
-        branches.value = emptyBranches();
-        history.value = [];
-        loadedCwd.value = path;
-      }
+      if (isCurrent()) clearData(path);
     }
+  });
+
+  function waitForMutation(path: string, checkout: string, full: boolean, explicit: boolean) {
+    const existing = waiting.get(path);
+    if (existing && !existing.dispatching) {
+      existing.full ||= full;
+      existing.explicit ||= explicit;
+      return existing.result;
+    }
+    const resume = async () => {
+      let active = mutations.get(checkout);
+      while (active) {
+        await Promise.allSettled(active);
+        active = mutations.get(checkout);
+      }
+      try {
+        if (!disposed && cwd.value === path) {
+          entry.dispatching = true;
+          await refreshes.refresh(entry.full, entry.explicit, path);
+          const next = waiting.get(path);
+          if (next !== entry) await next?.result;
+        }
+      } finally {
+        if (waiting.get(path) === entry) waiting.delete(path);
+      }
+    };
+    const entry = { full, explicit, dispatching: false, result: Promise.resolve().then(resume) };
+    waiting.set(path, entry);
+    return entry.result;
   }
 
-  function scheduleRefresh(includeHistory = false) {
-    window.clearTimeout(refreshTimer);
-    refreshTimer = window.setTimeout(() => {
-      void refreshData(includeHistory);
-    }, 250);
+  function requestRefresh(path: string, full: boolean, explicit: boolean) {
+    const checkout = checkouts.get(path);
+    if (checkout && (waiting.get(path)?.dispatching === false || mutations.has(checkout))) {
+      return waitForMutation(path, checkout, full, explicit);
+    }
+    return refreshes.refresh(full, explicit, path).then(() => waiting.get(path)?.result);
   }
 
-  async function withBusy<T>(op: GitOperation, work: () => Promise<T>): Promise<T> {
-    operation.value = op;
-    loading.value = true;
+  async function withBusy<T>(op: GitOperation, scope: string, work: () => Promise<T>): Promise<T> {
+    const entry = { kind: op, scope };
+    operations.value = [...operations.value, entry];
     try {
       return await work();
     } finally {
-      operation.value = null;
-      loading.value = false;
+      operations.value = operations.value.filter((operation) => operation !== entry);
     }
   }
 
-  async function refreshNow(includeHistory = false) {
+  async function refreshNow(explicit: boolean) {
     window.clearTimeout(refreshTimer);
-    await withBusy("refresh", () => refreshData(includeHistory));
+    refreshTimer = undefined;
+    const path = cwd.value;
+    if (!path || path === "~") return;
+    if (explicit) await withBusy("refresh", path, () => requestRefresh(path, true, true));
+    else await requestRefresh(path, true, false);
   }
 
-  async function runAction(op: GitOperation, action: () => Promise<void>, includeHistory = false) {
-    await withBusy(op, async () => {
+  async function runAction(op: GitOperation, root: string, action: () => Promise<void>, includeHistory = false) {
+    const checkout = checkouts.get(root) ?? root;
+    await withBusy(op, checkout, async () => {
+      lastMutation.set(checkout, ++mutationRevision);
+      const mutation = Promise.resolve().then(action);
+      const active = mutations.get(checkout) ?? new Set();
+      active.add(mutation);
+      mutations.set(checkout, active);
       try {
-        await action();
+        await mutation;
       } finally {
-        await refreshData(includeHistory);
+        active.delete(mutation);
+        if (!active.size) mutations.delete(checkout);
+        lastMutation.set(checkout, ++mutationRevision);
+        const path = cwd.value;
+        if (path && activeCheckout.value === checkout) {
+          await requestRefresh(path, includeHistory, true);
+        }
       }
     });
   }
@@ -142,19 +210,19 @@ export function useSourceControl(cwd: Ref<string | undefined>) {
   async function stage(paths: string[]) {
     const root = status.value.repoRoot;
     if (!root || paths.length === 0) return;
-    await runAction("stage", () => stageGitPaths(root, paths));
+    await runAction("stage", root, () => stageGitPaths(root, paths));
   }
 
   async function unstage(paths: string[]) {
     const root = status.value.repoRoot;
     if (!root || paths.length === 0) return;
-    await runAction("unstage", () => unstageGitPaths(root, paths));
+    await runAction("unstage", root, () => unstageGitPaths(root, paths));
   }
 
   async function revert(paths: string[], untracked: boolean) {
     const root = status.value.repoRoot;
     if (!root || paths.length === 0) return;
-    await runAction("revert", () =>
+    await runAction("revert", root, () =>
       untracked ? revertUntrackedGitPaths(root, paths) : revertTrackedGitPaths(root, paths),
     );
   }
@@ -167,7 +235,7 @@ export function useSourceControl(cwd: Ref<string | undefined>) {
     const untracked = status.value.untracked.map((e) => e.path);
     if (!root || (tracked.length === 0 && untracked.length === 0)) return;
 
-    await runAction("revert", async () => {
+    await runAction("revert", root, async () => {
       if (tracked.length) await revertTrackedGitPaths(root, tracked);
       if (untracked.length) await revertUntrackedGitPaths(root, untracked);
     });
@@ -176,74 +244,84 @@ export function useSourceControl(cwd: Ref<string | undefined>) {
   async function revertHunk(path: string, hunkPatch: string, staged: boolean) {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("revert-hunk", () => revertGitHunk(root, path, hunkPatch, staged));
+    await runAction("revert-hunk", root, () => revertGitHunk(root, path, hunkPatch, staged));
   }
 
   async function stageHunk(path: string, hunkPatch: string) {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("stage-hunk", () => stageGitHunk(root, path, hunkPatch));
+    await runAction("stage-hunk", root, () => stageGitHunk(root, path, hunkPatch));
   }
 
   async function unstageHunk(path: string, hunkPatch: string) {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("unstage-hunk", () => unstageGitHunk(root, path, hunkPatch));
+    await runAction("unstage-hunk", root, () => unstageGitHunk(root, path, hunkPatch));
   }
 
   async function commit(message: string) {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("commit", () => commitGitChanges(root, message), true);
+    await runAction("commit", root, () => commitGitChanges(root, message), true);
   }
 
   async function fetch() {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("fetch", () => fetchGitRepo(root));
+    await runAction("fetch", root, () => fetchGitRepo(root));
   }
 
   async function pull() {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("pull", () => pullGitRepo(root), true);
+    await runAction("pull", root, () => pullGitRepo(root), true);
   }
 
   async function push(rootOverride?: string) {
     const root = rootOverride ?? status.value.repoRoot;
     if (!root) return;
-    await runAction("push", () => pushGitRepo(root), true);
+    await runAction("push", root, () => pushGitRepo(root), true);
   }
 
   async function sync(rootOverride?: string) {
     const root = rootOverride ?? status.value.repoRoot;
     if (!root) return;
-    await runAction("sync", () => syncGitRepo(root), true);
+    await runAction("sync", root, () => syncGitRepo(root), true);
   }
 
   async function switchBranch(branch: string, isRemote: boolean) {
     const root = status.value.repoRoot;
     if (!root) return;
-    await runAction("switch", () => switchGitBranchApi(root, branch, isRemote), true);
-  }
-
-  function startPolling() {
-    window.clearInterval(pollingInterval);
-    pollingInterval = window.setInterval(() => {
-      void refreshData(true);
-    }, 10000);
+    await runAction("switch", root, () => switchGitBranchApi(root, branch, isRemote), true);
   }
 
   watch(
     cwd,
-    () => {
-      scheduleRefresh(true);
-      startPolling();
+    (path) => {
+      generation += 1;
+      activeCheckout.value = path ? checkouts.get(path) : undefined;
+      clearData(!path || path === "~" ? path : undefined);
+      window.clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+      if (!path || path === "~" || !pollingEnabled.value) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (pollingEnabled.value) void requestRefresh(path, true, false);
+      }, 250);
     },
-    { immediate: true },
+    { immediate: true, flush: "sync" },
   );
 
+  const pollingInterval = window.setInterval(() => {
+    const path = cwd.value;
+    if (path && path !== "~" && pollingEnabled.value && !operation.value && refreshTimer === undefined && !refreshes.busy()) {
+      void requestRefresh(path, true, false);
+    }
+  }, 10000);
+
   onUnmounted(() => {
+    disposed = true;
+    refreshes.dispose();
     window.clearTimeout(refreshTimer);
     window.clearInterval(pollingInterval);
   });
@@ -257,8 +335,8 @@ export function useSourceControl(cwd: Ref<string | undefined>) {
     loading,
     operation,
     operationLabel,
-    busy,
-    refresh: () => refreshNow(true),
+    busy: loading,
+    refresh: (explicit = true) => refreshNow(explicit),
     stage,
     unstage,
     revert,
