@@ -155,7 +155,13 @@ async function handleKeydown(event: KeyboardEvent) {
       currentBindings.value[action] = newBind;
       pushAppToast(`Shortcut for "${actionLabels[action]}" updated`, "success");
     } catch (error) {
-      pushAppToast(error instanceof Error ? error.message : "Failed to save shortcut", "error");
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string" && error.trim()
+            ? error
+            : "Failed to save shortcut";
+      pushAppToast(message, "error");
     }
   }
 }

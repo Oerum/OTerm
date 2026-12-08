@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, nextTick, ref, ssrContextKey } from "vue";
 import KeyMappingSettingsPage from "./KeyMappingSettingsPage.vue";
 import keyMappingSource from "./KeyMappingSettingsPage.vue?raw";
+import { getKeybind } from "../../lib/keybindSettings";
 import {
   clientTestComponent,
   fireTestEvent,
@@ -205,6 +206,7 @@ describe("KeyMappingSettingsPage accessibility and recording lifecycle", () => {
     expect(windowStub.listenerCount()).toBe(0);
     expect(paletteBtn.props["aria-pressed"]).toBe(false);
     expect(testText(paletteBtn).trim()).toBe(originalText);
+    expect(getKeybind("command-palette")).toEqual({ ctrl: true, key: "k" });
     expect(pushAppToast).toHaveBeenCalledWith("Disk full", "error");
 
     // Escape cancels recording without saving.
@@ -225,6 +227,16 @@ describe("KeyMappingSettingsPage accessibility and recording lifecycle", () => {
     expect(testText(paletteBtn).trim()).toBe("Ctrl+P");
     expect(paletteBtn.props["aria-label"]).toBe("Change shortcut for Command Palette: Ctrl+P");
     expect(pushAppToast).toHaveBeenCalledWith('Shortcut for "Command Palette" updated', "success");
+
+    // Tauri string rejection preserves prior custom binding in both UI and settings cache.
+    invoke.mockRejectedValueOnce("Permission denied");
+    await fireTestEvent(paletteBtn, "click");
+    windowStub.dispatchCaptureKeydown({ key: "j", ctrlKey: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTick();
+    expect(testText(paletteBtn).trim()).toBe("Ctrl+P");
+    expect(getKeybind("command-palette").key).toBe("p");
+    expect(pushAppToast).toHaveBeenCalledWith("Permission denied", "error");
 
     // Clear search clears the query and restores focus to the search input.
     const focusSpy = vi.spyOn(searchInput, "focus");
