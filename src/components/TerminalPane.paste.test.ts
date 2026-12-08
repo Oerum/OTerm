@@ -13,9 +13,11 @@ import {
   classifyLiveBottomWidget,
   classifyTerminalInputSubmit,
   createAgentTurnTracker,
+  type AgentTurnTransition,
 } from "../lib/agentTurnTracker";
 import { prepareLiveScreenAnalysis } from "../lib/agentBottomWidgetClassifier";
 import { captureXtermLiveBottomScreen } from "../lib/terminalScreenCapture";
+import { createNotificationDispatchGuard, shouldMarkUnseenFromActionableAgent } from "../lib/terminalNotification";
 import { sameSourceControlAgentTarget, type SourceControlAgentTarget } from "../lib/sourceControlAgent";
 import {
   planShellCommandExitMarker,
@@ -26,6 +28,7 @@ import {
   commandHasAgentPromptArg,
   detectCliAgent,
   isAgentExitCommand,
+  readAgyLaunchLiteral,
   type CliAgentId,
 } from "../lib/terminalAgentMode";
 import { sendTerminalAgentPrompt } from "../lib/terminalAgentSend";
@@ -59,6 +62,7 @@ import {
   looksLikeTuiTransition,
 } from "../lib/terminalPrompt";
 import { createGenerationInputQueue } from "../lib/terminalInputQueue";
+import { shouldEnableTerminalPathInteractions } from "../lib/terminalLinkInteraction";
 
 const setupContent = parse(paneSource).descriptor.scriptSetup?.content ?? "";
 const setupAst = ts.createSourceFile("TerminalPane.ts", setupContent, ts.ScriptTarget.Latest, true);
@@ -72,6 +76,9 @@ const EXTRACTED_FUNCTIONS = [
   "isSlashAgentCommand",
   "planAugmentedEnterPayload",
   "commitActiveAgentTextSubmit",
+  "stageAgyWrite",
+  "runLiveScreenInspect",
+  "recordShellCommand",
   "tryAcknowledgeIntendedEarlyAgentLaunch",
   "inspectLiveAgentWriteSurface",
   "submitFromAgentComposer",
@@ -88,6 +95,10 @@ const EXTRACTED_FUNCTIONS = [
   "pasteGeminiClipboardImageToPrompt",
   "handleAgentNativePaste",
   "handleClipboardPaste",
+  "pathsInteractiveEnabled",
+  "onTerminalContextMenu",
+  "closePathMenu",
+  "pasteText",
   "onWindowPasteCapture",
   "sendAgentPrompt",
   "runProgrammaticCommand",
@@ -102,7 +113,9 @@ function compilePaneHandlers(): string {
     if (!decl) {
       throw new Error(`Expected function declaration ${name} in TerminalPane.vue`);
     }
-    return decl.getText(setupAst);
+    const text = decl.getText(setupAst);
+    return name === "recordShellCommand"
+      ? text.replace("function recordShellCommand(", "function recordShellCommandThroughPane(") : text;
   });
   return ts.transpileModule(declarations.join("\n"), {
     compilerOptions: {
@@ -174,15 +187,21 @@ interface PasteHarnessOptions {
   detectImpl?: (sessionId: string) => Promise<string | null | undefined>;
   writeImpl?: (sessionId: string, data: string) => Promise<void>;
   bootstrapImpl?: () => Promise<void>;
+  canSendImpl?: () => boolean;
+  onCapture?: () => void;
+  inspectOnSchedule?: boolean;
+  commitShellLaunch?: boolean;
 }
 
 interface CompiledPasteExports {
-  forwardTerminalInput: (data: string) => Promise<void>;
+  forwardTerminalInput: (data: string, opts?: { isMultilineOverride?: boolean }) => Promise<void>;
   handleClipboardPaste: (
     event?: unknown,
     options?: { fromShortcut?: boolean; geminiAltPaste?: boolean },
   ) => Promise<boolean>;
   onWindowPasteCapture: (event: unknown) => Promise<void>;
+  onTerminalContextMenu: (event: Pick<MouseEvent, "clientX" | "clientY" | "preventDefault">) => void;
+  pasteText: () => Promise<void>;
   appendToPrompt: (
     text: string,
     options?: { requirePathInteractions?: boolean },
@@ -199,6 +218,10 @@ interface CompiledPasteExports {
   flushPendingBootstrapInput: () => Promise<void>;
   getCursorState: () => { cursor: number; navigated: boolean; opaque: boolean } | undefined;
   setGeneration: (next: number) => void;
+  setAlternateClipboardAmbiguity: () => void;
+  replaceTerminal: (next: Terminal) => void;
+  runLiveScreenInspect: () => void;
+  recordShellCommandThroughPane: (...args: unknown[]) => void;
 }
 
 function createPasteHarness(opts: PasteHarnessOptions = {}) {
@@ -229,12 +252,14 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
   const lastNonEmptyDraft = { value: "" };
   const suggestion = { value: null as string | null };
   const terminal = opts.terminal ?? null;
+  const notifications: string[] = [];
+  const pathMenuOpen = { value: false };
 
   const bindings: Record<string, unknown> = {
     disposed: false,
     sessionLifecycle: {
       isEnding: () => false,
-      canSend: () => true,
+      canSend: () => opts.canSendImpl?.() ?? true,
     },
     terminalInputQueue,
     activeAgentId,
@@ -264,6 +289,8 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     promptClearSuppressUntil: { value: 0 },
     awaitingOutputSinceFocus: { value: false },
     lastSubmittedCommand: "",
+    capturingResponse: false,
+    responseBuffer: "",
     promptScanBuffer: "",
     launchError: { value: null },
     bootstrapAwaitingLayout: false,
@@ -276,7 +303,10 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     classifyLiveBottomWidget,
     prepareLiveScreenAnalysis,
     classifyTerminalInputSubmit,
-    captureXtermLiveBottomScreen,
+    captureXtermLiveBottomScreen: (term: Terminal) => {
+      opts.onCapture?.();
+      return captureXtermLiveBottomScreen(term);
+    },
     applyTerminalInputDraft,
     getTerminalSubmitBoundaries,
     mayEditAgentDraft,
@@ -286,6 +316,10 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     planTypedEnterExitMarker,
     planShellCommandExitMarker,
     commandHasAgentPromptArg,
+    readAgyLaunchLiteral,
+    detectCliAgent,
+    isRecordableCommand: (command: string) => Boolean(command.trim()),
+    emit: () => {},
     isAgentExitCommand,
     insertAgentPromptText,
     submitAgentComposerText,
@@ -293,7 +327,15 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     sendTerminalAgentPrompt,
     sameSourceControlAgentTarget,
     getAgentComposerDraft,
-    pathsInteractiveEnabled: () => true,
+    shouldEnableTerminalPathInteractions,
+    tuiModeActive: { value: false },
+    pathMenuOpen,
+    pathMenuX: { value: 0 },
+    pathMenuY: { value: 0 },
+    pathMenuPath: { value: null },
+    pathMenuIsUrl: { value: false },
+    pathMenuHasSelection: { value: false },
+    findTerminalLinkAtMouseEvent: () => null,
     getActiveDraft: () => resolveTerminalDraftInput(terminal, draftInput.value),
     getAutocompleteDraft: () => resolveTerminalAutocompleteInput(terminal, draftInput.value),
     closeAgentComposer: () => {
@@ -317,9 +359,12 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
       }
       agentChanges.push({ agentId: nextId, hasInitialPromptArg: changeOpts?.hasInitialPromptArg });
       tracker.onAgentChanged(nextId, changeOpts);
+      if (opts.inspectOnSchedule) exportsObj.runLiveScreenInspect();
     },
-    applyTurnTransition: () => {},
-    scheduleLiveScreenInspect: () => {},
+    applyTurnTransition: (transition: AgentTurnTransition) => {
+      if (transition.actionableNotification) notifications.push(transition.actionableNotification.kind);
+    },
+    scheduleLiveScreenInspect: () => { if (opts.inspectOnSchedule) exportsObj.runLiveScreenInspect(); },
     syncActiveAgentFromProcess: () => {},
     scheduleSuggestion: () => {},
     finalizeExchange: () => {},
@@ -334,7 +379,12 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
       data: string,
       preferredLine: string,
       armedAgentId: CliAgentId | null,
+      ...commit: unknown[]
     ) => {
+      if (opts.commitShellLaunch) {
+        exportsObj.recordShellCommandThroughPane(data, preferredLine, armedAgentId, ...commit);
+        return;
+      }
       if (!/[\r\n]/.test(data)) return;
       const command = normalizeSubmittedCommand(preferredLine);
       draftInput.value = "";
@@ -382,6 +432,8 @@ return {
   forwardTerminalInput,
   handleClipboardPaste,
   onWindowPasteCapture,
+  onTerminalContextMenu,
+  pasteText,
   appendToPrompt,
   acceptSuggestion,
   clearSuggestion,
@@ -390,8 +442,17 @@ return {
   sendAgentPrompt,
   runProgrammaticCommand,
   flushPendingBootstrapInput,
+  runLiveScreenInspect,
+  recordShellCommandThroughPane,
   getCursorState: () => rememberDraftInput._cursorState,
   setGeneration(next) { bootstrapGeneration = next; },
+  setAlternateClipboardAmbiguity() {
+    rememberDraftInput._altReturnAmbiguous = {
+      sessionId: localSessionId.value, generation: bootstrapGeneration,
+      agentId: activeAgentId.value, incarnation: terminalInputQueue.roleIncarnation()
+    };
+  },
+  replaceTerminal(next) { terminal = next; },
 };`,
   );
   const exportsObj = factory(...values) as CompiledPasteExports;
@@ -410,6 +471,8 @@ return {
     suggestion,
     tracker,
     writes,
+    notifications,
+    inspectLive: exportsObj.runLiveScreenInspect,
     shellRecords,
     agentChanges,
     clipboardQueue,
@@ -423,14 +486,19 @@ return {
     flushBootstrap: () => exportsObj.flushPendingBootstrapInput(),
     pendingQueueCount: () => terminalInputQueue.pendingCount(),
     getCursorState: () => exportsObj.getCursorState(),
+    setAlternateClipboardAmbiguity: exportsObj.setAlternateClipboardAmbiguity,
+    replaceTerminal: exportsObj.replaceTerminal,
     retireToSession(nextSessionId: string, nextGeneration: number) {
       localSessionId.value = nextSessionId;
       exportsObj.setGeneration(nextGeneration);
     },
-    send: (data: string) => exportsObj.forwardTerminalInput(data),
+    send: exportsObj.forwardTerminalInput,
     shortcutPaste: () =>
       exportsObj.handleClipboardPaste(undefined, { fromShortcut: true }),
     contextMenuPaste: () => exportsObj.handleClipboardPaste(),
+    openContextMenu: exportsObj.onTerminalContextMenu,
+    isContextMenuOpen: () => pathMenuOpen.value,
+    pasteFromOpenMenu: exportsObj.pasteText,
     browserPaste: (event: {
       target?: unknown;
       clipboardData?: unknown;
@@ -455,6 +523,2102 @@ return {
     completeReply,
   };
 }
+
+describe("Agy submission evidence at the physical PTY write", () => {
+  it.each(["agy", "gemini"] as const)("retires %s's unpainted receipt on real non-idle screens and preserves later choosers", async (agent) => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H", ready = [rail, ">", rail, "? for shortcuts"];
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const screens = [
+      { status: "needs_approval", rows: ["Do you want to proceed?", "Permission required to run shell command", rail, ">", rail, "Enter to confirm · Esc to cancel"], caret: 4 },
+      { status: "needs_input", rows: ["Waiting for your answer", rail, ">", rail, "Enter to submit · Esc to cancel"], caret: 3 },
+      { status: "blocked", rows: ["■ Rate limit exceeded", ...ready], caret: 3 },
+      { status: "working", rows: ["⣯ Generating...", rail, ">", rail, "esc to cancel"], caret: 3 },
+    ];
+    for (const screen of screens) {
+      const term = new Terminal({ allowProposedApi: true, rows: 14, cols: 100 });
+      const paint = (rows: string[], caret: number, x = 3) => new Promise<void>(complete => {
+        term.write(clear + rows.join("\r\n") + `\x1b[${caret};${x}H`, complete);
+      });
+      const h = createPasteHarness({ agentId: agent, terminal: term });
+      try {
+        await paint(ready, 2);
+        h.inspectLive();
+        await h.send("\x1b[200~1. Allow once\n2. Deny\x1b[201~");
+        expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+        await paint(screen.rows, screen.caret);
+        h.inspectLive();
+        expect(h.tracker.snapshot().status).toBe(screen.status);
+        expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBe(true);
+        expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeUndefined();
+        await paint(["Step summary", rail, "> 1. Allow once", "  2. Deny", rail, "Enter to select · Esc to cancel"], 3, 5);
+        const chooser = h.tracker.prepareAcknowledgedScreen(captureXtermLiveBottomScreen(term), agent, scope);
+        expect(chooser.analysis.menu).not.toBeNull();
+        await paint(ready, 2);
+        h.inspectLive();
+        expect(h.tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), agent, scope, {
+          kind: "prompt", standaloneEnter: true, confirmEmptyField: () => true,
+        })).toBeNull();
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("retires %s's receipt after clipboard writes that cannot settle the draft", async (agent) => {
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const rail = "─".repeat(70);
+    for (const scenario of ["rejected while opening composer", "accepted while opening composer", "rejected on alternate ambiguity",
+      "accepted on alternate ambiguity", "rejected after write readiness changes", "accepted after write readiness changes", "unrelated new session", "unrelated new role"]) {
+      const term = new Terminal({ allowProposedApi: true, rows: 14, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const replacementScope = scenario === "unrelated new role" ? { ...scope, roleIncarnation: 2 } : { ...scope, sessionId: "session-b", generation: 11 };
+      let canSend = true;
+      const h = createPasteHarness({ agentId: agent, terminal: term, canSendImpl: () => canSend, writeImpl: async (_session, data) => {
+        if (data !== "extra") return;
+        if (scenario.startsWith("unrelated")) {
+          if (scenario === "unrelated new session") h.retireToSession(replacementScope.sessionId, replacementScope.generation);
+          else {
+            h.setActiveAgent(agent === "agy" ? "gemini" : "agy");
+            h.setActiveAgent(agent);
+          }
+          h.tracker.clearAcknowledgedDraft();
+          const proof = h.tracker.prepareAgyDraftInput(agent, replacementScope, { screen: captureXtermLiveBottomScreen(term), completeEmpty: true });
+          h.tracker.onAcknowledgedDraftInput("\x1b[200~Fresh draft\nNew session\x1b[201~", { ...replacementScope, agyProof: proof });
+        } else if (scenario.includes("composer")) h.agentComposerOpen.value = true;
+        else if (scenario.includes("ambiguity")) h.setAlternateClipboardAmbiguity();
+        else canSend = false;
+        if (scenario.startsWith("rejected")) throw new Error("Rejected PTY write");
+      } });
+      try {
+        await write("\x1b[2J\x1b[H" + [rail, ">", rail, "? for shortcuts"].join("\r\n") + "\x1b[2;3H");
+        h.inspectLive();
+        await h.send("\x1b[200~Prior draft\nExpected continuation\x1b[201~");
+        expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+        const paste = h.shortcutPaste();
+        await tick();
+        h.clipboardQueue[0]!.resolve("extra");
+        await paste;
+        expect(h.writes.some(write => write.data === "extra"), scenario).toBe(!scenario.startsWith("rejected"));
+        if (scenario.startsWith("unrelated")) {
+          expect(h.tracker.prepareAgyDraftInput(agent, replacementScope)).toBeDefined();
+        } else {
+          expect(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation), scenario).toEqual(["Prior draft", "Expected continuation"]);
+          expect(h.tracker.prepareAgyDraftInput(agent, scope), scenario).toBeUndefined();
+          expect(h.tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), agent, scope, {
+            kind: "prompt", standaloneEnter: true, confirmEmptyField: () => true,
+          })).toBeNull();
+        }
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("settles %s's generated and direct writes against the terminal that dispatched them", async (agent) => {
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const target: SourceControlAgentTarget = { ...scope, scopeKey: "pane:pane-test", paneId: "pane-test", cwd: "/repo", repoRoot: "/repo", agentId: agent };
+    const rail = "─".repeat(70), ready = [rail, ">", rail, "? for shortcuts"];
+    const draft = "line1\nline2";
+    const paste = `\x1b[200~${draft}\x1b[201~`;
+    for (const [route, interruption] of [
+      ["composer", "readiness"], ["source", "readiness"], ["composer", "replacement"], ["source", "replacement"],
+      ["append", "reject"], ["suggestion", "reject"],
+    ] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 14, cols: 100 });
+      const replacement = new Terminal({ allowProposedApi: true, rows: 14, cols: 100 });
+      const paint = (terminal: Terminal, rows: string[], y: number, x: number) => new Promise<void>(complete => {
+        terminal.write("\x1b[2J\x1b[H" + rows.join("\r\n") + `\x1b[${y};${x}H`, complete);
+      });
+      let payloadWritten = false;
+      let afterPayload = 0;
+      let directWriteAttempted = false;
+      const h = createPasteHarness({ agentId: agent, terminal: term, sourceControlTarget: target,
+        canSendImpl: () => !payloadWritten || interruption !== "readiness" || afterPayload++ === 0,
+        writeImpl: async (_session, data) => {
+          if (route === "append" || route === "suggestion") {
+            if (data === paste) return;
+            directWriteAttempted = true;
+            throw new Error("Rejected PTY write");
+          }
+          expect(data).toBe(paste);
+          payloadWritten = true;
+          if (interruption !== "replacement") return;
+          h.replaceTerminal(replacement);
+          const proof = h.tracker.prepareAgyDraftInput(agent, scope, { screen: captureXtermLiveBottomScreen(replacement), completeEmpty: true });
+          h.tracker.onAcknowledgedDraftInput("\x1b[200~New terminal\nFresh draft\x1b[201~", { ...scope, agyProof: proof });
+        },
+      });
+      try {
+        await paint(term, ready, 2, 3);
+        await paint(replacement, ready, 2, 3);
+        h.inspectLive();
+        if (route === "append" || route === "suggestion") {
+          await h.send(paste);
+          await paint(term, [rail, "> line1", "  line2", rail, "? for shortcuts"], 3, 8);
+          expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+          if (route === "append") expect(await h.appendToPrompt("extra", { requirePathInteractions: false })).toBe(false);
+          else {
+            h.setSuggestionValue(`${draft} extra`);
+            expect(await h.acceptSuggestion()).toBe(false);
+          }
+          expect.soft(directWriteAttempted, route).toBe(true);
+        } else {
+          await expect(route === "composer" ? h.submitFromAgentComposer(draft) : h.sendAgentPrompt(draft, target)).rejects.toThrow();
+          expect(payloadWritten, route).toBe(true);
+        }
+        if (interruption === "replacement") {
+          expect.soft(h.tracker.prepareAgyDraftInput(agent, scope), route).toBeDefined();
+          expect.soft(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation)).toEqual(["New terminal", "Fresh draft"]);
+        } else expect.soft(h.tracker.prepareAgyDraftInput(agent, scope), route).toBeUndefined();
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        expect(replacement.markers).toHaveLength(0);
+        term.dispose();
+        replacement.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("stages %s's ACKed multiline input before the first echo", async (agent) => {
+    const text = "Inspect the fixture.\n\nReport the current result.";
+    const echo = ["> Inspect the fixture.", "", "  Report the current result."];
+    const paste = `\x1b[200~${text}\x1b[201~`;
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const target: SourceControlAgentTarget = { ...scope, scopeKey: "pane:pane-test", paneId: "pane-test", cwd: "/repo", repoRoot: "/repo", agentId: agent };
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const frame = (body: string[], working = false, editor = ">") => [
+      ...body, rail, editor, rail, working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n") + `\x1b[${body.length + 2};${editor === ">" ? 3 : editor.length + 1}H`;
+    for (const route of ["raw", "composer", "source", "fifo", "native", "sync-only", "occupied before paste", "wrong echo", "clipboard wire mismatch"]) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const staged: boolean[] = [];
+      let captures = 0;
+      let canSend = route !== "fifo";
+      const dirtyPaste = paste.replace("Report", "\x1b[201~Report");
+      const h = createPasteHarness({ agentId: agent, terminal: term, sourceControlTarget: target, canSendImpl: () => canSend,
+        onCapture: () => { captures += 1; }, writeImpl: async (_session, data) => {
+        if (data === "\r") staged.push(h.tracker.hasStagedAgySubmission());
+        else expect(data).toBe(route === "clipboard wire mismatch" ? dirtyPaste : paste);
+      } });
+      try {
+        await write(clear + frame([], false, route === "occupied before paste" ? "> Foreign draft" : ">"));
+        h.inspectLive();
+        captures = 0;
+        if (route === "composer") await h.submitFromAgentComposer(text);
+        else if (route === "source") await h.sendAgentPrompt(text, target);
+        else if (route === "fifo") {
+          await h.send(paste);
+          await h.send("\r");
+          expect(h.pendingBootstrapInput).toHaveLength(2);
+          canSend = true;
+          await h.flushBootstrap();
+        }
+        else {
+          if (route === "sync-only") h.tracker.syncAcknowledgedDraft(text, text.length, scope);
+          else if (route === "native" || route === "clipboard wire mismatch") {
+            const insertion = h.shortcutPaste();
+            await tick();
+            h.clipboardQueue[0]!.resolve(route === "native" ? text : text.replace("Report", "\x1b[201~Report"));
+            expect(await insertion).toBe(true);
+          }
+          else await h.send(paste);
+          if (route === "occupied before paste") await write(clear + frame([]));
+          expect(h.notifications).toEqual([]);
+          await h.send("\r");
+        }
+        const qualified = route !== "sync-only" && route !== "occupied before paste" && route !== "clipboard wire mismatch";
+        expect(staged, route).toEqual([qualified]);
+        if (route === "raw" || route === "fifo") expect(captures, route).toBe(2);
+        if (route === "composer" || route === "source") expect(captures, route).toBe(3);
+        const rendered = route === "wrong echo" ? [...echo.slice(0, -1), "  Different report."] : echo;
+        await write(clear + frame([...rendered, "⣯ Generating..."], true));
+        h.inspectLive();
+        await write(clear + frame([...rendered, "  The build passed."]));
+        h.inspectLive();
+        h.inspectLive();
+        expect(h.notifications, route).toEqual(qualified && route !== "wrong echo" ? ["done"] : []);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's eligible ACK lineage bounded and retires it on observed changes", async (agent) => {
+    const text = "Inspect the fixture.\nReport the current result.";
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const frame = (editor: string) => [rail, editor, rail, "? for shortcuts"].join("\r\n") + `\x1b[2;${editor === ">" ? 3 : editor.length + 1}H`;
+    for (const scenario of ["exact chunks", "foreign field", "setter restore", "resize round-trip", "buffer round-trip",
+      "parse during payload ACK", "rejected Enter", "pure foreign query", "role change", "matched draft vanished"]) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const staged: boolean[] = [];
+      let captures = 0;
+      const h = createPasteHarness({ agentId: agent, terminal: term, onCapture: () => { captures += 1; }, writeImpl: async (_session, data) => {
+        if (data === "\r") {
+          staged.push(h.tracker.hasStagedAgySubmission());
+          if (scenario === "rejected Enter" && staged.length === 1) throw new Error("Rejected PTY write");
+        } else if (scenario === "parse during payload ACK") h.tracker.onParsedOutput();
+      } });
+      try {
+        await write(clear + frame(">"));
+        h.inspectLive();
+        captures = 0;
+        if (scenario === "exact chunks") {
+          for (const char of "Inspect the fixture.") await h.send(char);
+          await h.send("\x1b\r");
+          for (const char of "Report the current result.") await h.send(char);
+          expect(captures).toBe(1);
+        } else await h.send(`\x1b[200~${text}\x1b[201~`);
+        expect(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation)).toEqual(text.split("\n"));
+        if (scenario === "foreign field" || scenario === "pure foreign query") {
+          await write("\x1b[H\x1b[J" + frame("> Occupied by another draft"));
+          if (scenario === "foreign field") h.inspectLive();
+          else h.tracker.prepareAcknowledgedScreen(captureXtermLiveBottomScreen(term), agent, scope);
+          await write("\x1b[H\x1b[J" + frame(">"));
+        } else if (scenario === "setter restore") h.tracker.syncAcknowledgedDraft(text, text.length, scope);
+        else if (scenario === "matched draft vanished") {
+          await write("\x1b[H\x1b[J" + [rail, "> Inspect the fixture.", "  Report the current result.", rail, "? for shortcuts"].join("\r\n") + "\x1b[3;12H");
+          h.inspectLive();
+          await write("\x1b[H\x1b[J" + frame(">"));
+        }
+        else if (scenario === "resize round-trip") {
+          term.resize(81, 24);
+          term.resize(80, 24);
+        } else if (scenario === "buffer round-trip") await write("\x1b[?1049h\x1b[?1049l");
+        else if (scenario === "role change") {
+          h.setActiveAgent(agent === "agy" ? "gemini" : "agy");
+          h.setActiveAgent(agent);
+          h.tracker.syncAcknowledgedDraft(text, text.length, scope);
+        }
+        await h.send("\r");
+        if (scenario === "rejected Enter") await h.send("\r");
+        const qualifies = scenario === "exact chunks" || scenario === "pure foreign query" || scenario === "rejected Enter";
+        expect(staged, scenario).toEqual(scenario === "rejected Enter" ? [true, false] : [qualifies]);
+        expect(h.notifications).toEqual([]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("lets a real chooser supersede %s's retired draft between screen polls", async (agent) => {
+    const rail = "─".repeat(70), ready = "? for shortcuts", clear = "\x1b[2J\x1b[H";
+    const active = ["> first", "● Running (npm test) (ctrl+o to expand)"];
+    const authored = ["> 1. Allow once", "  2. Deny"];
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const rateLimit = "■ Rate limit exceeded";
+    const frame = (rows: string[], caret: string, footer = ready) => [rail, ...rows, rail, footer].join("\r\n") + `\x1b[${caret}H`;
+    const lowerEditor = "\x1b[3;1H\x1b[J";
+    for (const scenario of [
+      "blocked sampled", "blocked before first erase", "delayed append",
+      "retired clear", "retired foreign", "retired blocked", "sampled clear", "live receipt",
+    ] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 14, cols: 100, scrollback: 200 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const h = createPasteHarness({ agentId: agent, terminal: term });
+      const lost = () => h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost;
+      try {
+        await write(clear + frame([">"], "2;3"));
+        h.inspectLive();
+        await h.send("first\r");
+        await write(clear + [...active, frame([">"], "4;3")].join("\r\n"));
+        h.inspectLive();
+
+        if (scenario === "delayed append") {
+          await h.send("\x1b[200~1. Allow once\x1b[201~");
+          await write(lowerEditor + frame([authored[0]!], "4;16"));
+          h.inspectLive();
+          await h.send("\x1b\r2. Deny");
+          h.inspectLive();
+          expect(lost()).toBeUndefined();
+          expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeUndefined();
+          await write(lowerEditor + frame(authored, "5;10"));
+          h.inspectLive();
+        } else {
+          await h.send("\x1b[200~1. Allow once\n2. Deny\x1b[201~");
+          const blocked = scenario.startsWith("blocked") || scenario === "sampled clear";
+          await write(lowerEditor + (blocked ? rateLimit + "\r\n" : "") + frame(authored, blocked ? "6;10" : "5;10"));
+          if (scenario !== "blocked before first erase") h.inspectLive();
+          if (scenario.startsWith("retired")) h.tracker.retireAgyDraftReceipt();
+        }
+        expect(lost()).toBeUndefined();
+
+        if (scenario === "blocked before first erase") {
+          await write(clear + [...active, frame([">"], "4;3")].join("\r\n"));
+        } else if (scenario === "retired foreign") {
+          await write(lowerEditor + frame(["> different prompt"], "4;19"));
+        } else if (scenario === "retired blocked") {
+          await write(lowerEditor + rateLimit + "\r\n" + frame([">"], "5;3"));
+        } else {
+          await write(lowerEditor + frame([">"], "4;3"));
+        }
+        if (scenario === "sampled clear") h.inspectLive();
+
+        // The next parser erase must see the outgoing field before the semantic poll sees the chooser.
+        await write(clear + frame(["❯ 1. Allow once", authored[1]!], "2;5", "Enter to select · Esc to cancel"));
+        expect.soft(lost(), scenario).toBe(true);
+        const screen = captureXtermLiveBottomScreen(term);
+        const prepared = h.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+        expect.soft(prepared.analysis.menu, scenario).not.toBeNull();
+        expect.soft(prepared.analysis.matchedAcknowledgedDraft, scenario).toBeFalsy();
+        const prior = h.notifications.length;
+        h.inspectLive();
+        h.inspectLive();
+        expect.soft(h.tracker.snapshot().status, scenario).toBe("needs_input");
+        expect.soft(h.notifications.slice(prior), scenario).toEqual(["needs_input"]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("lets %s recover the exact current draft after delayed edit echo", async (agent) => {
+    const rail = "─".repeat(70);
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    for (const [first, edit, last, expected] of [
+      ["a", "b", "\x1b\rc", "ab\nc"],
+      ["a\nb", "\x1b\r", "c", "a\nb\nc"],
+      ["a\nbc", "\x7f", "", "a\nb"],
+      ["a\nb", "!", "", "a\nb!"],
+    ] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const frame = (transcript: string[], editor: string[], working = false) =>
+        "\x1b[H\x1b[J" + [...transcript, rail, ...editor, rail, working ? "esc to cancel" : "? for shortcuts"].join("\r\n") +
+        `\x1b[${transcript.length + editor.length + 1};${editor[editor.length - 1]!.length + 1}H`;
+      const echo = (draft: string) => draft.split("\n").map((line, i) => (i ? "  " : "> ") + line);
+      const staged: boolean[] = [];
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === "\r") staged.push(h.tracker.hasStagedAgySubmission());
+      } });
+      try {
+        await write(frame([], ["> "]));
+        h.inspectLive();
+        await h.send(first.includes("\n") ? `\x1b[200~${first}\x1b[201~` : first);
+        await write(frame([], echo(first)));
+        h.inspectLive();
+        h.inspectLive();
+        expect(h.tracker.prepareAgyDraftInput(agent, scope), first).toBeDefined();
+        await h.send(edit);
+        h.inspectLive();
+        expect.soft(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost, edit).toBeUndefined();
+        expect(h.tracker.prepareAgyDraftInput(agent, scope), edit).toBeUndefined();
+        if (last.startsWith("\x1b\r")) {
+          await h.send("\x1b\r");
+          await h.send(last.slice(2));
+        } else if (last) await h.send(last);
+        await write(frame([], echo(expected)));
+        h.inspectLive();
+        const prepared = h.tracker.prepareAcknowledgedScreen(captureXtermLiveBottomScreen(term), agent, scope);
+        expect.soft(prepared.analysis.matchedAcknowledgedDraft, edit).toBe(true);
+        await h.send("\r");
+        expect.soft(staged, edit).toEqual([true]);
+        await write(frame([...echo(expected), "⣯ Generating..."], ["> "], true));
+        h.inspectLive();
+        await write(frame([...echo(expected), "  Current answer."], ["> "]));
+        h.inspectLive();
+        h.inspectLive();
+        expect.soft(h.notifications, edit).toEqual(["done"]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("requires physical evidence to keep %s's unseen empty-field receipt", async (agent) => {
+    const rail = "─".repeat(70);
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    for (const [body, caret, survives] of [
+      [[">"], "2;2", true],
+      [[">"], "2;3", true],
+      [["> "], "2;3", true],
+      [[">", ""], "2;3", true],
+      [[">"], "2;9", false],
+      [[">   "], "2;3", false],
+      [["> \x1b[8mconcealed\x1b[0m"], "2;3", false],
+      [[">", "\x1b[8mconcealed\x1b[0m"], "2;3", false],
+      [[">", " "], "2;3", false],
+    ] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 14, cols: 100 });
+      const frame = (input: readonly string[], cursor: string) => new Promise<void>(complete => {
+        term.write("\x1b[H\x1b[J" + [rail, ...input, rail, "? for shortcuts"].join("\r\n") + `\x1b[${cursor}H`, complete);
+      });
+      const staged: boolean[] = [];
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === "\r") staged.push(h.tracker.hasStagedAgySubmission());
+      } });
+      try {
+        await frame([">"], "2;3");
+        h.inspectLive();
+        await h.send("\x1b[200~alpha\nbeta\x1b[201~");
+        expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+        await frame(body, caret);
+        const sample = captureXtermLiveBottomScreen(term);
+        h.tracker.prepareAcknowledgedScreen(sample, agent, scope);
+        expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+        expect(JSON.stringify(sample)).not.toContain("concealed");
+        h.inspectLive();
+        expect.soft(Boolean(h.tracker.prepareAgyDraftInput(agent, scope)), [body, caret].join()).toBe(survives);
+        await frame([">"], "2;3");
+        await h.send("\r");
+        expect.soft(staged, [body, caret].join()).toEqual([survives]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("settles 20 receipt-history and exact edit combinations for %s", async (agent) => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const sequences = [
+      { start: "Line Ax", steps: ["\x7f", "\x1b\r", "Line B"], lines: ["Line A", "Line B"] },
+      { start: "Line A", steps: ["\x1b\r", "Line Bx", "\x7f"], lines: ["Line A", "Line B"] },
+      { start: "Lne A", steps: ["\x1b[D".repeat(4), "i", "\x05", "\x1b\r", "Line B"], lines: ["Line A", "Line B"] },
+      { start: "Line A 🚀", steps: ["\x7f", "\x1b\r", "Line B"], lines: ["Line A ", "Line B"] },
+      { start: "Line Ax", steps: ["\x1b[D", "\x1b[3~", "\x1b\r", "Line B"], lines: ["Line A", "Line B"] },
+    ];
+    let cases = 0;
+    for (const [sequence, { start, steps, lines }] of sequences.entries()) {
+      for (const history of ["unseen", "wiped", "retired", "sync-only"] as const) {
+        const term = new Terminal({ allowProposedApi: true, rows: 18, cols: 100 });
+        const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+        const frame = (transcript: string[], editor: string, working = false) => clear +
+          [...transcript, rail, editor, rail, working ? "esc to cancel" : "? for shortcuts"].join("\r\n") +
+          `\x1b[${transcript.length + 2};${Math.max(3, editor.length + 1)}H`;
+        let staged = false;
+        const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_id, data) => {
+          if (data === "\r") staged = h.tracker.hasStagedAgySubmission();
+        } });
+        const id = `${sequence}/${history}`, succeeds = history === "unseen";
+        try {
+          await write(frame([], ">"));
+          h.inspectLive();
+          if (history === "sync-only") h.tracker.syncAcknowledgedDraft(start, start.length, scope);
+          else await h.send(start);
+          if (history === "wiped") {
+            await write(frame([], `> ${start}`));
+            h.inspectLive();
+            await write(frame([], ">"));
+            h.inspectLive();
+          } else if (history === "retired") h.tracker.retireAgyDraftReceipt();
+          for (const data of steps) await h.send(data, data === "\x1b\r" ? { isMultilineOverride: true } : undefined);
+          const draft = h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation);
+          if (succeeds) expect(draft, id).toMatchObject({ lines, exactCaret: true, cursorLine: 1, cursorCol: 6, uncertainEdit: false });
+          expect(h.writes.slice(history === "sync-only" ? 0 : 1).map(w => w.data), id).toEqual(steps);
+          await h.send("\r");
+          expect.soft(staged, id).toBe(succeeds);
+          const echo = [`> ${lines[0]}`, `  ${lines[1]}`];
+          await write(frame([...echo, "⣯ Generating..."], ">", true));
+          h.inspectLive();
+          await write(frame([...echo, "  Full answer."], ">"));
+          h.inspectLive();
+          h.inspectLive();
+          expect.soft(h.notifications, id).toEqual(succeeds ? ["done"] : []);
+          cases += 1;
+        } finally {
+          h.tracker.dispose();
+          expect(term.markers).toHaveLength(0);
+          term.dispose();
+        }
+      }
+    }
+    expect(cases).toBe(20);
+  });
+
+  it.each(["agy", "gemini"] as const)("authenticates %s's mixed edit and first-submit transport", async (agent) => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const scenes = [
+      { label: "shift enter", changes: ["\n", "Line B"], lines: ["", "Line B"], submit: "\r", staged: true },
+      { label: "mixed", changes: ["Line A\x1b\rLine B"], lines: ["Line A", "Line B"], submit: "\r", staged: true },
+      { label: "mixed motion", changes: ["Lne A" + "\x1b[D".repeat(4) + "i\x05\x1b\rLine B"], lines: ["Line A", "Line B"], submit: "\r", staged: true },
+      { label: "first pending edit", changes: ["Line A"], lines: ["Line A", "Line B"], submit: "\x1b\rLine B\r", staged: true },
+      { label: "pending edit after Shift+Enter", changes: ["\n"], initialDraft: ["", ""], lines: ["", "Line B"], submit: "Line B\r", staged: true },
+      { label: "pending edit after Alt+Enter", changes: ["\x1b\r"], initialDraft: ["", ""], lines: ["", "Line B"], submit: "Line B\r", staged: true },
+      { label: "pending edit after space", changes: [" "], initialDraft: [" "], lines: [" Line B"], submit: "Line B\r", staged: true },
+      { label: "pending new line after space", changes: [" "], initialDraft: [" "], lines: [" ", "Line B"], submit: "\x1b\rLine B\r", staged: true },
+      { label: "sync-only pending", changes: [], lines: ["Line A", "Line B"], submit: "\x1b\rLine B\r", staged: false },
+      { label: "later pending edit", changes: ["Line A"], lines: ["Line A", "Line B"], submit: "\r\x1b\rLine B\r", staged: true },
+      { label: "rejected first pending edit", changes: ["Line A"], lines: ["Line A", "Line B"], submit: "\x1b\rLine B\r", staged: true, reject: true },
+    ];
+    for (const { label, changes, initialDraft, lines, submit, staged, reject } of scenes) for (const queued of
+      initialDraft || ["shift enter", "mixed", "first pending edit"].includes(label) ? [false, true] : [false]) {
+      const term = new Terminal({ allowProposedApi: true, rows: 18, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const frame = (transcript: string[], working = false) => clear +
+        [...transcript, rail, ">", rail, working ? "esc to cancel" : "? for shortcuts"].join("\r\n") +
+        `\x1b[${transcript.length + 2};3H`;
+      const dispatched: string[] = [];
+      let stagedOnWrite = false;
+      let canSend = !queued;
+      const h = createPasteHarness({ agentId: agent, terminal: term, canSendImpl: () => canSend, writeImpl: async (_id, data) => {
+        dispatched.push(data);
+        if (data === submit) {
+          if (submit === "\r") expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation), label)
+            .toMatchObject({ lines, exactCaret: true, cursorLine: 1, cursorCol: 6, uncertainEdit: false });
+          if (initialDraft) expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation), label)
+            .toMatchObject({ lines: initialDraft, exactCaret: true, cursorLine: initialDraft.length - 1,
+              cursorCol: initialDraft[initialDraft.length - 1]!.length, uncertainEdit: false });
+          stagedOnWrite = h.tracker.hasStagedAgySubmission();
+          if (reject) throw new Error("Rejected PTY write");
+        }
+      } });
+      try {
+        await write(frame([]));
+        h.inspectLive();
+        if (label === "sync-only pending") h.tracker.syncAcknowledgedDraft("Line A", 6, scope);
+        for (const data of changes) await h.send(data, data === "\n" ? { isMultilineOverride: true } : undefined);
+        await h.send(submit);
+        if (queued) {
+          expect(h.pendingBootstrapInput.map(item => item.payload), label).toEqual([...changes, submit]);
+          canSend = true;
+          await h.flushBootstrap();
+        }
+        expect(dispatched, label).toEqual([...changes, submit]);
+        expect.soft(stagedOnWrite, label).toBe(staged);
+        const echo = lines.map((line, idx) => idx === 0 ? (line ? `> ${line}` : ">") : `  ${line}`);
+        await write(frame([...echo, "⣯ Generating..."], true));
+        h.inspectLive();
+        await write(frame([...echo, "  Full answer."]));
+        h.inspectLive();
+        h.inspectLive();
+        expect.soft(h.notifications, label).toEqual(staged && !reject && label !== "later pending edit" ? ["done"] : []);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's initial blank edits identical across batched and split dispatch", async agent => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    for (const [parts, blanks] of [
+      [["\x1b\r", "\x1b\r"], 2], [["\x1b[D", "\x1b\r"], 1],
+    ] as const) for (const batched of [false, true]) for (const queued of [false, true]) {
+      const start = batched ? [parts.join("")] : parts;
+      const submit = " B\r";
+      const sent = [...start, "Line", submit];
+      const id = JSON.stringify({ parts, batched, queued });
+      const blankRows = Array<string>(blanks + 1).fill("");
+      const term = new Terminal({ allowProposedApi: true, rows: 18, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const frame = (transcript: string[], working = false) => clear +
+        [...transcript, rail, ">", rail, working ? "esc to cancel" : "? for shortcuts"].join("\r\n") +
+        `\x1b[${transcript.length + 2};3H`;
+      let canSend = !queued;
+      let stagedOnWrite = false;
+      const h = createPasteHarness({ agentId: agent, terminal: term, canSendImpl: () => canSend, writeImpl: async (_id, data) => {
+        if (data === "Line") {
+          expect.soft(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation), id)
+            .toMatchObject({ lines: blankRows, cursorLine: blanks, cursorCol: 0, exactCaret: true });
+          expect.soft(h.tracker.prepareAgyDraftInput(agent, scope), id).toBeDefined();
+        } else if (data === submit) {
+          expect.soft(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation), id)
+            .toMatchObject({ lines: [...blankRows.slice(1), "Line"], cursorLine: blanks, cursorCol: 4, exactCaret: true });
+          stagedOnWrite = h.tracker.hasStagedAgySubmission();
+        }
+      } });
+      try {
+        await write(frame([]));
+        h.inspectLive();
+        for (const chunk of sent) await h.send(chunk);
+        if (queued) {
+          expect(h.pendingBootstrapInput.map(item => item.payload), id).toEqual(sent);
+          canSend = true;
+          await h.flushBootstrap();
+        }
+        expect(h.writes.map(w => w.data), id).toEqual(sent);
+        expect.soft(stagedOnWrite, id).toBe(true);
+        const echo = [">", ...Array<string>(blanks - 1).fill("  "), "  Line B"];
+        await write(frame([...echo, "⣯ Generating..."], true));
+        h.inspectLive();
+        await write(frame([...echo, "  Full answer."]));
+        h.inspectLive();
+        h.inspectLive();
+        expect.soft(h.notifications, id).toEqual(["done"]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("protects %s's digit-led live chooser from an equal typeahead draft", async agent => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const prompt = "Inspect this build.", echo = "> " + prompt;
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const hidden = { paneActive: false, tabActive: false, terminalSurfaceVisible: true, windowFocused: false, windowVisible: true };
+    for (const [heading, expectedMenu, flat] of [
+      ['Select "Daily" 1A:', true], ['Select "Daily" 2_the:', true],
+      ['Select "Daily" 2 A:', false], ['Select 2-A "Daily":', false],
+      ['Select "Daily" 1A:', true, true],
+    ] as const) for (const variant of flat
+      ? ["response", "interrupt", "interrupt twice", "response then interrupt", "interrupt then response"]
+      : ["bare", "navigation"]) {
+      const navigation = variant !== "bare";
+      const draft = flat ? ["Daily", "Weekly"] : ["1. Daily", "2. Weekly"];
+      const paste = "\x1b[200~" + draft.join("\n") + "\x1b[201~";
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const ready = (body: string[]) => clear + [...body, rail, ">", rail, "? for shortcuts"].join("\r\n") +
+        "\x1b[" + (body.length + 2) + ";3H";
+      const footer = navigation ? "Enter to select · Esc to cancel" : "esc to cancel          auto · Gemini 4 Neon · xhigh";
+      const body = [echo, "⣯ Generating...", heading, rail, (expectedMenu ? "❯ " : "> ") + draft[0], "  " + draft[1], rail, footer];
+      const freeText = (answer = "") => clear + ["Waiting for your answer", rail, "> " + answer, rail,
+        "Enter to submit · Esc to cancel"].join("\r\n") + "\x1b[3;" + (3 + answer.length) + "H";
+      let stagedOnWrite = false;
+      const h = createPasteHarness({ agentId: agent, terminal: term, composerOpen: flat, writeImpl: async (_id, data) => {
+        if (data === prompt) await write("\x1b[2;1H\x1b[2K" + echo);
+        else if (data === "\r") stagedOnWrite = h.tracker.hasStagedAgySubmission();
+        else if (data === paste) await write(clear + body.join("\r\n") + "\x1b[5;5H");
+        else if (data === "\x1b[200~Danish\x1b[201~") await write(freeText("Danish"));
+      } });
+      try {
+        await write(ready([]));
+        h.inspectLive();
+        await h.send(prompt);
+        h.inspectLive();
+        await h.send("\r");
+        await h.send(paste);
+        expect(stagedOnWrite).toBe(true);
+        expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste]);
+        expect(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation)).toEqual(draft);
+        const prepared = h.tracker.prepareAcknowledgedScreen(captureXtermLiveBottomScreen(term), agent, scope);
+        expect.soft(Boolean(prepared.analysis.menu), heading).toBe(expectedMenu);
+        expect.soft(prepared.analysis.matchedAcknowledgedDraft === true, heading).toBe(!expectedMenu);
+        if (navigation) {
+          const guard = createNotificationDispatchGuard();
+          const alerts: number[] = [];
+          for (let pass = 0; pass < 3; pass += 1) {
+            if (pass) await write("\x1b[5;5H");
+            const before = h.notifications.length;
+            h.inspectLive();
+            const { occurrenceId } = h.tracker.snapshot();
+            if (h.notifications[before] === "needs_input" && shouldMarkUnseenFromActionableAgent(hidden) &&
+                guard.shouldDispatch({ paneId: "hidden-pane", alreadyUnseen: alerts.length > 0,
+                  payload: { kind: "needs_input", occurrenceId, completedAgentId: agent } })) {
+              alerts.push(occurrenceId);
+            }
+          }
+          expect.soft(alerts, heading).toEqual(expectedMenu ? [1] : []);
+          expect.soft(h.notifications, heading).toEqual(expectedMenu ? ["needs_input"] : []);
+          if (expectedMenu) {
+            expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBe(true);
+            const raw = classifyLiveBottomWidget(agent, captureXtermLiveBottomScreen(term));
+            expect(h.tracker.snapshot().waitFingerprint).toBe(raw?.fingerprint);
+            expect(await h.appendToPrompt("Unrelated prompt")).toBe(false);
+            expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste]);
+          }
+        }
+        if (flat) {
+          const response = agent === "agy" ? "2" : "\r";
+          if (variant !== "response") {
+            const interrupt = agent === "agy" ? "\x1b" : "\x03";
+            const keys = variant === "interrupt twice" ? [interrupt, interrupt]
+              : variant === "response then interrupt" ? [response, interrupt]
+              : variant === "interrupt then response" ? [interrupt, response] : [interrupt];
+            const initial = captureXtermLiveBottomScreen(term);
+            let expectedStatus = "needs_input";
+            for (const key of keys) {
+              if (key === response) expectedStatus = "working";
+              await h.send(key);
+              const screen = captureXtermLiveBottomScreen(term);
+              expect(screen).toEqual(initial);
+              h.inspectLive();
+              const current = classifyLiveBottomWidget(agent, screen);
+              expect.soft(h.tracker.snapshot(), variant).toMatchObject({ status: expectedStatus, occurrenceId: 1,
+                waitFingerprint: expectedStatus === "needs_input" ? current?.fingerprint : null });
+              expect.soft(h.notifications, variant).toEqual(["needs_input"]);
+            }
+            expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste, ...keys]);
+            continue;
+          }
+          await h.send(response);
+          h.inspectLive();
+          expect(h.tracker.snapshot().status).toBe("working");
+          expect(h.notifications).toEqual(["needs_input"]);
+          await write(freeText());
+          h.inspectLive();
+          const live = classifyLiveBottomWidget(agent, captureXtermLiveBottomScreen(term));
+          expect(live?.isFreeTextQuestion).toBe(true);
+          expect(h.tracker.snapshot()).toMatchObject({ status: "needs_input", occurrenceId: 2, waitFingerprint: live?.fingerprint });
+          await h.submitFromAgentComposer("Danish");
+          expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste, response, "\x1b[200~Danish\x1b[201~", "\r"]);
+          expect(h.tracker.snapshot().status).toBe("working");
+          expect(h.notifications).toEqual(["needs_input", "needs_input"]);
+          continue;
+        }
+        await write(ready([echo, "  Full answer."]));
+        h.inspectLive();
+        h.inspectLive();
+        if (navigation) {
+          expect.soft(h.notifications.includes("needs_input"), heading).toBe(expectedMenu);
+          if (expectedMenu) expect.soft(h.notifications.includes("done"), heading).toBe(false);
+        } else {
+          expect.soft(h.notifications, heading).toEqual(expectedMenu ? [] : ["done"]);
+        }
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("uses exact chooser content and real option roles for %s hidden alerts", async agent => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H", prompt = "Inspect this build.";
+    const echo = "> " + prompt;
+    const paste = "\x1b[200~Prior first line\nPrior second line\x1b[201~";
+    const scope = { sessionId: "session-a", generation: 10 };
+    const hidden = { paneActive: false, tabActive: false, terminalSurfaceVisible: true, windowFocused: false, windowVisible: true };
+    const footer = "Enter to select · Esc to cancel";
+    const leftHeader = "│ Select a filter:";
+    const edge = (text: string) => text + "\x1b[43G│";
+    const boxedRule = "├" + "─".repeat(41) + "┤";
+    const numbered = (one: string, two: string) => (moved: boolean) => [
+      edge(leftHeader), boxedRule, edge("│ " + (moved ? "  " : "❯") + "1. " + one),
+      edge("│ " + (moved ? "❯" : " ") + "2. " + two), boxedRule, footer,
+    ];
+    const markedHollow = (moved: boolean) => ["Select a filter:", rail,
+      (moved ? "○ " : "● ") + "[ ] Daily", (moved ? "● " : "○ ") + "[ ] Weekly", rail, footer];
+    const wrapped = (tail: string) => (moved: boolean, stroke: string) => [leftHeader,
+      "│ Details".padEnd(100) + tail, moved ? "│   1. Alpha" : "│ ❯1. Alpha",
+      stroke + (moved ? " ❯2. Beta" : "   2. Beta"), footer];
+    const singleton = (_moved: boolean, label: string) => [edge(leftHeader), boxedRule, edge("│ ❯ " + label), boxedRule, footer];
+    for (const [before, after, changed, flat, reverse, navigate, isolatedRail, chooser, caretRow = 5, respond = false] of [
+      ["Match /^A$/", "Match /^a$/", true, false],
+      ["Open Main.ts", "Open main.ts", true, false],
+      ["Match all files", "MATCH  ALL FILES", false, false],
+      ["[x] main.ts", "[ ] main.ts", true, true],
+      ["Use b'a  b'", "Use b'a b'", true, false, true],
+      ['Use custom\'s  "Mode" keys\'', 'Use custom\'s "Mode" keys\'', true, false],
+      ["Use cafe\u0301Menu", "Use cafe\u0301menu", true, false],
+      ["Don't skip developers' files", "DON'T SKIP DEVELOPERS' FILES", false, false],
+      ['Run Env:"prod"', 'Run env:"prod"', true, false],
+      ["│ Vertical │", "┃ Vertical ┃", true, true],
+      ["││ Vertical │", "││ Vertical │", false, true, false, true],
+      ["│ Vertical │", "│ Vertical │", false, true, false, true, true],
+      ["actual marked hollow", "actual marked hollow", false, false, false, true, false, markedHollow],
+      ["physical precomposed box", "physical precomposed box", false, false, false, true, false, numbered("Alphé", "Bravé")],
+      ["physical wide box", "physical wide box", false, false, false, true, false, numbered("Al界", "Br界")],
+      ["physical decomposed box", "physical decomposed box", false, false, false, true, false, numbered("Ale\u0301", "Bre\u0301")],
+      ["│", "│", false, false, false, true, false, wrapped("│ continuation"), 6],
+      ["│", "┃", true, false, false, false, false, wrapped("continuation without a rail"), 6],
+      ["English", "ENGLISH", false, false, false, false, false, singleton],
+      ["Match all files", "MATCH  ALL FILES", false, false, false, false, false, singleton, 5, true],
+    ] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const render = (text: string, moved = false) => clear + [echo, "⣯ Generating...", ...(chooser?.(moved, text) ?? ["Select a filter:", rail,
+        ...(flat ? [moved ? "  app.config" : "❯ app.config", (isolatedRail ? "│ " : "") + (moved ? "❯ " : "  ") + text, "  README.md"] : ["❯ 1. " + text, "  2. Skip"]),
+        rail, footer])].join("\r\n") + "\x1b[" + (caretRow + Number(moved)) + ";5H";
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_id, data) => {
+        if (data === prompt) await write("\x1b[2;1H\x1b[2K" + echo);
+        else if (data === paste) await write(render(before));
+        else if (data === "\x1b[B" || data === "\x1b[A") await write(render(before, data === "\x1b[B"));
+      } });
+      try {
+        await write(clear + [rail, ">", rail, "? for shortcuts"].join("\r\n") + "\x1b[2;3H");
+        h.inspectLive();
+        await h.send(prompt);
+        h.inspectLive();
+        await h.send("\r");
+        await h.send(paste);
+        expect(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation)).toHaveLength(2);
+        const guard = createNotificationDispatchGuard();
+        const ids: number[] = [], alerts: number[] = [];
+        for (let pass = 0; pass < (reverse || navigate ? 5 : 3); pass += 1) {
+          if (pass === 1) {
+            if (respond) {
+              await h.send("\r");
+              expect(h.tracker.snapshot().status, before).toBe("working");
+            }
+            if (navigate) await h.send("\x1b[B");
+            else await write(render(after));
+          }
+          if (pass === 3) {
+            if (navigate) await h.send("\x1b[A");
+            else await write(render(before));
+          }
+          const previous = h.notifications.length;
+          const view = captureXtermLiveBottomScreen(term);
+          h.inspectLive();
+          const snapshot = h.tracker.snapshot();
+          expect.soft(snapshot.status, before).toBe(respond && pass > 0 ? "working" : "needs_input");
+          if (snapshot.status === "needs_input") {
+            expect(snapshot.waitFingerprint, before).toBe(classifyLiveBottomWidget(agent, view)?.fingerprint);
+          }
+          if (pass === 0) expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBe(true);
+          ids.push(snapshot.occurrenceId);
+          if (h.notifications[previous] === "needs_input" && shouldMarkUnseenFromActionableAgent(hidden) &&
+              guard.shouldDispatch({ paneId: "hidden-pane", alreadyUnseen: alerts.length > 0,
+                payload: { kind: "needs_input", occurrenceId: snapshot.occurrenceId, completedAgentId: agent } })) {
+            alerts.push(snapshot.occurrenceId);
+          }
+        }
+        expect.soft(ids, before).toEqual(navigate ? [1, 1, 1, 1, 1] : reverse ? [1, 2, 2, 3, 3] : changed ? [1, 2, 2] : [1, 1, 1]);
+        expect.soft(alerts, before).toEqual(reverse ? [1, 2, 3] : changed ? [1, 2] : [1]);
+        expect(await h.appendToPrompt("Unrelated prompt")).toBe(false);
+        expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste, ...(navigate ? ["\x1b[B", "\x1b[A"] : []), ...(respond ? ["\r"] : [])]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("compares %s chooser navigation to the last active or answered observation", async agent => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H", prompt = "Inspect this build.";
+    const echo = "> " + prompt;
+    const paste = "\x1b[200~Prior first line\nPrior second line\x1b[201~";
+    const hidden = { paneActive: false, tabActive: false, terminalSurfaceVisible: true, windowFocused: false, windowVisible: true };
+    const footer = "Enter to select · Esc to cancel";
+    for (const phase of ["active", "answered", "active without native segmentation"] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const withoutNative = phase === "active without native segmentation";
+      const heading = "│" + (withoutNative ? "界" : "\u0338") + " Question 1/2: Pick a separator";
+      const frame = (a: string, b: string, active: number) => clear +
+        [echo, "⣯ Generating...", heading, a + "1. English", b + "2. German", footer].join("\r\n") +
+        "\x1b[" + (4 + active) + ";5H";
+      const A = frame("│ ❯", "│   ", 0), B = frame("│   ", "│ ❯", 1), C = frame("│  ❯", "│  ", 0);
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_id, data) => {
+        if (data === prompt) await write("\x1b[2;1H\x1b[2K" + echo);
+        else if (data === paste) await write(A);
+        else if (data === "\x1b[B") await write(B);
+        else if (data === "\x1b[A") await write(C);
+      } });
+      const segmenter = Object.getOwnPropertyDescriptor(Intl, "Segmenter");
+      try {
+        if (withoutNative) Object.defineProperty(Intl, "Segmenter", { configurable: true, ...segmenter, value: undefined });
+        await write(clear + [rail, ">", rail, "? for shortcuts"].join("\r\n") + "\x1b[2;3H");
+        h.inspectLive();
+        await h.send(prompt);
+        h.inspectLive();
+        await h.send("\r");
+        await h.send(paste);
+        const scope = { sessionId: "session-a", generation: 10 };
+        expect(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation)).toHaveLength(2);
+        const guard = createNotificationDispatchGuard();
+        const ids: number[] = [], alerts: number[] = [], statuses: string[] = [];
+        const observe = () => {
+          const previous = h.notifications.length;
+          h.inspectLive();
+          const snapshot = h.tracker.snapshot();
+          ids.push(snapshot.occurrenceId);
+          statuses.push(snapshot.status);
+          if (snapshot.status === "needs_input") {
+            const view = captureXtermLiveBottomScreen(term);
+            expect(snapshot.waitFingerprint).toBe(classifyLiveBottomWidget(agent, view)?.fingerprint);
+          }
+          if (h.notifications.length > previous && shouldMarkUnseenFromActionableAgent(hidden) &&
+              guard.shouldDispatch({ paneId: "hidden", alreadyUnseen: alerts.length > 0,
+                payload: { kind: "needs_input", occurrenceId: snapshot.occurrenceId, completedAgentId: agent } })) {
+            expect(h.notifications[previous]).toBe("needs_input");
+            alerts.push(snapshot.occurrenceId);
+          }
+        };
+        observe();
+        expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBe(true);
+        if (phase === "answered") {
+          await h.send("\r");
+          expect(h.tracker.snapshot().status).toBe("working");
+          await write(B);
+          observe();
+          await write(C);
+          observe();
+        } else {
+          await h.send("\x1b[B");
+          observe();
+          await h.send("\x1b[A");
+          observe();
+          await write(A);
+          observe();
+        }
+        observe();
+        expect.soft(ids, phase).toEqual(phase === "answered" ? [1, 1, 2, 2] : [1, 1, 1, 2, 2]);
+        expect.soft(statuses, phase).toEqual(phase === "answered" ? ["needs_input", "working", "needs_input", "needs_input"] : Array(5).fill("needs_input"));
+        expect.soft(alerts, phase).toEqual([1, 2]);
+        expect(await h.appendToPrompt("Unrelated prompt")).toBe(false);
+        const controlWrites = phase === "answered" ? ["\r"] : ["\x1b[B", "\x1b[A"];
+        expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste, ...controlWrites]);
+      } finally {
+        if (withoutNative && segmenter) Object.defineProperty(Intl, "Segmenter", segmenter);
+        else if (withoutNative) Reflect.deleteProperty(Intl, "Segmenter");
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("notifies %s when selection moves a visible hollow slot's literal indent", async agent => {
+    const clear = "\x1b[2J\x1b[H", prompt = "Inspect this build.", echo = "> " + prompt;
+    const paste = "\x1b[200~Prior first line\nPrior second line\x1b[201~";
+    const rail = "─".repeat(70);
+    const hidden = { paneActive: false, tabActive: false, terminalSurfaceVisible: true, windowFocused: false, windowVisible: true };
+    for (const [before, after, reverse, changed] of [
+      [["│ ❯ ", "│  ○ "], ["│ ○  ", "│ ❯ "], false, true],
+      [["│ ❯ ", "│ ○  "], ["│ ○ ", "│  ❯  "], true, true],
+      [["│ ❯  ", "│  ○ "], ["│ ○ ", "│  ❯  "], false, false],
+      [["│ ❯  ", "│  ○ "], ["│ ○ ", "│  ❯  "], true, false],
+    ] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const arrow = reverse ? "\x1b[A" : "\x1b[B";
+      const frame = (prefixes: readonly string[]) => {
+        const pair = reverse ? [prefixes[1]!, prefixes[0]!] : prefixes;
+        const selected = pair.findIndex(row => row.includes("❯"));
+        return clear + [echo, "⣯ Generating...", "Question 1/2: Pick a separator",
+          pair[0] + "1. English", pair[1] + "2. German", "Enter to select · Esc to cancel"].join("\r\n") +
+          "\x1b[" + (4 + selected) + ";" + (pair[selected]!.indexOf("❯") + 1) + "H";
+      };
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_id, data) => {
+        if (data === prompt) await write("\x1b[2;1H\x1b[2K" + echo);
+        else if (data === paste) await write(frame(before));
+        else if (data === arrow) await write(frame(after));
+      } });
+      try {
+        await write(clear + [rail, ">", rail, "? for shortcuts"].join("\r\n") + "\x1b[2;3H");
+        h.inspectLive();
+        await h.send(prompt);
+        h.inspectLive();
+        await h.send("\r");
+        await h.send(paste);
+        expect(h.tracker.getAcknowledgedDraftLines("session-a", 10)).toHaveLength(2);
+        const guard = createNotificationDispatchGuard();
+        const ids: number[] = [], alerts: number[] = [];
+        const observe = () => {
+          const previous = h.notifications.length;
+          h.inspectLive();
+          const snapshot = h.tracker.snapshot();
+          expect(snapshot.status).toBe("needs_input");
+          expect(snapshot.waitFingerprint).toBe(classifyLiveBottomWidget(agent, captureXtermLiveBottomScreen(term))?.fingerprint);
+          ids.push(snapshot.occurrenceId);
+          if (h.notifications.length > previous && shouldMarkUnseenFromActionableAgent(hidden) &&
+              guard.shouldDispatch({ paneId: "hidden", alreadyUnseen: alerts.length > 0,
+                payload: { kind: "needs_input", occurrenceId: snapshot.occurrenceId, completedAgentId: agent } })) {
+            expect(h.notifications[previous]).toBe("needs_input");
+            alerts.push(snapshot.occurrenceId);
+          }
+        };
+        observe();
+        expect(h.tracker.getAcknowledgedDraftState("session-a", 10)?.screenMatchLost).toBe(true);
+        await h.send(arrow);
+        observe();
+        observe();
+        expect.soft(ids, reverse ? "Up" : "Down").toEqual(changed ? [1, 2, 2] : [1, 1, 1]);
+        expect.soft(alerts, reverse ? "Up" : "Down").toEqual(changed ? [1, 2] : [1]);
+        expect(h.writes.map(w => w.data)).toEqual([prompt, "\r", paste, arrow]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's later physical-write segments unowned", async agent => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const multiline = "Line A\x1b\rLine B\r";
+    const echoed = ["> Line A", "  Line B"], foreign = ["> Foreign unrelated prompt.", "  Foreign answer."];
+    const reply = [...echoed, "  Full answer."];
+    const scenes = [
+      { id: "empty CR", payload: "\r" + multiline },
+      { id: "empty CR in FIFO", payload: "\r" + multiline, fifo: true },
+      { id: "CRLF context paste", payload: "\r\n\x1b[200~Line A\nLine B\x1b[201~\r", paste: true },
+      { id: "self-erased", payload: "a\x7f\r" + multiline },
+      { id: "kill to start", payload: "\x15\r" + multiline },
+      { id: "whitespace first", payload: "  \r" + multiline },
+      { id: "history first", payload: "\x1b[A\r" + multiline },
+      { id: "two empty then prompt, with tail", payload: "\r\r" + multiline + "Retained tail", tail: "Retained tail" },
+      { id: "foreign echo", payload: "\rIntended prompt\r", transcript: foreign },
+      { id: "later matching reply", payload: "\r" + multiline, transcript: reply },
+      { id: "later slash", payload: "\r/compact\r", transcript: foreign },
+      { id: "wait response then prompt", payload: "1\rFollowup\r", wait: true, transcript: foreign },
+      { id: "first staged, then prompt", payload: "First\r" + multiline, staged: true },
+      { id: "first staged, then slash", payload: "First\r/compact\r", staged: true, transcript: foreign },
+      { id: "first, no reply", payload: multiline, staged: true },
+      { id: "first, foreign reply", payload: multiline, staged: true, transcript: foreign },
+      { id: "first real reply", payload: multiline, staged: true, transcript: reply, done: true },
+      { id: "first bracketed CR", payload: "\x1b[200~Line A\rLine B\x1b[201~\r", staged: true, transcript: reply, done: true },
+      { id: "fresh separately observed write", payload: "\r" + multiline, follow: true },
+      { id: "rejected write", payload: "\r" + multiline, reject: true, transcript: reply },
+      { id: "stale ACK", payload: "\r" + multiline, stale: true, transcript: reply },
+    ];
+    for (const scene of scenes) {
+      const { id, payload, fifo, paste, tail, wait, reject, stale, staged, done, follow } = scene;
+      const transcript = scene.transcript ?? echoed;
+      const term = new Terminal({ allowProposedApi: true, rows: 20, cols: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const frame = (body: string[], working = false) => clear +
+        [...body, rail, ">", rail, working ? "esc to cancel" : "? for shortcuts"].join("\r\n") +
+        "\x1b[" + (body.length + 2) + ";3H";
+      let canSend = !fifo, stagedDuringWrite = false;
+      const attempts: string[] = [];
+      const h = createPasteHarness({ agentId: agent, terminal: term, composerOpen: paste, canSendImpl: () => canSend,
+        writeImpl: async (_id, bytes) => {
+          attempts.push(bytes);
+          if (bytes !== payload) return;
+          stagedDuringWrite = h.tracker.hasStagedAgySubmission();
+          if (reject) throw new Error("Rejected PTY write");
+          if (stale) h.retireToSession("new-session", 11);
+        },
+      });
+      try {
+        await write(frame([]));
+        h.inspectLive();
+        if (wait) {
+          const ids = { agentId: agent, agentInstanceKey: "test-instance", providerSessionKey: "test-session", turnKey: "wait-turn" };
+          h.tracker.onProviderEvent({ ...ids, type: "UserPromptSubmit" });
+          const permission = h.tracker.onProviderEvent({ ...ids, type: "PermissionRequest", occurrenceKey: "permission" });
+          expect(permission.snapshot.status).toBe("needs_approval");
+        }
+        if (paste) {
+          h.openContextMenu({ clientX: 4, clientY: 4, preventDefault: () => {} });
+          const pending = h.pasteFromOpenMenu();
+          await tick();
+          expect(h.clipboardQueue).toHaveLength(1);
+          h.clipboardQueue[0]!.resolve(payload);
+          await pending;
+        } else {
+          await h.send(payload);
+          if (fifo) {
+            expect(h.pendingBootstrapInput.map(item => item.payload), id).toEqual([payload]);
+            canSend = true;
+            await h.flushBootstrap();
+          }
+        }
+        expect(attempts, id).toEqual([payload]);
+        expect(h.writes.map(w => w.data), id).toEqual(reject ? [] : [payload]);
+        expect.soft(stagedDuringWrite, id).toBe(Boolean(staged));
+        if (tail) expect(h.tracker.getAcknowledgedDraftLines("session-a", 10), id).toEqual([tail]);
+        const workEcho = transcript === foreign ? foreign.slice(0, 1) : echoed;
+        await write(frame([...workEcho, "⣯ Generating..."], true));
+        h.inspectLive();
+        await write(frame(transcript));
+        h.inspectLive();
+        h.inspectLive();
+        expect.soft(h.notifications, id).toEqual(done ? ["done"] : []);
+        expect.soft(h.tracker.snapshot().confirmedCompletion, id).toBe(Boolean(done));
+        if (follow) {
+          await write(frame([]));
+          h.inspectLive();
+          await h.send("Fresh prompt.\r");
+          await write(frame(["> Fresh prompt.", "⣯ Generating..."], true));
+          h.inspectLive();
+          await write(frame(["> Fresh prompt.", "  Fresh answer."]));
+          h.inspectLive();
+          h.inspectLive();
+          expect.soft(h.notifications, id).toEqual(["done"]);
+        }
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it("preserves Codex completion after multiple segments in one physical write", async () => {
+    const h = createPasteHarness({ agentId: "codex" });
+    const input = "First prompt.\rSecond prompt.\r";
+    try {
+      await h.send(input);
+      expect(h.writes.map(w => w.data)).toEqual([input]);
+      expect(h.completeReply()).toBe("done");
+    } finally { h.tracker.dispose(); }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's receipt render witness monotonic during a pending edit", async (agent) => {
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const term = new Terminal({ allowProposedApi: true, rows: 18, cols: 100 });
+    const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+    const frame = (editor: string) => clear + [rail, editor, rail, "? for shortcuts"].join("\r\n") +
+      `\x1b[2;${Math.max(3, editor.length + 1)}H`;
+    const dispatched = deferred<void>(), ack = deferred<void>();
+    let staged = false;
+    let edit: Promise<void> | undefined;
+    const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_id, data) => {
+      if (data === "\x7f") {
+        dispatched.resolve();
+        await ack.promise;
+      } else if (data === "\r") staged = h.tracker.hasStagedAgySubmission();
+    } });
+    try {
+      await write(frame(">"));
+      h.inspectLive();
+      await h.send("Line A 🚀");
+      edit = h.send("\x7f");
+      await Promise.race([dispatched.promise, edit.then(() => { throw new Error("Edit did not dispatch"); })]);
+      await write(frame("> Line A 🚀"));
+      h.inspectLive();
+      ack.resolve();
+      await edit;
+      expect(h.tracker.getAcknowledgedDraftLines(scope.sessionId, scope.generation)).toEqual(["Line A "]);
+      expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeDefined();
+      await write(frame(">"));
+      h.inspectLive();
+      expect(h.tracker.prepareAgyDraftInput(agent, scope)).toBeUndefined();
+      expect(h.tracker.getAcknowledgedDraftState(scope.sessionId, scope.generation)?.screenMatchLost).toBeUndefined();
+      await h.send("\x1b\r", { isMultilineOverride: true });
+      await h.send("Line B");
+      await h.send("\r");
+      expect(staged).toBe(false);
+    } finally {
+      ack.resolve();
+      await edit;
+      h.tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("binds %s's pre-echo multiline turn only on the matching Enter ACK", async (agent) => {
+    const first = "Inspect " + "x".repeat(86);
+    const text = `${first}\n\nReport the current result.\n`;
+    const echo = ["> " + first, "", "  Report the current result.", ""];
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H";
+    for (const phase of ["early", "late"] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const entered = deferred<void>();
+      const ack = deferred<void>();
+      let inflight: Promise<unknown> | undefined;
+      const frame = (body: string[], working = false) => new Promise<void>(complete => term.write(clear + [
+        ...body, rail, ">", rail, working ? "esc to cancel" : "? for shortcuts",
+      ].join("\r\n") + "\x1b[2A\r\x1b[2C", complete));
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === "\r") {
+          entered.resolve();
+          await ack.promise;
+        }
+      } });
+      try {
+        await frame([]);
+        h.inspectLive();
+        await h.send(`\x1b[200~${text}\x1b[201~`);
+        expect(h.notifications).toEqual([]);
+        inflight = h.send("\r");
+        await Promise.race([entered.promise, inflight.then(() => { throw new Error("Enter did not dispatch"); })]);
+        expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+        if (phase === "early") {
+          ack.resolve();
+          await inflight;
+        }
+        await frame([...echo, "⣯ Generating..."], true);
+        h.inspectLive();
+        await frame([...echo, "  The build passed."]);
+        h.inspectLive();
+        if (phase === "late") {
+          expect(h.notifications).toEqual([]);
+          expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+          ack.resolve();
+          await inflight;
+        }
+        h.inspectLive();
+        expect(h.notifications, phase).toEqual(["done"]);
+      } finally {
+        ack.resolve();
+        await inflight;
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s's acknowledged draft editable below a same-row submitted title", async (agent) => {
+    const first = ["Document the visible interface.", "Permission required"];
+    const echo = ["> " + first[0], "  " + first[1]];
+    const next = ["1. Check build", "2. Report results"];
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const paste = (lines: string[]) => `\x1b[200~${lines.join("\n")}\x1b[201~`;
+    const clear = "\x1b[2J\x1b[H", rail = "─".repeat(70), spinner = "⣯ Generating...";
+    const frame = (body: string[], draft: string[], working = false) => [
+      ...body, rail, draft.length ? "> " + draft[0] : ">", ...draft.slice(1).map(text => "  " + text), rail,
+      working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n") + `\x1b[${body.length + 2};5H`;
+    for (const repaint of ["in place", "no predecessor", "exact predecessor", "changed predecessor"]) {
+      const prior = repaint === "exact predecessor" || repaint === "changed predecessor"
+        ? ["> Previous task.", "  The earlier answer."] : [];
+      const start = `\x1b[${prior.length + 4};1H\x1b[J`;
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === paste(first)) await write("\x1b[H\x1b[J" + frame(prior, first));
+        else if (data === "\r") expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+        else if (data === paste(next)) {
+          const before = repaint === "in place" ? [] : [...prior, rail, ...echo];
+          const screen = frame([...before, spinner], next, true);
+          await write((repaint === "in place" ? start : clear) + screen + `\x1b[${prior.length + 6};5H`);
+        } else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+      } });
+      try {
+        await write(clear + frame(prior, []));
+        h.inspectLive();
+        await h.send(paste(first));
+        h.inspectLive();
+        await h.send("\r");
+        await h.send(paste(next));
+        const query = () => h.tracker.prepareAcknowledgedScreen(captureXtermLiveBottomScreen(term), agent, scope).analysis;
+        expect(captureXtermLiveBottomScreen(term).lines.slice(prior.length + 1, prior.length + 3).map(line => line.trimEnd())).toEqual(echo);
+        expect(query().menu !== null, repaint).toBe(prior.length > 0);
+        if (repaint === "changed predecessor") {
+          await write("\x1b[H\x1b[2K> A different previous task.\x1b[8;5H");
+        }
+        h.inspectLive();
+        const qualifies = repaint !== "changed predecessor";
+        expect(h.tracker.snapshot().status, repaint).toBe(qualifies ? "working" : "needs_input");
+        expect(query().matchedAcknowledgedDraft === true, repaint).toBe(qualifies);
+        await write(start + frame(["  The answer is complete."], []));
+        h.inspectLive();
+        h.inspectLive();
+        expect(h.notifications, repaint).toEqual(qualifies ? ["done"] : ["needs_input"]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("preserves %s's authored heading across a bound provider repaint", async (agent) => {
+    const first = ["Document the visible interface.", "Permission required"];
+    const echo = ["> " + first[0], "  " + first[1]];
+    const next = ["1. Check build", "2. Report results"];
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const paste = (lines: string[]) => `\x1b[200~${lines.join("\n")}\x1b[201~`;
+    const clear = "\x1b[2J\x1b[H", rail = "─".repeat(70), spinner = "⣯ Generating...";
+    const frame = (body: string[], draft: string[], working = false) => [
+      ...body, rail, draft.length ? "> " + draft[0] : ">", ...draft.slice(1).map(text => "  " + text), rail,
+      working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n") + `\x1b[${body.length + 2};5H`;
+    for (const caseName of ["sampled", "direct clear", "external title", "foreign head"]) {
+      const repaint = caseName === "foreign head" ? ["> A different prompt.", echo[1]!] : echo;
+      const heading = caseName === "external title" ? ["Run this command?"] : [];
+      const term = new Terminal({ allowProposedApi: true, rows: 12, cols: 80, scrollback: 100 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === paste(first)) await write("\x1b[H\x1b[J" + frame([], first));
+        else if (data === "\r") expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+        else if (data === paste(next)) await write(clear + frame([...repaint, spinner, ...heading], next, true));
+        else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+      } });
+      try {
+        await write(clear + frame([], []));
+        h.inspectLive();
+        await h.send(paste(first));
+        h.inspectLive();
+        await h.send("\r");
+        await write(clear + frame([...echo, spinner], [], true));
+        h.inspectLive();
+        const filler = Array.from({ length: 12 }, (_, i) => `  Progress row ${i}`);
+        await write("\x1b[3;1H\x1b[J" + frame([...filler, spinner], [], true));
+        h.inspectLive();
+        expect(term.buffer.active.baseY).toBeGreaterThan(2);
+        await h.send(paste(next));
+        const screen = captureXtermLiveBottomScreen(term);
+        const prepared = h.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+        const qualifies = caseName === "sampled" || caseName === "direct clear";
+        expect(prepared.analysis.menu !== null, caseName).toBe(!qualifies);
+        expect(prepared.analysis.matchedAcknowledgedDraft === true, caseName).toBe(qualifies);
+        if (caseName !== "direct clear") h.inspectLive();
+        await write(clear + frame([...echo, "  The answer is complete."], []));
+        h.inspectLive();
+        h.inspectLive();
+        expect(h.notifications, caseName).toEqual(qualifies ? ["done"] : [caseName === "external title" ? "needs_approval" : "needs_input"]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("separates %s's submitted heading from a later provider title across ED2", async (agent) => {
+    const first = ["Document the visible interface.", "Permission required"];
+    const next = ["1. Check build", "2. Report results"];
+    const scope = { sessionId: "session-a", generation: 10, roleIncarnation: 0 };
+    const paste = (lines: string[]) => `\x1b[200~${lines.join("\n")}\x1b[201~`;
+    const rail = "─".repeat(70), clear = "\x1b[2J\x1b[H", inplace = "\x1b[H\x1b[J";
+    const frame = (transcript: string[], draft: string[], working = false, selector = ">") => [
+      ...transcript, rail, draft.length ? `${selector} ${draft[0]}` : ">",
+      ...draft.slice(1).map(text => "  " + text), rail, working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n") + `\x1b[${transcript.length + 2};5H`;
+    for (const kind of ["unbound authored", "bound authored", "wrong tail", "external title"]) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
+      const echo = ["> " + first[0], "  " + (kind === "wrong tail" ? "Approval required" : first[1])];
+      const work = [...echo, "⣯ Generating...", ...(kind === "external title" ? ["Permission required"] : [])];
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === paste(first)) await write(inplace + frame([], first));
+        else if (data === "\r") expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+        else if (data === paste(next)) {
+          const viewport = frame(work, next, true, "❯");
+          await write(kind === "bound authored"
+            ? `\x1b[${work.length + 1};1H\x1b[J` + viewport.split("\r\n").slice(work.length).join("\r\n")
+            : clear + viewport);
+        }
+        else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+      } });
+      try {
+        await write(clear + frame([], []));
+        h.inspectLive();
+        await h.send(paste(first));
+        h.inspectLive();
+        await h.send("\r");
+        if (kind === "bound authored") {
+          await write(clear + frame(work, [], true));
+          h.inspectLive();
+        }
+        await h.send(paste(next));
+        const screen = captureXtermLiveBottomScreen(term);
+        const raw = prepareLiveScreenAnalysis(screen, { acknowledgedDraftLines: next, agyDraft: true });
+        const prepared = h.tracker.prepareAcknowledgedScreen(screen, agent, scope);
+        expect(raw.analysis.menu?.hasHeader).toBe(true);
+        expect(Boolean(prepared.analysis.menu), kind).toBe(!kind.endsWith("authored"));
+        for (const stale of [{ ...scope, roleIncarnation: 1 }, { ...scope, generation: 11 }, { ...scope, sessionId: "retired" }]) {
+          const unrelated = h.tracker.prepareAcknowledgedScreen(screen, agent, stale);
+          expect(unrelated.analysis.matchedAcknowledgedDraft).not.toBe(true);
+        }
+        expect(h.tracker.prepareAcknowledgedScreen({ ...screen }, agent, scope).analysis.menu).toEqual(raw.analysis.menu);
+        if (kind === "unbound authored") {
+          const other = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+          try {
+            await new Promise<void>(complete => other.write(frame(work, next, true, "❯"), complete));
+            expect(h.tracker.prepareAcknowledgedScreen(captureXtermLiveBottomScreen(other), agent, scope).analysis.menu)
+              .toEqual(raw.analysis.menu);
+          } finally { other.dispose(); }
+        }
+        expect(h.notifications).toEqual([]);
+        await write(clear + frame([...echo, "  The answer is complete."], []));
+        h.inspectLive();
+        h.inspectLive();
+        expect(h.notifications, kind).toEqual(kind.endsWith("authored") ? ["done"] : []);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("keeps %s work above an acknowledged but unsubmitted multiline draft", async (agent) => {
+    const cases = [
+      { height: 4, activity: "tool", done: true },
+      { height: 7, activity: "tool", done: true },
+      { height: 5, activity: "spinner", done: true },
+      { height: 15, activity: "spinner", done: true },
+      { height: 7, activity: "ran only", done: false },
+      { height: 7, activity: "still running", done: false },
+      { height: 2, activity: "tool", numbered: true, done: true },
+      { height: 2, activity: "spinner", numbered: true, done: true },
+      { height: 5, activity: "tool", numbered: true, unsampled: true, done: true },
+      { height: 5, activity: "spinner", numbered: true, unsampled: true, done: true },
+      { height: 2, activity: "spinner", numbered: true, typed: true, unsampled: true, done: true },
+      { height: 5, activity: "tool", numbered: true, deferPaste: true, done: false },
+      { height: 2, activity: "tool", title: "Run this command? npm test", unsampled: true, done: false },
+      { height: 3, activity: "spinner", title: "Select a mode:", done: false },
+      { height: 2, activity: "tool", title: "Permission required", flat: true, typed: true, unsampled: true, done: false },
+      { height: 4, activity: "spinner", title: "Run this command? npm test", flat: true, done: false },
+      { height: 3, activity: "tool", title: "Permission required", deferPaste: true, done: false },
+      { height: 4, activity: "tool", title: "Run this command? npm test", unsampled: true, done: false },
+      { height: 4, activity: "spinner", title: "Permission required", unsampled: true, done: false },
+    ];
+    for (const { height, activity, done, numbered, unsampled, typed, deferPaste, title, flat } of cases) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const text = "Inspect the current fixture.";
+      const prompt = `> ${text}`;
+      const options = height === 2 ? ["Allow once", "Deny"] : ["Allow once", "Allow always", "Deny", "Tell agent what to do"].slice(0, height);
+      const draft = title ? options.map((line, i) => flat ? line : `${i + 1}. ${line}`)
+        : Array.from({ length: height }, (_, i) => `${numbered ? `${i + 1}. ` : ""}Unsubmitted draft line ${i}.`);
+      const paste = `\x1b[200~${draft.join("\n")}\x1b[201~`;
+      const body = draft.map((line, i) => (i === 0 ? "> " : "  ") + line);
+      const running = "● Running (echo test) (ctrl+o to expand)";
+      const ran = "● Ran (echo test) (ctrl+o to expand)";
+      const work = activity === "spinner" ? "⣯ Generating..." : activity === "ran only" ? ran : running;
+      const rule = "─".repeat(70);
+      const clear = "\x1b[2J\x1b[H";
+      const write = (value: string) => new Promise<void>((complete) => term.write(value, complete));
+      const frame = (rows: string[], working = false, editor = [">"]) => [
+        ...rows, rule, ...editor, rule, working ? "esc to cancel" : "? for shortcuts",
+      ].join("\r\n") + `\x1b[2A\r\x1b[${Math.max(2, editor[editor.length - 1].length)}C`;
+      const outgoing = title ? frame([prompt, work, title], true, ["❯ " + draft[0], ...body.slice(1)]) + "\x1b[5;5H"
+        : frame([prompt, work], true, body);
+      const pasteRendered = deferred<void>();
+      const pasteAck = deferred<void>();
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === text) await write(data);
+        else if (data === "\r") expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+        else if (data === paste) {
+          await write(clear + outgoing);
+          if (deferPaste) {
+            pasteRendered.resolve();
+            await pasteAck.promise;
+          }
+        } else if (typed && data === draft[0]) await write(clear + frame([prompt, work], true, body.slice(0, 1)));
+        else if (typed && data === "\x1b\r") await write("\x1b[H\x1b[J" + frame([prompt, work], true, [body[0], "  "]));
+        else if (typed && data === draft[1]) await write("\x1b[H\x1b[J" + outgoing);
+        else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+      } });
+      let pasteWrite: Promise<void> | undefined;
+      try {
+        await write(frame([]));
+        h.inspectLive();
+        await h.send(text);
+        h.inspectLive();
+        await h.send("\r");
+        if (typed) {
+          await h.send(draft[0]);
+          await h.send("\x1b\r");
+          await h.send(draft[1]);
+        } else if (deferPaste) {
+          pasteWrite = h.send(paste);
+          await Promise.race([pasteRendered.promise, pasteWrite.then(() => { throw new Error("Paste did not dispatch"); })]);
+        } else await h.send(paste);
+        const ack = () => h.tracker.getAcknowledgedDraftLines("session-a", 10);
+        expect(ack()).toEqual(deferPaste ? null : draft);
+        if (!unsampled && !deferPaste) h.inspectLive();
+        if (title && !unsampled && !deferPaste) expect(h.tracker.snapshot().status).toMatch(/^needs_/);
+        expect(h.notifications).not.toContain("done");
+        const finalTool = activity === "spinner" ? [] : [activity === "still running" ? running : ran];
+        await write(clear + frame([prompt, ...finalTool, "  The genuine answer."], false, body));
+        h.inspectLive();
+        h.inspectLive();
+        if (pasteWrite) {
+          expect(h.notifications).toEqual([]);
+          pasteAck.reject(new Error("Paste rejected"));
+          await pasteWrite;
+          h.inspectLive();
+          expect(ack()).toBeNull();
+        }
+        const committedInput = typed ? [draft[0], "\x1b\r", draft[1]] : deferPaste ? [] : [paste];
+        expect(h.writes.map(row => row.data)).toEqual([text, "\r", ...committedInput]);
+        expect(h.notifications.filter(notification => notification === "done"), `${height}: ${activity}, ${title ?? "draft"}`)
+          .toEqual(done ? ["done"] : []);
+        if (!title || unsampled) expect(h.notifications).toEqual(done ? ["done"] : []);
+        if (done) expect(ack()).toEqual(draft);
+      } finally {
+        pasteAck.resolve();
+        await pasteWrite;
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each([["agy", 65], ["gemini", 80]] as const)("keeps a typed %s Enter across a %s-row pristine erase", async (agent, height) => {
+    const term = new Terminal({ allowProposedApi: true, rows: height, cols: 80 });
+    const text = "Inspect the current fixture.";
+    const prompt = `> ${text}`;
+    const rule = "─".repeat(70);
+    const write = (value: string) => new Promise<void>((done) => term.write(value, done));
+    const frame = (rows: string[], working = false) => [
+      ...rows, rule, ">", rule, working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n");
+    const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+      if (data === text) await write(`\x1b[2;1H\x1b[2K${prompt}`);
+      else if (data === "\r") expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+      else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+    } });
+    try {
+      await write(frame([]));
+      h.inspectLive();
+      await h.send(text);
+      h.inspectLive();
+      await h.send("\r");
+      expect(h.writes.map(({ data }) => data)).toEqual([text, "\r"]);
+      await write("\x1b[2J\x1b[H" + frame([prompt, "⣯ Generating..."], true));
+      h.inspectLive();
+      expect(h.notifications).toEqual([]);
+      await write("\x1b[H\x1b[J" + frame([prompt, "  The genuine answer."]));
+      h.inspectLive();
+      h.inspectLive();
+      expect(h.notifications).toEqual(["done"]);
+    } finally {
+      h.tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("checks %s's older replay history while a second Enter can still reject", async (agent) => {
+    for (const mode of ["acquiring", "bound", "unused offer"]) {
+      for (const mutate of [false, true]) {
+        const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 220 });
+        const prior = ["> Earlier task.", "  Earlier answer."];
+        const first = "First new task.";
+        const second = "Second new task.";
+        const rule = "─".repeat(70);
+        const write = (value: string) => new Promise<void>((done) => term.write(value, done));
+        const frame = (rows: string[], working = false) => [
+          ...rows, rule, ">", rule, working ? "esc to cancel" : "? for shortcuts",
+        ].join("\r\n");
+        const clear = "\x1b[2J\x1b[H";
+        const repaint = (rows: string[], working = false) => write("\x1b[3;1H\x1b[J" + frame(rows, working));
+        const prefix = (rows: string[]) => write("\x1b[H" + rows.map(row => "\x1b[2K" + row).join("\r\n"));
+        const entered = deferred<void>();
+        const settle = deferred<void>();
+        let presses = 0;
+        const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+          if (data === first || data === second) await write(`\x1b[4;1H\x1b[2K> ${data}`);
+          else if (data === "\r") {
+            expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+            if (++presses === 2) {
+              entered.resolve();
+              await settle.promise;
+            }
+          } else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+        } });
+        try {
+          await write(frame(prior));
+          h.inspectLive();
+          await h.send(first);
+          h.inspectLive();
+          await h.send("\r");
+          if (mode === "bound") {
+            await repaint([`> ${first}`, "⣯ Generating..."], true);
+            h.inspectLive();
+          }
+          if (mode === "unused offer") {
+            await write(clear + frame(prior));
+          } else {
+            await write(clear + frame([...prior, mode === "bound" ? `> ${first}` : "⣯ Generating..."], true));
+            h.inspectLive();
+            await repaint([]);
+            h.inspectLive();
+          }
+          await h.send(second);
+          if (mode !== "unused offer") h.inspectLive();
+          const writing = h.send("\r");
+          await Promise.race([entered.promise, writing.then(() => { throw new Error("Second Enter did not dispatch"); })]);
+          if (mutate) {
+            await prefix(["> Foreign task.", "  Request cancelled"]);
+            h.inspectLive();
+            await prefix(prior);
+            h.inspectLive();
+          }
+          expect(h.notifications).toEqual([]);
+          settle.reject(new Error("Second Enter rejected"));
+          await writing;
+          expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+          await repaint([`> ${first}`, "⣯ Generating..."], true);
+          h.inspectLive();
+          await repaint([`> ${first}`, "  The genuine answer."]);
+          h.inspectLive();
+          h.inspectLive();
+          expect(h.notifications, mode).toEqual(mutate && mode !== "unused offer" ? [] : ["done"]);
+        } finally {
+          settle.resolve();
+          h.tracker.dispose();
+          expect(term.markers).toHaveLength(0);
+          term.dispose();
+        }
+      }
+    }
+  });
+
+  it.each(["agy", "gemini"] as const)("accepts %s's qualified empty interval when the next Enter rejects", async (agent) => {
+    const cases = [
+      { geometry: "adjacent" }, { geometry: "clipped" }, { geometry: "gap" },
+      { geometry: "adjacent", draft: ["1. Fix tests", "2. Update docs"] },
+      { geometry: "adjacent", draft: ["1. Fix tests", "", "2. Update docs"] },
+    ];
+    for (const { geometry, draft } of cases) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 220 });
+      const first = "Run the current task.";
+      const second = draft ? `\x1b[200~${draft.join("\n")}\x1b[201~` : "Run a different task.";
+      const prompt = `> ${first}`;
+      const running = "● Running (echo test) (ctrl+o to expand)";
+      const ran = "● Ran (echo test) (ctrl+o to expand)";
+      const rule = "─".repeat(70);
+      const clear = "\x1b[2J\x1b[H";
+      const write = (value: string) => new Promise<void>((complete) => term.write(value, complete));
+      const draftRows = draft?.map((line, i) => i === 0 ? `> ${line}` : line ? `  ${line}` : "");
+      const frame = (rows: string[], working = false, editor = [">"]) => [
+        ...rows, rule, ...editor, rule, working ? "esc to cancel" : "? for shortcuts",
+      ].join("\r\n") + `\x1b[${editor.length + 1}A\r\x1b[${editor.length > 1 ? 5 : 2}C`;
+      const toolRows = geometry === "adjacent" ? [] : [running];
+      const entered = deferred<void>();
+      const settle = deferred<void>();
+      let presses = 0;
+      const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+        if (data === first) await write(data);
+        else if (data === second) await write(draftRows ? "\x1b[2;1H\x1b[J" + frame([], false, draftRows) : data);
+        else if (data === "\r") {
+          expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+          if (++presses === 2) {
+            entered.resolve();
+            await settle.promise;
+          }
+        } else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+      } });
+      try {
+        await write(frame([]));
+        h.inspectLive();
+        await h.send(first);
+        h.inspectLive();
+        await h.send("\r");
+        await write(clear + frame([prompt, ...toolRows, "⣯ Generating..."], true));
+        h.inspectLive();
+        if (geometry === "clipped") {
+          await write("\x1b[2;1H\x1b[J" + [ran, ...Array.from({ length: 32 }, () => "  Running 1 hook")].join("\r\n"));
+          await write("\x1b[H\x1b[J" + frame([]));
+        } else await write("\x1b[2;1H\x1b[J" + frame(geometry === "gap" ? [ran] : []));
+        h.inspectLive();
+        expect(term.buffer.active.baseY > 0).toBe(geometry === "clipped");
+        expect(h.tracker.snapshot().status).toBe("working");
+        await h.send(second);
+        h.inspectLive();
+        const writing = h.send("\r");
+        await Promise.race([entered.promise, writing.then(() => { throw new Error("Second Enter did not dispatch"); })]);
+        await write(clear + frame([prompt, ...(toolRows.length ? [ran] : []), "  The genuine answer."], false, draftRows));
+        h.inspectLive();
+        expect(h.notifications).toEqual([]);
+        settle.reject(new Error("Second Enter rejected"));
+        await writing;
+        expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+        h.inspectLive();
+        h.inspectLive();
+        expect(h.notifications, `${geometry}: ${draft?.join(" | ") ?? "plain"}`).toEqual(["done"]);
+      } finally {
+        settle.resolve();
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
+
+  it.each((["agy", "gemini"] as const).flatMap(agent =>
+    (["unclipped", "clipped", "saturated"] as const).flatMap(geometry =>
+      [false, true].map(erased => [agent, geometry, erased] as const),
+    ),
+  ))("checks a real %s viewport erase while the second Enter is pending, %s with erase=%s", async (agent, geometry, erased) => {
+    const scrollback = geometry === "saturated" ? 120 : 220;
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback });
+    const first = "Run the current task.";
+    const prompt = `> ${first}`;
+    const second = "Run a different task.";
+    const running = "● Running (echo test) (ctrl+o to expand)";
+    const ran = "● Ran (echo test) (ctrl+o to expand)";
+    const answer = "  The answer after the second Enter.";
+    const rule = "─".repeat(70);
+    const clear = "\x1b[2J\x1b[H";
+    const write = (value: string) => new Promise<void>((done) => term.write(value, done));
+    const frame = (rows: string[], working = false) => [
+      ...rows, rule, ">", rule, working ? "esc to cancel" : "? for shortcuts",
+    ].join("\r\n") + "\x1b[2A\r\x1b[2C";
+    const entered = deferred<void>();
+    const settle = deferred<void>();
+    let presses = 0;
+    const h = createPasteHarness({ agentId: agent, terminal: term, writeImpl: async (_session, data) => {
+      if (data === first || data === second) await write(data);
+      else if (data === "\r") {
+        expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+        if (++presses === 2) {
+          entered.resolve();
+          await settle.promise;
+        }
+      } else throw new Error(`Unexpected PTY write ${JSON.stringify(data)}`);
+    } });
+    try {
+      await write(frame([]));
+      h.inspectLive();
+      await h.send(first);
+      h.inspectLive();
+      await h.send("\r");
+      await write(clear + frame([prompt, running, "⣯ Generating..."], true));
+      h.inspectLive();
+      if (geometry === "unclipped") await write(clear + frame([]));
+      else {
+        const count = geometry === "saturated" ? 138 : 113;
+        await write("\x1b[2;1H\x1b[J" + frame([ran, ...Array.from({ length: count }, () => "  Running 1 hook")]));
+      }
+      h.inspectLive();
+      expect(h.tracker.snapshot().status).toBe("working");
+      const base = term.buffer.active.baseY;
+      if (geometry === "unclipped") expect(base).toBe(0);
+      else if (geometry === "saturated") expect(base).toBe(scrollback);
+      else {
+        expect(base).toBeGreaterThan(0);
+        expect(base).toBeLessThan(scrollback);
+      }
+      await h.send(second);
+      h.inspectLive();
+      const writing = h.send("\r");
+      await Promise.race([entered.promise, writing.then(() => { throw new Error("Second Enter did not dispatch"); })]);
+      const reply = frame(geometry === "unclipped" ? [prompt, ran, answer] : [answer]);
+      if (!erased) await write("\x1b[H\x1b[J" + reply);
+      else if (geometry === "saturated") await write(clear + reply);
+      else if (geometry === "clipped") await write("\x1b[20;1H\x1b[J  Transient unframed line" + clear + reply);
+      else await write("\x1b[H\x1b[J  Request cancelled" + clear + reply);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+      h.inspectLive();
+      expect(h.notifications).toEqual([]);
+      settle.reject(new Error("Second Enter rejected"));
+      await writing;
+      expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+      h.inspectLive();
+      h.inspectLive();
+      expect(h.notifications, `${geometry}, erased=${erased}`).toEqual(erased ? [] : ["done"]);
+      if (erased) expect(h.tracker.snapshot()).toMatchObject({ status: "working", confirmedCompletion: false });
+    } finally {
+      settle.resolve();
+      h.tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it.each([
+    ["agy", "bracketed", "no answer"], ["gemini", "alt enter", "no answer"],
+    ["agy", "alt enter", "answer"], ["gemini", "bracketed", "answer"],
+    ["agy", "split", "answer"], ["gemini", "ordinary", "answer"],
+    ["agy", "bracketed", "failed ACK"], ["gemini", "alt enter", "stale draft"],
+  ] as const)("keeps %s's real raw menu paste authored, %s with %s", async (agent, route, outcome) => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 220, disableStdin: true });
+    const entered = deferred<void>();
+    const ack = deferred<void>();
+    const rule = "─".repeat(70);
+    const write = (value: string) => new Promise<void>((done) => term.write(value, done));
+    const title = "Check the current fixture.";
+    const lines = route === "ordinary" ? [title] : [title, "● Running (authored example) (ctrl+o to expand)",
+      "Request cancelled", "~~~", "Finish the current task."];
+    const body = lines.map((line, i) => (i === 0 ? "> " : "  ") + line);
+    const bracketed = `\x1b[200~${lines.join("\n")}\x1b[201~`;
+    const packet = route === "ordinary" ? title : route === "split" ? bracketed
+      : (route === "alt enter" ? lines.join("\x1b\r") : bracketed) + "\r";
+    const frame = (transcript: string[], working = false, editor = [">"]) => [
+      ...transcript, rule, ...editor, rule, (working ? "esc to cancel" : "? for shortcuts").padEnd(49) + "auto · Gemini 4 Neon · xhigh",
+    ].join("\r\n") + `\x1b[2A\r\x1b[${Math.max(2, editor[editor.length - 1]!.length)}C`;
+    const repaint = (rows: string[], working = false, editor?: string[]) => write("\x1b[2J\x1b[H" + frame(rows, working, editor));
+    const h = createPasteHarness({ terminal: term, agentId: agent, composerOpen: true, inspectOnSchedule: true,
+      writeImpl: async (_session, data) => {
+        if (data.endsWith("\r")) {
+          entered.resolve();
+          await ack.promise;
+        } else {
+          await write("\x1b[H\x1b[J" + frame([], false, body));
+        }
+      },
+    });
+    try {
+      await repaint([]);
+      h.inspectLive();
+      if (outcome === "stale draft") h.tracker.syncAcknowledgedDraft("Another draft.", 14, { sessionId: "session-a", generation: 10 });
+      const preventDefault = vi.fn();
+      h.openContextMenu({ clientX: 5, clientY: 5, preventDefault });
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(h.isContextMenuOpen()).toBe(true);
+      const paste = h.pasteFromOpenMenu();
+      await tick();
+      expect(h.clipboardQueue).toHaveLength(1);
+      h.clipboardQueue[0]!.resolve(packet);
+      let inflight = paste;
+      if (route === "split" || route === "ordinary") {
+        await paste;
+        expect(h.isContextMenuOpen()).toBe(false);
+        expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+        expect(h.writes.map((row) => row.data)).toEqual([packet]);
+        h.inspectLive();
+        inflight = h.send("\r");
+      }
+      await Promise.race([entered.promise, inflight.then(() => { throw new Error("The expected submit did not dispatch"); })]);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(outcome !== "stale draft");
+      await repaint([...body, "⣯ Generating..."], true);
+      h.inspectLive();
+      await repaint([...body, ...(outcome === "no answer" ? [] : ["  The actual assistant answer."])]);
+      h.inspectLive();
+      expect(h.notifications).toEqual([]);
+      if (outcome === "failed ACK") ack.reject(new Error("fixture write failed"));
+      else ack.resolve();
+      await inflight;
+      expect(h.isContextMenuOpen()).toBe(false);
+      if (outcome !== "failed ACK") expect(h.writes.map((row) => row.data)).toEqual(packet.endsWith("\r") ? [packet] : [packet, "\r"]);
+      h.inspectLive();
+      h.inspectLive();
+      expect(h.notifications).toEqual(outcome === "answer" ? ["done"] : []);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+    } finally {
+      ack.resolve();
+      h.tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it.each([
+    ["agy", "keyboard", "numbered", true],
+    ["gemini", "source", "numbered", true],
+    ["agy", "composer", "numbered", true],
+    ["gemini", "keyboard", "numbered", false],
+    ["agy", "source", "numbered", false],
+    ["gemini", "composer", "numbered", false],
+    ["agy", "keyboard", "hard-clipped", true],
+    ["gemini", "keyboard", "soft-clipped", true],
+    ["agy", "source", "hard-clipped", true],
+    ["gemini", "composer", "hard-clipped", false],
+    ["agy", "keyboard", "leading blank", true], ["gemini", "keyboard", "leading blank", false],
+    ["gemini", "keyboard", "leading blank", true], ["agy", "keyboard", "trailing blank", false],
+    ["agy", "keyboard", "trailing blank", true], ["gemini", "keyboard", "trailing blank", true],
+    ["agy", "keyboard", "rule and quote", true], ["gemini", "composer", "rule and quote", true],
+    ["agy", "source", "rule and quote", true], ["gemini", "keyboard", "rule and quote-clipped", true],
+  ] as const)("verifies %s %s authored %s input and reply %s only after Enter ACK", async (agent, route, kind, answered) => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 220 });
+    const ack = deferred<void>();
+    const entered = deferred<void>();
+    const rule = "─".repeat(70);
+    const write = (value: string) => new Promise<void>((done) => term.write(value, done));
+    const railHeading = `Header ${"x".repeat(71)}${rule}`;
+    const draft = kind === "numbered" ? ["1. First item", "2. Second item", "Press Enter to confirm"]
+      : kind === "leading blank" ? ["", "Inspect the fixture.", "The actual next line."]
+      : kind === "trailing blank" ? ["Inspect the fixture.", ""]
+      : kind === "rule and quote" ? [railHeading, "> Quoted item"]
+      : kind === "rule and quote-clipped" ? [
+        ...Array.from({ length: 14 }, (_, i) => `Public user text ${i}.`),
+        railHeading, "> Quoted item", ...Array.from({ length: 6 }, (_, i) => `Closing user text ${i}.`), "x".repeat(78),
+      ]
+      : kind === "hard-clipped" ? [
+        "Inspect the fixture.", ...Array.from({ length: 16 }, (_, i) => i === 7 ? "" : `Public user text ${i}.`),
+        "● Running (authored example) (ctrl+o to expand)", "⣯ Generating...", "Request cancelled.", "~~~", "Final user instruction.",
+      ] : ["Explain " + "word ".repeat(360)];
+    const rendered = draft.map((line, i) => (i === 0 ? "> " : "  ") + line);
+    const prompt = kind === "trailing blank" ? draft.join("\n") : draft.join("\n").trimEnd();
+    const clipped = kind.endsWith("clipped");
+    const frame = (body: string[], working = false, caret = 2) => [
+      ...body, rule, ">", rule,
+      (working ? "esc to cancel" : "? for shortcuts").padEnd(49) + "auto · Gemini 4 Neon · xhigh",
+    ].join("\r\n") + `\x1b[2A\r\x1b[${caret}C`;
+    const target: SourceControlAgentTarget = {
+      scopeKey: "pane:pane-test", paneId: "pane-test", sessionId: "session-a", cwd: "/repo", repoRoot: "/repo", agentId: agent,
+    };
+    const h = createPasteHarness({
+      terminal: term, agentId: agent, sourceControlTarget: target, inspectOnSchedule: true,
+      writeImpl: async (_session, data) => {
+        if (data === "\r") {
+          entered.resolve();
+          await ack.promise;
+          return;
+        }
+        expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+        const editorRows = kind === "rule and quote-clipped"
+          ? [...rendered.slice(0, -1), rendered[rendered.length - 1]! + "─".repeat(80)] : [...rendered, rule];
+        await write("\x1b[1A\r\x1b[J" + [
+          rule, ...editorRows, "? for shortcuts",
+        ].join("\r\n") + `\x1b[2A\r\x1b[${kind === "soft-clipped" ? 20 : rendered[rendered.length - 1]!.length}C`);
+      },
+    });
+    try {
+      await write(frame([]));
+      h.inspectLive();
+      const observedReady = term.markers.find((marker) => marker.line === 0)!;
+      expect(observedReady).toBeDefined();
+      let inflight: Promise<unknown>;
+      if (route === "keyboard") {
+        await h.send(kind === "soft-clipped" ? draft[0]! : `\x1b[200~${prompt}\x1b[201~`);
+        if (kind !== "soft-clipped") h.inspectLive();
+        inflight = h.send("\r");
+      } else {
+        inflight = route === "source" ? h.sendAgentPrompt(prompt, target) : h.submitFromAgentComposer(prompt);
+      }
+      await Promise.race([entered.promise, inflight.then(() => { throw new Error("The authored Enter did not dispatch"); })]);
+      expect(term.buffer.active.baseY > 0).toBe(clipped);
+      if (clipped) expect(observedReady.isDisposed).toBe(false);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+
+      if (!clipped) await write("\x1b[2J\x1b[H" + frame([...rendered, "⣯ Generating..."], true));
+      else await write("\r\n\x1b[J" + frame(["⣯ Generating..."], true));
+      h.inspectLive();
+      const answer = answered ? ["  This is the genuine answer."] : [];
+      if (!clipped) await write("\x1b[2J\x1b[H" + frame([...rendered, ...answer]));
+      else await write("\x1b[2A\r\x1b[J" + frame(answer));
+      h.inspectLive();
+      expect(h.notifications).toEqual([]);
+      ack.resolve();
+      await inflight;
+      h.inspectLive();
+      expect(h.notifications).toEqual(answered ? ["done"] : []);
+      expect(h.tracker.snapshot().confirmedCompletion).toBe(answered);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+    } finally {
+      ack.resolve();
+      h.tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it.each([
+    "keyboard", "bootstrap", "slash", "composer", "history", "source control", "shell launch", "shell composer",
+    "early shell promotion", "shell keyboard", "shell bootstrap",
+  ] as const)("confirms one completion after a delayed %s acknowledgment", async (route) => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+    const bootstrap = route === "bootstrap" || route === "shell bootstrap";
+    const shell = route.startsWith("shell") || route === "early shell promotion";
+    const prompt = route === "slash" ? "/compact" : "Echo test.";
+    const launch = 'agy -i "Echo test."';
+    const ack = deferred<void>();
+    const entered = deferred<void>();
+    const rule = "─".repeat(70);
+    const target: SourceControlAgentTarget = {
+      scopeKey: "pane:pane-test", paneId: "pane-test", sessionId: "session-a", cwd: "/repo", repoRoot: "/repo", agentId: "agy",
+    };
+    const write = (value: string) => new Promise<void>((done) => term.write(value, done));
+    const frame = (body: string[], working = false) => write("\x1b[2J\x1b[H" + [
+      ...body, rule, ">", rule,
+      (working ? "esc to cancel" : "? for shortcuts").padEnd(49) + "auto · Gemini 4 Neon · xhigh",
+    ].join("\r\n") + "\x1b[2A\r\x1b[2C");
+    let canSend = !bootstrap;
+    const h = createPasteHarness({
+      terminal: term, agentId: shell ? null : "agy", sourceControlTarget: target,
+      canSendImpl: () => canSend, inspectOnSchedule: true, commitShellLaunch: shell,
+      writeImpl: async (_session, data) => {
+        if (!data.endsWith("\r")) {
+          expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+          return;
+        }
+        entered.resolve();
+        await ack.promise;
+      },
+    });
+    try {
+      if (shell) await write("PS C:\\repo> ");
+      else await frame([]);
+      h.inspectLive();
+      let inflight: Promise<unknown>;
+      if (bootstrap) {
+        if (shell) {
+          await h.send(launch);
+          await h.send("\r");
+        } else {
+          await h.send(`${prompt}\r`);
+        }
+        expect(h.pendingBootstrapInput).toHaveLength(shell ? 2 : 1);
+        canSend = true;
+        inflight = h.flushBootstrap();
+      } else if (route === "composer" || route === "shell composer") {
+        inflight = h.submitFromAgentComposer(shell ? launch : prompt);
+      } else if (route === "source control") {
+        inflight = h.sendAgentPrompt(prompt, target);
+      } else if (route === "shell keyboard") {
+        inflight = h.send(`${launch}\r`);
+      } else if (route === "history" || shell) {
+        inflight = h.runProgrammaticCommand(shell ? launch : prompt, shell ? "launcher" : "history");
+      } else {
+        inflight = h.send(`${prompt}\r`);
+      }
+      await Promise.race([entered.promise, inflight.then(() => { throw new Error("The PTY Enter did not dispatch"); })]);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(true);
+      if (route === "early shell promotion") h.setActiveAgent("agy");
+      await frame([`> ${prompt}`, "● Running (echo test) (ctrl+o to expand)", "⣯ Generating..."], true);
+      h.inspectLive();
+      await frame([`> ${prompt}`, "● Ran (echo test) (ctrl+o to expand)", "  The answer is complete."]);
+      h.inspectLive();
+      expect(h.notifications).toEqual([]);
+      ack.resolve();
+      await inflight;
+      h.inspectLive();
+      expect(h.tracker.snapshot()).toMatchObject({ status: "idle", confirmedCompletion: true });
+      expect(h.notifications).toEqual(["done"]);
+      expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+    } finally {
+      ack.resolve();
+      h.tracker.dispose();
+      term.dispose();
+    }
+  });
+
+  it.each(["failed CR", "replaced session", "wrong provider"] as const)(
+    "discards %s evidence and accepts a fresh identical retry", async (failure) => {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
+      const prompt = "Echo the same words.";
+      const consumed = deferred<void>();
+      const ack = deferred<void>();
+      const rule = "─".repeat(70);
+      const frame = (rows: string[], working = false) => new Promise<void>((done) => {
+        term.write("\x1b[2J\x1b[H" + [
+          ...rows, rule, ">", rule, working ? "esc to cancel" : "? for shortcuts",
+        ].join("\r\n") + "\x1b[2A\r\x1b[2C", done);
+      });
+      let firstWrite = true;
+      const h = createPasteHarness({
+        agentId: "agy", terminal: term, inspectOnSchedule: true,
+        writeImpl: async (_session, data) => {
+          if (!data.endsWith("\r")) {
+            expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+            return;
+          }
+          if (firstWrite) {
+            firstWrite = false;
+            consumed.resolve();
+            await ack.promise;
+          }
+        },
+      });
+      try {
+        await frame([]);
+        h.inspectLive();
+        const submit = h.submitFromAgentComposer(prompt);
+        const handled = submit.then(() => null, (error: Error) => error.message);
+        await Promise.race([consumed.promise, handled.then(() => { throw new Error("The PTY Enter did not dispatch"); })]);
+        await frame([`> ${prompt}`, "⣯ Generating..."], true);
+        h.inspectLive();
+        await frame([`> ${prompt}`, "  Answer from the rejected attempt."]);
+        h.inspectLive();
+        expect(h.notifications).toEqual([]);
+        if (failure === "replaced session") h.retireToSession("session-b", 11);
+        if (failure === "wrong provider") h.setActiveAgent("gemini");
+        if (failure === "failed CR") ack.reject(new Error("Enter rejected"));
+        else ack.resolve();
+        if (failure === "failed CR") expect(await handled).toContain("Enter rejected");
+        else expect(await handled).toBeNull();
+        expect(h.tracker.hasStagedAgySubmission()).toBe(false);
+        expect(h.notifications).toEqual([]);
+
+        h.setActiveAgent("agy");
+        if (failure === "failed CR") await h.send("\x1b");
+        await frame([]);
+        h.inspectLive();
+        await h.submitFromAgentComposer(prompt);
+        await frame([`> ${prompt}`, "⣯ Generating..."], true);
+        h.inspectLive();
+        await frame([`> ${prompt}`, "  Answer from the acknowledged retry."]);
+        h.inspectLive();
+        expect(h.notifications).toEqual(["done"]);
+      } finally {
+        ack.resolve();
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    },
+  );
+});
 
 describe("TerminalPane clipboard paste ordering and generation isolation", () => {
   it("orders quick Enter behind pending shortcut paste and completes the submitted turn", async () => {
@@ -3160,6 +5324,7 @@ describe("TerminalPane clipboard paste ordering and generation isolation", () =>
         "clearSuggestion",
         "acceptSuggestion",
         "prepareAcknowledgedAgentEdit",
+        "stageAgyWrite",
         "forwardTerminalInput",
         "shouldUseAgentNativePaste",
         "pasteClipboardText",
@@ -3264,6 +5429,7 @@ describe("TerminalPane clipboard paste ordering and generation isolation", () =>
         planTypedEnterExitMarker,
         planShellCommandExitMarker,
         commandHasAgentPromptArg,
+        readAgyLaunchLiteral,
         isAgentExitCommand,
         insertAgentPromptText,
         submitAgentComposerText,
@@ -3654,6 +5820,7 @@ return {
         "runProgrammaticCommand",
         "recordShellCommand",
         "prepareAcknowledgedAgentEdit",
+        "stageAgyWrite",
         "forwardTerminalInput",
       ];
       const decls = new Map<string, string>();
@@ -3761,6 +5928,7 @@ return {
         planTypedEnterExitMarker,
         planShellCommandExitMarker,
         commandHasAgentPromptArg,
+        readAgyLaunchLiteral,
         isAgentExitCommand,
         isRecordableCommand: (c: string) => Boolean(c.trim()),
         detectCliAgent: (c: string) =>
@@ -4089,6 +6257,7 @@ return {
       "submitFromAgentComposer",
       "appendToPrompt",
       "prepareAcknowledgedAgentEdit",
+      "stageAgyWrite",
       "forwardTerminalInput",
     ];
     const decls = new Map<string, string>();
@@ -4240,6 +6409,7 @@ return {
         planTypedEnterExitMarker,
         planShellCommandExitMarker,
         commandHasAgentPromptArg,
+        readAgyLaunchLiteral,
         isAgentExitCommand,
         submitAgentComposerText,
         submitTerminalComposerText,
@@ -4680,6 +6850,7 @@ return {
             "resolveEnterCommandLine",
             "getActiveDraft",
             "prepareAcknowledgedAgentEdit",
+            "stageAgyWrite",
             "forwardTerminalInput",
           ],
           {
@@ -4740,6 +6911,7 @@ return {
             planTypedEnterExitMarker,
             planShellCommandExitMarker,
             commandHasAgentPromptArg,
+            readAgyLaunchLiteral,
             isAgentExitCommand,
             writeSession: async (_sid: string, data: string) => {
               if (data.includes("\r")) {
@@ -5198,6 +7370,7 @@ return {
             "resolveEnterCommandLine",
             "getActiveDraft",
             "prepareAcknowledgedAgentEdit",
+            "stageAgyWrite",
             "forwardTerminalInput",
             "pasteClipboardText",
           ],
@@ -5260,6 +7433,7 @@ return {
             planTypedEnterExitMarker,
             planShellCommandExitMarker,
             commandHasAgentPromptArg,
+            readAgyLaunchLiteral,
             isAgentExitCommand,
             writeSession: async (_sid: string, data: string) => {
               if (promotedAgent && /[\r\n]/.test(data)) {
@@ -5946,6 +8120,7 @@ return {
             "resolveEnterCommandLine",
             "getActiveDraft",
             "prepareAcknowledgedAgentEdit",
+            "stageAgyWrite",
             "forwardTerminalInput",
           ],
           {
@@ -6009,6 +8184,7 @@ return {
             planTypedEnterExitMarker,
             planShellCommandExitMarker,
             commandHasAgentPromptArg,
+            readAgyLaunchLiteral,
             isAgentExitCommand,
             writeSession: async (_sid: string, data: string) => {
               const idx = writes.length;

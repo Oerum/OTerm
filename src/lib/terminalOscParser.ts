@@ -233,8 +233,18 @@ export function classifyAgentOscNotification(
   notification: Pick<ParsedOscNotification, "title" | "body">,
 ): AgentOscNotificationSignal | null {
   if (!agentId) return null;
-  if (!hasProviderOscAttribution(agentId, notification)) return null;
   const combined = `${notification.title} ${notification.body}`.trim();
+  if (
+    (agentId === "agy" || agentId === "gemini") &&
+    /^antigravity cli is ready for input[.!]?$/i.test(combined)
+  ) {
+    return {
+      kind: "done",
+      reason: "Turn completed",
+      fingerprint: "osc:agy:done:antigravity cli is ready for input",
+    };
+  }
+  if (!hasProviderOscAttribution(agentId, notification)) return null;
   if (!combined) return null;
   const fp = normalizeFingerprint(combined);
 
