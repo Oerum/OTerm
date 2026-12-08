@@ -5,10 +5,25 @@ import { classifyAgentOscNotification } from "./terminalOscParser";
 import {
   classifyLiveBottomWidget,
   extractPreFooterAnchor,
+  hashAgyAnchor,
+  isSubstantiveAgyStatusRow,
+  observeAgyTurnRows,
   prepareLiveScreenAnalysis,
+  readAgyBoundaryKind,
+  readAgyMenuDisplay,
+  readAgyPrompt,
+  readAgyRowEligibility,
+  readAgyToolRow,
+  type AgyFence,
+  type AgyMenuDisplayRange,
+  type AgyTurnBoundary,
+  type AgyTurnRow,
+  type AgyTurnRows,
   type AnchoredCompletionEvidence,
   type LiveScreenSnapshot,
+  type PreparedLiveScreenAnalysis,
 } from "./agentBottomWidgetClassifier";
+import type { StructuralMenuRow, SubmittedHeadingTest } from "./agentStructuralMenu";
 import { classifyTerminalInputSubmit } from "./agentInputSubmit";
 import {
   applyHorizontalLineEdit,
@@ -17,9 +32,12 @@ import {
   normalizeSubmittedCommand,
   type HorizontalLineBuffer,
 } from "./terminalInputDraft";
+import { extractCwdFromPromptLine } from "./terminalPrompt";
 import {
   captureXtermLiveBottomScreen,
+  getLiveScreenCursorEvidence,
   getLiveScreenTerminal,
+  readXtermAnchorRow,
   type XtermDisposableLike,
   type XtermMarkerLike,
   type XtermTerminalLike,
@@ -236,6 +254,7 @@ interface AcknowledgedDraftRef {
   taskEvidence?: "suffix" | "body";
   unretained?: UnretainedDraft;
   hasMatchedScreen: boolean;
+  matchedSingle?: true;
   screenMatchLost?: true;
 }
 
@@ -318,6 +337,11 @@ function appendUnretainedDraft(summary: UnretainedDraft, text: string): Unretain
 
 function isExactEmptyDraft(draft: Pick<AcknowledgedDraftState, "lines" | "exactCaret" | "uncertainEdit">): boolean {
   return draft.exactCaret && !draft.uncertainEdit && draft.lines.length === 1 && draft.lines[0] === "";
+}
+
+function isRetainedExactAgyEdit(draft: ReturnType<typeof applyAcknowledgedDraftChunk>): boolean {
+  return draft !== null && draft.exactCaret && !draft.uncertainEdit && !draft.screenMatchLost && !draft.unretained &&
+    !isExactEmptyDraft(draft);
 }
 
 function applyAcknowledgedDraftChunk(
@@ -645,6 +669,180 @@ interface GeometryAnchor {
   resizedSinceCapture: boolean;
 }
 
+type AgyRowMarker = AgyTurnRow & { marker: XtermMarkerLike | null };
+type AgyPrompt = ReturnType<typeof readAgyPrompt>;
+type AgyTool = AgyTurnRow & { running: boolean };
+type AgyToolPrefix = { count: number; digest: string };
+type AgyRowFingerprint = { length: number; hash: string };
+type AgyPreceding = AgyRowFingerprint & { baseY: number };
+type AgyReplayPrefix = { preceding: AgyPreceding; used: boolean };
+type AgyObservedFacts = { promptHash: string; expected: AgyToolPrefix; cancelled: boolean };
+type AgyAuthored = {
+  head: string;
+  tail: readonly { hash: string; blanks: number }[];
+  trailingBlanks: number;
+  projected?: true;
+};
+type AgyProofScan = {
+  nextRow: number;
+  prompt: AgyPrompt | null;
+  pending: { start: number; text: string } | null;
+  prefix: AgyToolPrefix;
+  latest: AgyTool | null;
+  earlierToolRunning: boolean;
+  fence: AgyFence;
+  cancelled: boolean;
+  recovering: boolean;
+  authored: AgyAuthored | null;
+  authoredCount: number;
+  authoredEnd: number;
+};
+type AgyOutgoing = { retired: AgyProofScan; prefix: AgyToolPrefix; reprint: AgyRedraw | null; preceding: AgyPreceding | null };
+type AgyTurnMarkers = {
+  prompt: AgyRowMarker & { promptHash: string };
+  tool: AgyRowMarker | null;
+  watermark: XtermMarkerLike | null;
+  start: number;
+  scanned: AgyProofScan;
+  expected: AgyToolPrefix;
+  cancelled: boolean;
+  redraw: AgyRedraw | null;
+  awaitingFullRedraw: boolean;
+  authored: AgyAuthored | null;
+  preceding: AgyPreceding | null;
+};
+type AgyReady = {
+  row: number;
+  cols: number;
+  rows: number;
+  witness: AgyRowFingerprint | null;
+  upperHash: string;
+  input: AgyTurnRow | null;
+  authored: AgyAuthored | null;
+  marker: XtermMarkerLike | null;
+  pristine: AgyRowFingerprint | null;
+  preceding: AgyPreceding | null;
+};
+type AgyClippedDraftProof = (screen: LiveScreenSnapshot, target: CliAgentId, context: AgySubmissionContext) => AgyReady | null;
+type AgyRedraw = {
+  baseY: number;
+  cols: number;
+  rows: number;
+  scrollback: number;
+  top: XtermMarkerLike;
+  bottom: XtermMarkerLike;
+  replay?: AgyReplayPrefix;
+  floor?: { marker: XtermMarkerLike; scanned: AgyProofScan };
+};
+type AgyAcquisition = AgyReady & {
+  scanned: AgyProofScan;
+  afterErase: boolean;
+  sawWorking: boolean;
+  launchHash?: string;
+  preWorkErase?: AgyRedraw;
+  replayPrefix?: AgyReplayPrefix;
+  observed?: AgyObservedFacts;
+};
+type AgyOwnership = { acquisition: AgyAcquisition | null; turn: AgyTurnMarkers | null; scope?: AgySubmissionContext };
+export interface AgySubmissionContext {
+  sessionId: string;
+  generation: number;
+  roleIncarnation: number;
+}
+export interface AgySubmissionCommit extends AgySubmissionContext {
+  token: symbol | null;
+}
+type AgyPreparationScope = Omit<AgySubmissionContext, "sessionId"> & { sessionId: string | null };
+type AgyDraftReceipt = { scope: AgyPreparationScope; terminal: XtermTerminalLike; rows: number; cols: number; seenRendered: boolean };
+type AgyDraftInputProof = () => AgyDraftReceipt | null;
+type StagedAgySubmission = {
+  token: symbol;
+  context: AgySubmissionContext;
+  terminal: XtermTerminalLike;
+  agent: CliAgentId;
+  originAgent: CliAgentId | null;
+  kind: "prompt" | "slash" | "launch";
+  ownership: AgyOwnership;
+  working: boolean;
+};
+const AGY_EXTRA_PROOF_ROWS = 64;
+
+function hashAgyAuthoredRow(authored: AgyAuthored, text: string, head: boolean): string | null {
+  if (!authored.projected) return hashAgyAnchor(text);
+  const prefix = head ? /^[❯›>](?: |$)/.exec(text)?.[0] : text.startsWith("  ") ? "  " : undefined;
+  return prefix === undefined ? null : hashAgyAnchor(text.slice(prefix.length));
+}
+
+function newAgyScan(
+  nextRow: number, prompt: AgyPrompt | null = null, recovering = false, authored: AgyAuthored | null = null,
+): AgyProofScan {
+  return {
+    nextRow, prompt, pending: null, prefix: { count: 0, digest: "" }, latest: null,
+    earlierToolRunning: false, fence: null, cancelled: false, recovering, authored,
+    authoredCount: prompt ? authored?.tail.length ?? 0 : 0,
+    authoredEnd: prompt ? nextRow - 1 : -1,
+  };
+}
+
+function shiftedByAgyTrim(marker: XtermMarkerLike | null, oldRow: number): boolean {
+  return marker !== null && !marker.isDisposed && marker.line === oldRow - 1;
+}
+
+function shiftAgyRow(row: AgyTurnRow | null) {
+  if (!row) return;
+  row.absRow -= 1;
+  row.endRow -= 1;
+}
+
+function shiftAgyScan(scan: AgyProofScan, markedPrompt?: AgyTurnRow, markedTool?: AgyTurnRow | null) {
+  scan.nextRow -= 1;
+  if (scan.pending) scan.pending.start -= 1;
+  if (scan.authoredEnd >= 0) scan.authoredEnd -= 1;
+  if (scan.prompt !== markedPrompt) shiftAgyRow(scan.prompt);
+  if (scan.latest !== markedTool) shiftAgyRow(scan.latest);
+}
+
+function shiftAgyOrigin(origin: AgyReady): boolean {
+  if (!shiftedByAgyTrim(origin.marker, origin.row) || origin.row - 1 < (origin.witness?.length ?? 0)) return false;
+  origin.row -= 1;
+  origin.preceding = null;
+  shiftAgyRow(origin.input);
+  return true;
+}
+
+function shiftAgyOwnership(owner: AgyOwnership): boolean {
+  const { acquisition, turn } = owner;
+  if (acquisition) {
+    const replay = acquisition.replayPrefix;
+    if (acquisition.preWorkErase || replay?.preceding.baseY === 0 || !shiftAgyOrigin(acquisition)) return false;
+    if (replay) replay.preceding = { ...replay.preceding, baseY: replay.preceding.baseY - 1 };
+    shiftAgyScan(acquisition.scanned);
+  }
+  if (turn) {
+    const redraw = turn.redraw;
+    if (redraw?.floor && redraw.replay?.used) {
+      if (redraw.baseY === 0 || !shiftedByAgyTrim(redraw.floor.marker, redraw.baseY)) return false;
+      redraw.baseY -= 1;
+      redraw.replay.preceding = { ...redraw.replay.preceding, baseY: redraw.baseY };
+      shiftAgyScan(redraw.floor.scanned);
+      return true;
+    }
+    if (turn.awaitingFullRedraw || !shiftedByAgyTrim(turn.watermark, turn.start) ||
+        !shiftedByAgyTrim(turn.prompt.marker, turn.prompt.absRow) ||
+        (turn.tool && !shiftedByAgyTrim(turn.tool.marker, turn.tool.absRow))) return false;
+    turn.start -= 1;
+    turn.preceding = null;
+    shiftAgyRow(turn.prompt);
+    shiftAgyRow(turn.tool);
+    shiftAgyScan(turn.scanned, turn.prompt, turn.tool);
+  }
+  return true;
+}
+
+function isAgyAgent(id: CliAgentId | null): boolean {
+  return id === "agy" || id === "gemini";
+}
+
 function disposeMarker(marker: XtermMarkerLike | null): void {
   if (!marker) return;
   try {
@@ -894,9 +1092,33 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   let turnBaselineAnchor: GeometryAnchor | null = null;
   let attachedTerminal: XtermTerminalLike | null = null;
   let resizeDisposable: XtermDisposableLike | null = null;
+  let agyInvalidations: XtermDisposableLike[] = [];
+  let agyScroll: XtermDisposableLike | undefined;
+  const activeAgy: AgyOwnership = { acquisition: null, turn: null };
+  let agyReady: AgyReady | null = null;
+  let stagedAgy: StagedAgySubmission | null = null;
+  let paneAgyPreparation: {
+    prepared: PreparedLiveScreenAnalysis;
+    target: CliAgentId | null;
+    scope: AgyPreparationScope;
+    terminal: XtermTerminalLike;
+    physical: ReturnType<typeof createAgyRowReader>;
+    draft: AcknowledgedDraftRef | null;
+    owner: AgyTurnMarkers | AgyAcquisition | null;
+    pending: StagedAgySubmission | null;
+  } | null = null;
   let lastKnownTerminalCols = 0;
   let suppressedWaitFingerprint: string | null = null;
   let suppressedWaitUntil = 0;
+  let chooserDisplay: (AgyMenuDisplayRange & {
+    terminal: XtermTerminalLike;
+    scope: AgyPreparationScope;
+    baseY: number;
+    cols: number;
+    rows: number;
+    phase: "active" | "response";
+    occurrence: number;
+  }) | "broken" | null = null;
   let lastWaitAt = 0;
   let lastWaitSource: AgentTurnSource = "none";
   let lastProviderWaitAt = 0;
@@ -905,6 +1127,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   let stopObservedAt = 0;
   let waitingForSetupConsent = false;
   let acknowledgedDraft: AcknowledgedDraftRef | null = null;
+  let agyDraftReceipt: (AgyDraftReceipt & { draft: AcknowledgedDraftRef }) | null = null;
+  let agyDraftRevision = 0;
 
   // Bounded non-content provider incarnation & turn correlation state.
   let activeAgentInstanceKey: string | null = null;
@@ -974,6 +1198,12 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     const prevConfirmed = confirmedCompletion;
     const prevOccurrence = occurrenceId;
 
+    const preservesChooserResponse = (chooserDisplay === "broken" || chooserDisplay?.phase === "response") &&
+      next.source === "lifecycle" && (next.status === "working" || next.status === "unknown");
+    if ((chooserDisplay === "broken" && next.incrementOccurrence) ||
+        (next.status !== "needs_input" && !preservesChooserResponse)) {
+      chooserDisplay = null;
+    }
     if (next.incrementOccurrence) occurrenceId += 1;
 
     status = next.status;
@@ -1007,7 +1237,1295 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     lastIdleAnchor = null;
   }
 
+  function clearAgyReady() {
+    disposeMarker(agyReady?.marker ?? null);
+    agyReady = null;
+  }
+
+  function discardAgyAcquisition(acquisition: AgyAcquisition | null) {
+    disposeMarker(acquisition?.marker ?? null);
+    disposeAgyRedraw(acquisition?.preWorkErase);
+  }
+
+  function invalidateAgyOwnership(owner: AgyOwnership) {
+    owner.scope = undefined;
+    discardAgyAcquisition(owner.acquisition);
+    owner.acquisition = null;
+    const turn = owner.turn;
+    if (!turn) return;
+    disposeAgyRedraw(turn.redraw);
+    turn.redraw = null;
+    turn.preceding = null;
+    disposeMarker(turn.watermark);
+    turn.watermark = null;
+    turn.cancelled ||= turn.scanned.cancelled;
+    turn.scanned.pending = null;
+    for (const row of [turn.prompt, turn.tool]) {
+      disposeMarker(row?.marker ?? null);
+      if (row) row.marker = null;
+    }
+  }
+
+  function clearAgyTurn(owner: AgyOwnership = activeAgy) {
+    invalidateAgyOwnership(owner);
+    owner.turn = null;
+    releaseAgyScrollIfUnused();
+  }
+
+  function cancelAgySubmission(token?: symbol | null) {
+    if (!stagedAgy || (token !== undefined && token !== stagedAgy.token)) return;
+    clearAgyTurn(stagedAgy.ownership);
+    stagedAgy = null;
+    releaseAgyScrollIfUnused();
+  }
+
+  function invalidateAgyMarkers() {
+    breakChooserDisplay();
+    retireAgyDraftReceipt();
+    if (acknowledgedDraft) acknowledgedDraft.matchedSingle = undefined;
+    agyScroll?.dispose();
+    agyScroll = undefined;
+    clearAgyReady();
+    invalidateAgyOwnership(activeAgy);
+    cancelAgySubmission();
+  }
+
+  function fingerprintAgyRows(start: number, end: number, physical: ReturnType<typeof createAgyRowReader>): string | null {
+    let hash = "";
+    for (let at = start; at < end; at += 1) {
+      const row = physical(at);
+      if (!row) return null;
+      // Include the hard/soft boundary and preserve written spaces through the hash's trim.
+      hash = hashAgyAnchor(`${hash}${Number(row.wrapped)}${row.text.length}:${row.text}\x00`);
+    }
+    return hash;
+  }
+
+  function fingerprintAgyPristine(row: number, screen: LiveScreenSnapshot, physical: ReturnType<typeof createAgyRowReader>): AgyRowFingerprint | null {
+    if (screen.baseY === undefined) return null;
+    const end = screen.baseY + screen.lines.length;
+    if (screen.lines.length !== screen.rows || row >= end) return null;
+    const hash = fingerprintAgyRows(row, end, physical);
+    return hash === null ? null : { length: end - row, hash };
+  }
+
+  function boundedAgyFingerprint(start: number, end: number, physical: ReturnType<typeof createAgyRowReader>): AgyRowFingerprint | null {
+    const length = end - start;
+    if (length <= 0 || length > AGY_EXTRA_PROOF_ROWS) return null;
+    const hash = fingerprintAgyRows(start, end, physical);
+    return hash === null ? null : { length, hash };
+  }
+
+  function verifiedAgyPreceding(
+    prefix: AgyPreceding | null, baseY: number, end: number, physical: ReturnType<typeof createAgyRowReader>,
+  ): AgyPreceding | null {
+    if (!prefix || prefix.baseY !== baseY) return null;
+    const prefixEnd = baseY + prefix.length;
+    if (prefixEnd > end || fingerprintAgyRows(baseY, prefixEnd, physical) !== prefix.hash) return null;
+    return physical(prefixEnd - 1)?.continues === false ? prefix : null;
+  }
+
+  function readAgyOrigin(
+    top: number, input: AgyTurnRow | null, screen: LiveScreenSnapshot, term: XtermTerminalLike,
+    physical: ReturnType<typeof createAgyRowReader>,
+    authored: AgyAuthored | null = null,
+  ): AgyReady | null {
+    if (screen.bufferType !== "normal" || term.buffer.active.type !== "normal" ||
+        screen.cols !== term.cols || screen.rows !== term.rows || screen.baseY !== term.buffer.active.baseY ||
+        (top === 0 && screen.baseY !== 0 && screen.wrappedLines?.[top])) return null;
+    const row = screen.baseY + top;
+    if (row < 0) return null;
+    const length = Math.min(2, row);
+    const witness = length > 0 ? fingerprintAgyRows(row - length, row, physical) : null;
+    const upperHash = fingerprintAgyRows(row, row + 1, physical);
+    if ((length > 0 && witness === null) || upperHash === null) return null;
+    const marker = registerNormalBufferMarker(term, row);
+    if (!marker || marker.line !== row) {
+      disposeMarker(marker);
+      return null;
+    }
+    const preceding = boundedAgyFingerprint(screen.baseY, row, physical);
+    return {
+      row, cols: term.cols, rows: term.rows, input, marker, upperHash, authored,
+      witness: witness === null ? null : { length, hash: witness },
+      preceding: preceding && { ...preceding, baseY: screen.baseY },
+      pristine: fingerprintAgyPristine(row, screen, physical),
+    };
+  }
+
+  function cacheAgyReady(
+    rows: AgyTurnRows | null, screen: LiveScreenSnapshot, term: XtermTerminalLike | null,
+    physical: ReturnType<typeof createAgyRowReader> | null,
+    authored: AgyAuthored | null = null,
+  ) {
+    clearAgyReady();
+    if (rows?.readyTop != null && term && physical) agyReady = readAgyOrigin(rows.readyTop, rows.readyInput, screen, term, physical, authored);
+  }
+
+  function hasAgyWitness(origin: AgyReady, physical: ReturnType<typeof createAgyRowReader>): boolean {
+    return origin.witness === null ||
+      fingerprintAgyRows(origin.row - origin.witness.length, origin.row, physical) === origin.witness.hash;
+  }
+
+  function readAgyAuthored(
+    prepared: ReturnType<typeof prepareLiveScreenAnalysis>, rows: AgyTurnRows, draft: AcknowledgedDraftRef | null,
+  ): AgyAuthored | null {
+    if (!draft || draft.screenMatchLost || draft.uncertainEdit || draft.unretained || !rows.readyInput) return null;
+    const span = prepared.analysis.editableSpan;
+    if (!span) return null;
+    const entries = prepared.logicalEntries;
+    const first = entries[span.startIdx]!;
+    const last = entries[span.endIdx]!;
+    if (last.endRawIdx - first.startRawIdx >= AGY_EXTRA_PROOF_ROWS ||
+        first.startRawIdx + (prepared.screen.baseY ?? 0) !== rows.readyInput.absRow) return null;
+    if (draft.lines.length > 1 ? !prepared.analysis.matchedAcknowledgedDraft
+      : span.isMultiline || first.text.replace(/^[❯›>] /, "") !== draft.lines[0]?.trimEnd()) return null;
+
+    let trailingBlanks = 0;
+    for (let i = draft.lines.length - 1; i > 0 && !draft.lines[i]!.trim(); i -= 1) trailingBlanks += 1;
+    if (last.endRawIdx + trailingBlanks - first.startRawIdx >= AGY_EXTRA_PROOF_ROWS) return null;
+
+    const tail: { hash: string; blanks: number }[] = [];
+    for (let i = span.startIdx + 1; i <= span.endIdx; i += 1) {
+      const row = entries[i]!;
+      tail.push({ hash: hashAgyAnchor(row.text), blanks: row.startRawIdx - entries[i - 1]!.endRawIdx - 1 });
+    }
+    return {
+      head: rows.readyInput.hash,
+      tail,
+      trailingBlanks,
+    };
+  }
+
+  function projectAgyAuthored(
+    pending: { bytes: string; startingBody: { text: string; caretOffset: number } | null; firstEditOnEmpty?: boolean },
+    draft: AcknowledgedDraftRef | null, context: AgySubmissionContext, fromUnseenDraft = false,
+  ): AgyAuthored | null {
+    const body = pending.startingBody;
+    if ((draft && (draft.screenMatchLost || draft.uncertainEdit || draft.unretained || !draft.exactCaret)) ||
+        (!fromUnseenDraft && (!body || (draft?.lines.join("\n") ?? "") !== body.text))) return null;
+    const current = fromUnseenDraft ? draft : body && createAcknowledgedDraft(body.text, body.caretOffset, context);
+    if (!current || (draft && (current.cursorLine !== draft.cursorLine || current.cursorCol !== draft.cursorCol))) return null;
+    const projected = applyAcknowledgedDraftChunk(current, pending.bytes, false, false, true);
+    if (!projected?.exactCaret || projected.uncertainEdit || projected.screenMatchLost || projected.unretained ||
+        !projected.lines.some((line) => line.trim())) return null;
+    return hashAgyAuthoredLines(projected.lines);
+  }
+
+  function hashAgyAuthoredLines(lines: readonly string[]): AgyAuthored {
+    const tail: { hash: string; blanks: number }[] = [];
+    let blanks = 0;
+    for (const line of lines.slice(1)) {
+      if (!line.trim()) blanks += 1;
+      else {
+        tail.push({ hash: hashAgyAnchor(line), blanks });
+        blanks = 0;
+      }
+    }
+    return { head: hashAgyAnchor(lines[0]!), tail, trailingBlanks: blanks, projected: true };
+  }
+
+  function recoverClippedAgyDraft(
+    screen: LiveScreenSnapshot, term: XtermTerminalLike, draft: AcknowledgedDraftRef | null,
+    physical: ReturnType<typeof createAgyRowReader>, scope?: AgyPreparationScope,
+  ) {
+    const ready = agyReady;
+    const baseY = screen.baseY;
+    if (!ready || !draft || draft.screenMatchLost || draft.uncertainEdit || draft.unretained ||
+        term !== attachedTerminal || term.buffer.active.type !== "normal" || screen.bufferType !== "normal" ||
+        ready.cols !== screen.cols || ready.rows !== screen.rows || screen.cols !== term.cols || screen.rows !== term.rows ||
+        baseY === undefined || baseY !== term.buffer.active.baseY || ready.row >= baseY ||
+        !ready.marker || ready.marker.isDisposed || ready.marker.line !== ready.row ||
+        !hasAgyWitness(ready, physical)) return null;
+    const lines: string[] = [];
+    const wrappedLines: boolean[] = [];
+    for (let at = ready.row; at < baseY; at += 1) {
+      const row = physical(at);
+      if (!row) return null;
+      lines.push(row.text);
+      wrappedLines.push(row.wrapped);
+    }
+    if (fingerprintAgyRows(ready.row, ready.row + 1, physical) !== ready.upperHash) return null;
+    const view = {
+      ...screen, baseY: ready.row, cursorY: screen.cursorY + lines.length,
+      lines: lines.concat(screen.lines), wrappedLines: wrappedLines.concat(screen.wrappedLines ?? []),
+    };
+    const prepared = prepareAgyScreen(screen, draft.agentId, { draft, scope, term, physical, view });
+    const rows = observeAgyTurnRows(prepared);
+    if (rows.readyTop !== 0 || !rows.readyInput || prepared.analysis.hasAmbiguousClippedMenu ||
+        classifyLiveBottomWidget(draft.agentId, view, prepared, { agyRows: rows })?.status !== "idle") return null;
+    const authored = readAgyAuthored(prepared, rows, draft);
+    const pristine = fingerprintAgyPristine(ready.row, screen, physical);
+    return authored ? { origin: ready, input: rows.readyInput, authored, pristine } : null;
+  }
+
+  function claimClippedAgyOrigin(term: XtermTerminalLike, restored: NonNullable<ReturnType<typeof recoverClippedAgyDraft>>) {
+    const { origin, input, authored, pristine } = restored;
+    const marker = registerNormalBufferMarker(term, origin.row);
+    if (!marker || marker.line !== origin.row) {
+      disposeMarker(marker);
+      return null;
+    }
+    return { ...origin, input, authored, pristine, marker };
+  }
+
+  function readClippedAgyExpectedDraft(
+    screen: LiveScreenSnapshot, scope: AgySubmissionContext, expected: string,
+  ): AgyClippedDraftProof | null {
+    if (!isAgyAgent(agentId)) return null;
+    const { sessionId, generation, roleIncarnation } = scope;
+    const term = getLiveScreenTerminal(screen);
+    const draft = currentAcknowledgedDraft(sessionId, generation);
+    if (!term || draft?.lines.join("\n") !== expected) return null;
+    const carry = paneAgyPreparation;
+    const physical = carry && carry.prepared.screen === screen && carry.terminal === term && carry.draft === draft &&
+      carry.owner === (activeAgy.turn ?? activeAgy.acquisition) && carry.pending === stagedAgy && sameAgyScope(carry.scope, scope)
+      ? carry.physical : createAgyRowReader(screen, term);
+    const restored = recoverClippedAgyDraft(screen, term, draft, physical, scope);
+    if (!restored) return null;
+    // The guard and the immediately following write share the same snapshot. Carry its
+    // fingerprints through staging so the offscreen rows are read only once.
+    let available = true;
+    queueMicrotask(() => { available = false; });
+    return (candidate, target, context) => {
+      if (!available) return null;
+      available = false;
+      return candidate === screen && target === draft.agentId && term === attachedTerminal &&
+        context.sessionId === sessionId && context.generation === generation && context.roleIncarnation === roleIncarnation &&
+        currentAcknowledgedDraft(sessionId, generation) === draft && agyReady === restored.origin &&
+        restored.origin.marker && !restored.origin.marker.isDisposed && restored.origin.marker.line === restored.origin.row &&
+        term.buffer.active.type === "normal" && term.buffer.active.baseY === screen.baseY &&
+        term.cols === screen.cols && term.rows === screen.rows
+        ? claimClippedAgyOrigin(term, restored) : null;
+    };
+  }
+
+  function stageAgySubmission(
+    screen: LiveScreenSnapshot,
+    intended: CliAgentId,
+    context: AgySubmissionContext,
+    opts: {
+      kind: "prompt" | "slash" | "launch";
+      literalPrompt?: string | null;
+      prepared?: PreparedLiveScreenAnalysis;
+      clippedDraftProof?: AgyClippedDraftProof | null;
+      pendingInput?: Parameters<typeof projectAgyAuthored>[0];
+      standaloneEnter?: boolean;
+      confirmEmptyField?: (prepared: PreparedLiveScreenAnalysis) => boolean;
+    },
+  ): symbol | null {
+    if (!isAgyAgent(intended) || (opts.kind === "launch" ? agentId !== null : agentId !== intended)) return null;
+    cancelAgySubmission();
+    const useReceipt = opts.standaloneEnter || opts.pendingInput?.firstEditOnEmpty;
+    const term = getLiveScreenTerminal(screen);
+    if (!term) {
+      if (useReceipt) retireAgyDraftReceipt();
+      return null;
+    }
+    syncAttachedTerminal(term);
+    const draft = opts.kind === "launch" ? null : currentAcknowledgedDraft(context.sessionId, context.generation);
+    const receipt = useReceipt ? currentAgyDraftReceipt(context, draft) : null;
+    if (useReceipt) retireAgyDraftReceipt();
+    if (draft?.unretained) return null;
+    const carry = paneAgyPreparation;
+    paneAgyPreparation = null;
+    const reuse = carry && carry.prepared === opts.prepared && carry.prepared.screen === screen &&
+      carry.target === intended && carry.terminal === term && carry.draft === draft && carry.pending === stagedAgy &&
+      carry.owner === (activeAgy.turn ?? activeAgy.acquisition) && sameAgyScope(carry.scope, context) &&
+      screen.baseY === term.buffer.active.baseY && screen.bufferType === term.buffer.active.type &&
+      screen.rows === term.rows && screen.cols === term.cols &&
+      screen.cursorY === term.buffer.active.cursorY && screen.cursorX === term.buffer.active.cursorX;
+    const physical = reuse ? carry.physical : createAgyRowReader(screen, term);
+    const prepared = reuse && !draft?.uncertainEdit ? carry.prepared : prepareAgyScreen(screen, intended, {
+      draft: draft?.uncertainEdit ? null : draft, scope: context, term, physical,
+    });
+    const rows = observeAgyTurnRows(prepared);
+    let origin: AgyReady | null = null;
+    let launchHash: string | undefined;
+    if (opts.kind === "launch") {
+      const shell = rows.entries[rows.entries.length - 1];
+      if (!opts.literalPrompt || !shell || shell.startsWrapped || screen.wrappedLines?.[shell.startRawIdx] ||
+          screen.cursorY < shell.startRawIdx || screen.cursorY > shell.endRawIdx || !extractCwdFromPromptLine(shell.text)) return null;
+      origin = readAgyOrigin(shell.startRawIdx, null, screen, term, physical);
+      launchHash = hashAgyAnchor(opts.literalPrompt);
+    } else if (!opts.pendingInput && opts.clippedDraftProof) {
+      origin = opts.clippedDraftProof(screen, intended, context);
+    } else {
+      if (rows.readyTop !== null && classifyLiveBottomWidget(intended, screen, prepared, { agyRows: rows })?.status === "idle") {
+        const unseen = receipt && !receipt.seenRendered && draft && opts.kind === "prompt" && !rows.readyInput &&
+          !draft.hasMatchedScreen && !draft.matchedSingle;
+        const completeEmpty = unseen && opts.standaloneEnter && !opts.pendingInput && draft.lines.length > 1 &&
+          draft.lines.some(line => line.trim()) &&
+          opts.confirmEmptyField?.(prepared);
+        const pendingOnEmpty = Boolean(unseen && opts.pendingInput?.firstEditOnEmpty && reuse);
+        const authored = readAgyAuthored(prepared, rows, draft) ?? (completeEmpty ? hashAgyAuthoredLines(draft.lines) : null);
+        if (authored || pendingOnEmpty || (!prepared.analysis.editableSpan?.isMultiline && (draft?.lines.length ?? 0) <= 1)) {
+          const projected = opts.pendingInput ? projectAgyAuthored(opts.pendingInput, draft, context, pendingOnEmpty) : null;
+          if (!opts.pendingInput || (projected && (!rows.readyInput || authored))) {
+            origin = readAgyOrigin(rows.readyTop, rows.readyInput, screen, term, physical, projected ?? authored);
+          }
+        }
+      }
+      if (!origin && !opts.pendingInput) {
+        const restored = recoverClippedAgyDraft(screen, term, draft, physical, context);
+        if (restored) origin = claimClippedAgyOrigin(term, restored);
+      }
+    }
+    if (!origin) return null;
+    const token = Symbol();
+    stagedAgy = {
+      token, context, terminal: term, agent: intended, originAgent: agentId, kind: opts.kind,
+      ownership: { acquisition: beginAgyAcquisition(origin, launchHash), turn: null },
+      working: false,
+    };
+    mountAgyScroll(term);
+    return token;
+  }
+
+  function adoptAgySubmission(
+    evidence?: AgySubmissionCommit,
+    allowCached = true,
+    kind: "prompt" | "slash" | "launch" = "prompt",
+  ): boolean {
+    const ready = agyReady;
+    agyReady = null;
+    if (evidence) {
+      disposeMarker(ready?.marker ?? null);
+      const pending = stagedAgy;
+      if (!pending || pending.token !== evidence.token) return false;
+      const promotion = pending.originAgent === null ? 1 : 0;
+      if (pending.kind !== kind || pending.agent !== agentId || pending.terminal !== attachedTerminal ||
+          pending.context.sessionId !== evidence.sessionId || pending.context.generation !== evidence.generation ||
+          pending.context.roleIncarnation + promotion !== evidence.roleIncarnation) {
+        cancelAgySubmission(evidence.token);
+        return false;
+      }
+      stagedAgy = null;
+      activeAgy.acquisition = pending.ownership.acquisition;
+      activeAgy.turn = pending.ownership.turn;
+      activeAgy.scope = { sessionId: evidence.sessionId, generation: evidence.generation, roleIncarnation: evidence.roleIncarnation };
+      releaseAgyScrollIfUnused();
+      return pending.working;
+    }
+    if (allowCached && ready?.marker && !ready.marker.isDisposed && ready.marker.line === ready.row &&
+        attachedTerminal?.buffer.active.type === "normal" && attachedTerminal.cols === ready.cols &&
+        attachedTerminal.rows === ready.rows && ready.row >= attachedTerminal.buffer.active.baseY &&
+        hasAgyWitness(ready, createAgyRowReader(captureXtermLiveBottomScreen(attachedTerminal), attachedTerminal))) {
+      activeAgy.acquisition = beginAgyAcquisition(ready);
+      mountAgyScroll(attachedTerminal);
+    } else {
+      disposeMarker(ready?.marker ?? null);
+      releaseAgyScrollIfUnused();
+    }
+    return false;
+  }
+
+  function beginAgyAcquisition(ready: AgyReady, launchHash?: string): AgyAcquisition {
+    return {
+      ...ready, scanned: newAgyScan(ready.row, null, false, ready.authored),
+      afterErase: false, sawWorking: false, launchHash,
+    };
+  }
+
+  function observeAgyErase(term: XtermTerminalLike) {
+    clearAgyReady();
+    const pending = stagedAgy;
+    const prospectiveFloor = pending ? agyProspectiveFloor(pending.ownership) : undefined;
+    const owners = [activeAgy, pending?.ownership];
+    const buffer = term.buffer.active;
+    const canWitnessClear = buffer.baseY < (term.options?.scrollback ?? 0);
+    const hasOwnedPrompt = owners.some((owner) => {
+      if (!owner) return false;
+      if (hasUsedAgyReplay(owner)) return true;
+      if (!canWitnessClear) return false;
+      if (owner.turn) return agyEraseFloor(owner.turn, term) !== null;
+      const acquisition = owner?.acquisition;
+      return acquisition && acquisition.cols === term.cols && acquisition.rows === term.rows &&
+        (acquisition.preWorkErase ? verifiedAgyRedraw(acquisition.preWorkErase, term) :
+          acquisition.marker && !acquisition.marker.isDisposed && acquisition.marker.line === acquisition.row);
+    });
+    const screen = hasOwnedPrompt && buffer.type === "normal" ? captureXtermLiveBottomScreen(term) : null;
+    const physical = screen && createAgyRowReader(screen, term);
+    const outgoing = screen && physical && prepareAgyScreen(screen, agentId, {
+      draft: acknowledgedDraft, scope: activeAgy.scope, term, physical, observe: canWitnessClear && !pending,
+    });
+    const rows = outgoing && observeAgyTurnRows(outgoing);
+    for (const owner of owners) {
+      if (!owner) continue;
+      // Saturated buffers cannot witness a new clear floor, but a used dependency
+      // must still see mutations in the outgoing render before the clear runs.
+      const observationLimit = canWitnessClear ? (owner === activeAgy ? prospectiveFloor : undefined) : -Infinity;
+      const proof = outgoing && rows && (canWitnessClear || hasUsedAgyReplay(owner))
+        ? readAgyBoundary(rows, outgoing, term, owner, physical, canWitnessClear, observationLimit) : null;
+      const mayCommit = (owner !== activeAgy || prospectiveFloor === undefined) && owner.acquisition && proof?.boundary && proof.outgoing;
+      const mayObserveDraft = owner === activeAgy && !pending &&
+        canObserveAgyDraft(acknowledgedDraft, outgoing?.analysis.matchedAcknowledgedDraft);
+      if (outgoing && rows && (mayCommit || mayObserveDraft)) {
+        const widget = classifyLiveBottomWidget(owner === activeAgy ? agentId : pending?.agent ?? null, outgoing.screen, outgoing, {
+          agyRows: rows, agyTurn: proof?.boundary, agyTranscriptStart: owner.acquisition?.row,
+        });
+        if (mayObserveDraft) observeAgyDraftReceipt(outgoing, rows, widget?.status);
+        if (mayCommit && widget?.status === "working" && !widget.isPreparationWork && !widget.isFooterOnlyWork && proof?.commit(true)) {
+          if (owner === pending?.ownership) pending.working = true;
+          else if (hasDeliberateAction && turnActive && !interruptedByUser) {
+            sawWorkingDuringTurn = true;
+            sawRenderedWorkingSinceSubmit = true;
+          }
+        }
+      }
+      recordAgyErase(owner, term, proof?.outgoing ?? null, proof?.workingBeforeEcho ?? null, physical);
+    }
+  }
+
+  function disposeAgyRedraw(redraw?: AgyRedraw | null) {
+    disposeMarker(redraw?.top ?? null);
+    disposeMarker(redraw?.bottom ?? null);
+    disposeMarker(redraw?.floor?.marker ?? null);
+  }
+
+  function markAgyRedraw(term: XtermTerminalLike, preceding: AgyPreceding | null = null): AgyRedraw | null {
+    const active = term.buffer.active;
+    const baseY = active.baseY;
+    const scrollback = term.options?.scrollback ?? 0;
+    if (active.type !== "normal" || baseY >= scrollback) return null;
+    const top = registerNormalBufferMarker(term, baseY);
+    const bottom = registerNormalBufferMarker(term, baseY + term.rows - 1);
+    if (!top || top.line !== baseY || !bottom || bottom.line !== baseY + term.rows - 1) {
+      disposeMarker(top);
+      disposeMarker(bottom);
+      return null;
+    }
+    return { baseY, cols: term.cols, rows: term.rows, scrollback, top, bottom,
+      replay: preceding ? { preceding, used: false } : undefined };
+  }
+
+  function verifiedAgyRedraw(redraw: AgyRedraw, term: XtermTerminalLike): boolean {
+    const buffer = term.buffer.active;
+    return redraw.top.isDisposed && redraw.bottom.isDisposed &&
+      buffer.type === "normal" && term.options?.scrollback === redraw.scrollback &&
+      buffer.baseY >= redraw.baseY && (redraw.floor
+        ? !redraw.floor.marker.isDisposed && redraw.floor.marker.line === redraw.baseY
+        : buffer.baseY < redraw.scrollback) &&
+      term.cols === redraw.cols && term.rows === redraw.rows;
+  }
+
+  function matchesAgyReplay(replay: AgyReplayPrefix, floor: number, physical: ReturnType<typeof createAgyRowReader>): boolean {
+    return verifiedAgyPreceding(replay.preceding, floor, floor + replay.preceding.length, physical) !== null;
+  }
+
+  function hasUsedAgyReplay(owner: AgyOwnership): boolean {
+    return owner.acquisition?.replayPrefix?.used === true || owner.turn?.redraw?.replay?.used === true;
+  }
+
+  function currentAgyPreceding(acquisition: AgyAcquisition): AgyPreceding | null {
+    if (!acquisition.afterErase) return acquisition.preceding;
+    return acquisition.replayPrefix?.used ? acquisition.replayPrefix.preceding : null;
+  }
+
+  function agyProspectiveFloor(owner: AgyOwnership): number {
+    // During a prospective write, only rows strictly above its own origin can
+    // supply new facts for the acknowledged owner. Verify used history regardless.
+    return owner.turn?.redraw?.baseY ?? owner.turn?.prompt.absRow ??
+      owner.acquisition?.preWorkErase?.baseY ?? owner.acquisition?.row ?? -Infinity;
+  }
+
+  function rememberAgyFacts(owner: AgyOwnership, scan: AgyProofScan) {
+    const prompt = scan.prompt;
+    if (!prompt) return;
+    if (owner.turn) {
+      if (scan.prefix.count > owner.turn.expected.count) owner.turn.expected = scan.prefix;
+      owner.turn.cancelled ||= scan.cancelled;
+    } else if (owner.acquisition && (scan.cancelled || scan.prefix.count > 0)) {
+      const observed = owner.acquisition.observed ??= {
+        promptHash: prompt.hash, expected: scan.prefix, cancelled: scan.cancelled,
+      };
+      if (scan.prefix.count > observed.expected.count) observed.expected = scan.prefix;
+      observed.cancelled ||= scan.cancelled;
+    }
+  }
+
+  function agyEraseFloor(turn: AgyTurnMarkers, term: XtermTerminalLike): number | null {
+    const { marker, absRow } = turn.prompt;
+    if (marker && !marker.isDisposed && marker.line === absRow) return absRow;
+    const redraw = turn.redraw;
+    return !turn.awaitingFullRedraw && redraw && redraw.baseY === term.buffer.active.baseY &&
+      verifiedAgyRedraw(redraw, term) ? redraw.baseY : null;
+  }
+
+  function recordAgyErase(
+    owner: AgyOwnership, term: XtermTerminalLike, outgoing: AgyOutgoing | null,
+    workingBeforeEcho: { preceding: AgyPreceding | null } | null,
+    physical: ReturnType<typeof createAgyRowReader> | null,
+  ) {
+    const turn = owner.turn;
+    if (turn) {
+      const row = agyEraseFloor(turn, term);
+      if (row === null || !outgoing) {
+        invalidateAgyOwnership(owner);
+        return;
+      }
+      const baseY = term.buffer.active.baseY;
+      if (row < baseY) {
+        const { reprint, retired, prefix } = outgoing;
+        if (retired.nextRow !== baseY || (reprint &&
+            (reprint !== turn.redraw || reprint.baseY > baseY || !verifiedAgyRedraw(reprint, term)))) {
+          invalidateAgyOwnership(owner);
+          return;
+        }
+        // Keep only the rows retired before the clear. The outgoing viewport contributes tool
+        // occurrences and cancellation. A previously witnessed reprint can enter the retired
+        // prefix only through the ordered decoder at its own verified erase boundary.
+        disposeAgyRedraw(turn.redraw);
+        turn.redraw = markAgyRedraw(term);
+        if (!turn.redraw) {
+          invalidateAgyOwnership(owner);
+          return;
+        }
+        disposeMarker(turn.tool?.marker ?? null);
+        turn.tool = null;
+        turn.scanned = retired;
+        turn.expected = prefix;
+        turn.preceding = null;
+        turn.awaitingFullRedraw = true;
+        return;
+      }
+      const redraw = markAgyRedraw(term, outgoing.preceding);
+      const scope = owner.scope;
+      turn.expected = outgoing.prefix;
+      invalidateAgyOwnership(owner);
+      turn.redraw = redraw;
+      if (redraw) owner.scope = scope;
+      return;
+    }
+    const acquisition = owner.acquisition;
+    if (!acquisition) return;
+    const { pristine, marker, row } = acquisition;
+    const pristineOrigin = !workingBeforeEcho && physical && pristine && !acquisition.sawWorking && !acquisition.observed &&
+      marker && !marker.isDisposed && marker.line === row &&
+      !acquisition.scanned.prompt && !acquisition.scanned.fence && !acquisition.scanned.cancelled && !acquisition.scanned.pending &&
+      term.rows === acquisition.rows && term.cols === acquisition.cols && hasAgyWitness(acquisition, physical) &&
+      row + pristine.length === term.buffer.active.baseY + term.rows &&
+      fingerprintAgyRows(row, row + pristine.length, physical) === pristine.hash;
+    if (!physical || (!workingBeforeEcho && !outgoing && !pristineOrigin)) {
+      invalidateAgyOwnership(owner);
+      return;
+    }
+    acquisition.sawWorking ||= workingBeforeEcho !== null;
+    const preceding = workingBeforeEcho ? workingBeforeEcho.preceding : outgoing ? outgoing.preceding
+      : verifiedAgyPreceding(currentAgyPreceding(acquisition), term.buffer.active.baseY, row, physical);
+    disposeAgyRedraw(acquisition.preWorkErase);
+    const redraw = markAgyRedraw(term, preceding);
+    if (!redraw) {
+      invalidateAgyOwnership(owner);
+      return;
+    }
+    acquisition.preWorkErase = redraw;
+    acquisition.replayPrefix = undefined;
+  }
+
+  function verifyAgyAcquisitionErase(acquisition: AgyAcquisition, term: XtermTerminalLike): boolean {
+    const erase = acquisition.preWorkErase;
+    if (!erase) return true;
+    if (!verifiedAgyRedraw(erase, term)) return false;
+    const marker = registerNormalBufferMarker(term, erase.baseY);
+    if (!marker) return false;
+    disposeMarker(acquisition.marker);
+    acquisition.marker = marker;
+    acquisition.preWorkErase = undefined;
+    acquisition.replayPrefix = erase.replay;
+    acquisition.preceding = null;
+    acquisition.row = erase.baseY;
+    acquisition.witness = null;
+    acquisition.afterErase = true;
+    acquisition.scanned = newAgyScan(erase.baseY, null, true, acquisition.authored);
+    return true;
+  }
+
+  function foldAgyProof(
+    scan: AgyProofScan, text: string, start: number, end: number, expected?: AgyToolPrefix,
+    recoveredTools?: Set<string>,
+  ): "eligible" | "excluded" | null {
+    if (!text.trim()) return "excluded";
+    if (scan.prompt && scan.authored) {
+      const continuation = scan.authored.tail[scan.authoredCount];
+      if (continuation) {
+        if (start - scan.authoredEnd - 1 !== continuation.blanks ||
+            hashAgyAuthoredRow(scan.authored, text, false) !== continuation.hash) return null;
+        scan.authoredCount += 1;
+        scan.authoredEnd = end + (scan.authoredCount === scan.authored.tail.length ? scan.authored.trailingBlanks : 0);
+        return "excluded";
+      }
+      if (start <= scan.authoredEnd) return null;
+    }
+    const row = readAgyRowEligibility(scan.fence, text);
+    scan.fence = row.fence;
+    if (scan.recovering && !scan.prompt && row.fence) return null;
+    if (!row.eligible) return "excluded";
+    const boundary = readAgyBoundaryKind(text);
+    const ownedBlankHead = !scan.prompt && scan.authored && /^[❯›>]$/.test(text) &&
+      hashAgyAuthoredRow(scan.authored, text, true) === scan.authored.head;
+    if (boundary === "prompt" || ownedBlankHead) {
+      if (scan.prompt) return null;
+      if (end - start >= AGY_EXTRA_PROOF_ROWS || text.length > AGY_EXTRA_PROOF_ROWS * 1000) return null;
+      const prompt = readAgyPrompt(text, start, end);
+      if (scan.authored && hashAgyAuthoredRow(scan.authored, text, true) !== scan.authored.head) return null;
+      scan.prompt = prompt;
+      scan.authoredEnd = end + (scan.authored?.tail.length === 0 ? scan.authored.trailingBlanks : 0);
+    }
+    const tool = readAgyToolRow(text);
+    if (!scan.prompt) return scan.recovering && (boundary === "cancel" || tool) ? null : "eligible";
+    if (boundary === "cancel") scan.cancelled = true;
+    if (tool) {
+      const prefix = { count: scan.prefix.count + 1, digest: hashAgyAnchor(scan.prefix.digest + tool.hash) };
+      if (expected && prefix.count === expected.count && prefix.digest !== expected.digest) return null;
+      if (recoveredTools && expected && prefix.count > expected.count && recoveredTools.has(tool.hash)) return null;
+      recoveredTools?.add(tool.hash);
+      scan.prefix = prefix;
+      scan.earlierToolRunning ||= scan.latest?.running ?? false;
+      scan.latest = { ...tool, absRow: start, endRow: end };
+    }
+    return "eligible";
+  }
+
+  function crossAgyRow(
+    scan: AgyProofScan,
+    row: NonNullable<ReturnType<typeof readXtermAnchorRow>>,
+    expected?: AgyToolPrefix,
+    recoveredTools?: Set<string>,
+  ): boolean {
+    const at = scan.nextRow;
+    if (Boolean(scan.pending) !== row.wrapped) return false;
+    const pending = { start: scan.pending?.start ?? at, text: (scan.pending?.text ?? "") + row.text };
+    if (at - pending.start >= AGY_EXTRA_PROOF_ROWS || pending.text.length > AGY_EXTRA_PROOF_ROWS * 1000) return false;
+    scan.nextRow += 1;
+    scan.pending = row.continues ? pending : null;
+    return row.continues || foldAgyProof(scan, pending.text.trimEnd(), pending.start, at, expected, recoveredTools) !== null;
+  }
+
+  function releaseAgyScrollIfUnused() {
+    if (stagedAgy || activeAgy.acquisition || activeAgy.turn) return;
+    agyScroll?.dispose();
+    agyScroll = undefined;
+  }
+
+  function mountAgyScroll(term: XtermTerminalLike) {
+    if (agyScroll || !term.onScroll) return;
+    const normal = term.buffer.active;
+    const { cols, rows } = term;
+    const cap = term.options?.scrollback;
+    let previousBase = normal.baseY;
+    let history: XtermMarkerLike | null = null;
+    let historyRow = -1;
+    const markHistory = (baseY: number) => {
+      disposeMarker(history);
+      historyRow = baseY - 1;
+      history = registerNormalBufferMarker(term, historyRow);
+      if (history && history.line !== historyRow) {
+        disposeMarker(history);
+        history = null;
+      }
+    };
+    if (cap === previousBase && previousBase > 0) markHistory(previousBase);
+    const subscription = term.onScroll(() => {
+      if (term !== attachedTerminal || term.buffer.active.type !== "normal") return;
+      if (!hasDeliberateAction && pendingSlashActionAt > 0 &&
+          now() - pendingSlashActionAt >= SLASH_WORK_CORROBORATE_WINDOW_MS) {
+        clearAgyTurn();
+        if (!agyScroll) return;
+      }
+
+      const buffer = term.buffer.active;
+      const baseY = buffer.baseY;
+      const atCapacity = cap !== undefined && cap > 0 && baseY === cap && buffer.length === cap + rows &&
+        buffer === normal && term.cols === cols && term.rows === rows && term.options?.scrollback === cap;
+      // At capacity baseY is constant. A marker outside the viewport corroborates the global
+      // one-row trim, unlike viewport markers which also move on insert/delete-line sequences.
+      const trimmed = atCapacity && previousBase === baseY && shiftedByAgyTrim(history, historyRow);
+      const advanced = baseY > previousBase || trimmed;
+      if (baseY !== previousBase || trimmed) breakChooserDisplay();
+      if (trimmed) {
+        historyRow -= 1;
+        if (historyRow === 0) markHistory(baseY);
+        if (agyReady && (agyReady.cols !== cols || agyReady.rows !== rows || !shiftAgyOrigin(agyReady))) clearAgyReady();
+      } else if (atCapacity && previousBase < baseY) {
+        markHistory(baseY);
+      }
+      previousBase = baseY;
+      const retired = baseY - 1;
+      let row: ReturnType<typeof readXtermAnchorRow> | undefined;
+      // BufferService updates baseY before this callback. User viewport scrolling leaves baseY alone.
+      for (const owner of [activeAgy, stagedAgy?.ownership]) {
+        if (!owner || (owner === activeAgy && interruptedByUser)) continue;
+        if (trimmed && !shiftAgyOwnership(owner)) {
+          clearAgyTurn(owner);
+          continue;
+        }
+        const { turn, acquisition } = owner;
+        if (owner === activeAgy && stagedAgy &&
+            (retired >= agyProspectiveFloor(stagedAgy.ownership) || acquisition?.preWorkErase)) continue;
+        if (acquisition && (!verifyAgyAcquisitionErase(acquisition, term) || acquisition.replayPrefix?.used === false)) continue;
+        const reconstructing = turn?.redraw?.floor;
+        const marker = reconstructing?.marker ?? turn?.watermark ?? acquisition?.marker;
+        const scan = reconstructing?.scanned ?? turn?.scanned ?? acquisition?.scanned;
+        if (!marker || !scan || turn?.awaitingFullRedraw) continue;
+        if (marker.isDisposed || marker.line !== (reconstructing ? turn?.redraw?.baseY : turn?.start ?? acquisition?.row) || turn?.prompt.marker?.isDisposed) {
+          invalidateAgyOwnership(owner);
+          continue;
+        }
+        if (!advanced || scan.nextRow !== retired) continue;
+        if (row === undefined) row = readXtermAnchorRow(term, retired);
+        if (!row || !crossAgyRow(scan, row, turn?.expected ?? acquisition?.observed?.expected)) {
+          invalidateAgyOwnership(owner);
+          continue;
+        }
+        const prompt = scan.prompt;
+        if (prompt && scan.authoredCount === (scan.authored?.tail.length ?? 0) && scan.nextRow > scan.authoredEnd &&
+            (!turn || prompt.hash === turn.prompt.hash) &&
+            (!acquisition?.observed || acquisition.observed.promptHash === prompt.hash) &&
+            (!acquisition?.launchHash) &&
+            !(acquisition?.input?.absRow === prompt.absRow && acquisition.input.hash === prompt.hash) &&
+            (owner !== activeAgy || !stagedAgy || !acquisition || acquisition.authored || acquisition.observed)) {
+          rememberAgyFacts(owner, scan);
+        }
+      }
+    });
+    agyScroll = {
+      dispose() {
+        subscription.dispose();
+        disposeMarker(history);
+        history = null;
+      },
+    };
+  }
+
+  function createAgyRowReader(screen: LiveScreenSnapshot, term: XtermTerminalLike) {
+    let remaining = AGY_EXTRA_PROOF_ROWS;
+    const retired = new Map<number, ReturnType<typeof readXtermAnchorRow>>();
+    const baseY = screen.baseY ?? 0;
+    return (at: number) => {
+      if (at < 0 || at >= term.buffer.active.length) return null;
+      const index = at - baseY;
+      if (index >= 0 && index < screen.lines.length) {
+        return {
+          text: screen.lines[index]!, wrapped: Boolean(screen.wrappedLines?.[index]),
+          continues: Boolean(screen.wrappedLines?.[index + 1]),
+        };
+      }
+      if (retired.has(at)) return retired.get(at) ?? null;
+      if (remaining-- <= 0) return null;
+      const row = readXtermAnchorRow(term, at);
+      retired.set(at, row);
+      return row;
+    };
+  }
+
+  function readAgyRows(
+    screen: LiveScreenSnapshot, entries: readonly StructuralMenuRow[],
+    physical: ReturnType<typeof createAgyRowReader>, frameTop: number | null = null,
+  ) {
+    const baseY = screen.baseY ?? 0;
+    const liveEntries = new Map<number, StructuralMenuRow>();
+    for (const entry of entries) if (!entry.startsWrapped) liveEntries.set(baseY + entry.startRawIdx, entry);
+    const readEntry = (start: number) => {
+      if (start >= baseY && start < baseY + screen.lines.length) {
+        const live = liveEntries.get(start);
+        if (!live || screen.wrappedLines?.[live.startRawIdx] ||
+            live.endRawIdx - live.startRawIdx >= AGY_EXTRA_PROOF_ROWS || live.text.length > AGY_EXTRA_PROOF_ROWS * 1000) return null;
+        return { text: live.text, end: baseY + live.endRawIdx };
+      }
+      let text = "";
+      for (let at = start; at - start < AGY_EXTRA_PROOF_ROWS; at += 1) {
+        const row = physical(at);
+        if (!row || row.wrapped !== (at !== start)) return null;
+        if (at > start && at === frameTop) return { text: text.trimEnd(), end: at - 1 };
+        text += row.text;
+        if (text.length > AGY_EXTRA_PROOF_ROWS * 1000) return null;
+        if (!row.continues) return { text: text.trimEnd(), end: at };
+      }
+      return null;
+    };
+    const readAuthoredEnd = (headEnd: number, authored: AgyAuthored | null) => {
+      let end = headEnd;
+      const readBlanks = (count: number) => {
+        for (let j = 0; j < count; j += 1) {
+          const blank = physical(end + 1);
+          if (!blank || blank.wrapped || blank.text.trim()) return false;
+          end += 1;
+        }
+        return true;
+      };
+      for (const continuation of authored?.tail ?? []) {
+        if (!readBlanks(continuation.blanks)) return null;
+        const entry = readEntry(end + 1);
+        if (!entry || !authored || hashAgyAuthoredRow(authored, entry.text, false) !== continuation.hash) return null;
+        end = entry.end;
+      }
+      return readBlanks(authored?.trailingBlanks ?? 0) ? end : null;
+    };
+    return { readEntry, readAuthoredEnd };
+  }
+
+  function readMarkedAgyPrompt(previous: AgyTurnMarkers, readEntry: ReturnType<typeof readAgyRows>["readEntry"]) {
+    const { marker, absRow, hash } = previous.prompt;
+    if (!marker || marker.isDisposed || marker.line !== absRow) return null;
+    const entry = readEntry(absRow);
+    return entry && hashAgyAnchor(entry.text) === hash ? entry : null;
+  }
+
+  function verifiedAgyReprint(
+    previous: AgyTurnMarkers, redraw: AgyRedraw | null, hasMarkedHead: boolean,
+    readEntry: ReturnType<typeof readAgyRows>["readEntry"],
+  ): AgyRedraw | null {
+    if (!hasMarkedHead || !previous.awaitingFullRedraw || !redraw || redraw.baseY <= previous.prompt.absRow) return null;
+    const echo = readEntry(redraw.baseY);
+    return echo && hashAgyAnchor(echo.text) === previous.prompt.hash ? redraw : null;
+  }
+
+  function decodeRepeatedRepaint(scan: AgyProofScan, at: number, previous: AgyTurnMarkers, recoveredTools?: Set<string>): AgyProofScan | null {
+    const { expected } = previous;
+    if (!scan.prompt || scan.prompt.hash !== previous.prompt.hash || scan.pending ||
+        scan.authoredEnd >= at || scan.authoredCount !== (scan.authored?.tail.length ?? 0) ||
+        scan.cancelled || previous.cancelled || scan.fence || scan.prefix.count > expected.count ||
+        (scan.prefix.count === expected.count && scan.prefix.digest !== expected.digest)) return null;
+    recoveredTools?.clear();
+    return newAgyScan(at, null, true, previous.authored);
+  }
+
+  function ownsAgyPrompt(
+    scan: AgyProofScan, owner: AgyOwnership, reads: ReturnType<typeof readAgyRows>,
+    baseY: number, frameTop: number | null, observeBefore?: number, acknowledgedEditHead?: number,
+  ): boolean {
+    const { turn: previous, acquisition: acquiring } = owner;
+    const prompt = scan.prompt;
+    if (!prompt || (previous && prompt.hash !== previous.prompt.hash) ||
+        (acquiring?.observed && prompt.hash !== acquiring.observed.promptHash) ||
+        (observeBefore !== undefined && acquiring && !acquiring.authored && !acquiring.observed && !acquiring.launchHash) ||
+        (observeBefore !== undefined && scan.authoredEnd >= observeBefore)) return false;
+    if (scan.authored && (scan.authoredCount !== scan.authored.tail.length ||
+        scan.authoredEnd - prompt.absRow >= AGY_EXTRA_PROOF_ROWS ||
+        (frameTop !== null && scan.authoredEnd >= frameTop))) return false;
+    // The heading query can prove a moved editor from an exact ACK match before menu analysis recognizes its frame.
+    if (acquiring?.input?.absRow === prompt.absRow && acquiring.input.hash === prompt.hash &&
+        scan.authoredEnd >= (frameTop ?? acknowledgedEditHead ?? -Infinity)) return false;
+    if (!previous && (prompt.absRow < baseY || acquiring?.launchHash)) {
+      const rendered = reads.readEntry(prompt.absRow);
+      if (!rendered || rendered.end !== prompt.endRow || hashAgyAnchor(rendered.text) !== prompt.hash ||
+          reads.readAuthoredEnd(rendered.end, scan.authored) !== scan.authoredEnd) return false;
+      if (acquiring?.launchHash &&
+          hashAgyAnchor(rendered.text.replace(/^[❯›>] /, "")) !== acquiring.launchHash) return false;
+    }
+    return true;
+  }
+
+  function adoptAgyRedrawReplay(redraw: AgyRedraw, term: XtermTerminalLike, authored: AgyAuthored | null): boolean {
+    const replay = redraw.replay!;
+    const marker = registerNormalBufferMarker(term, redraw.baseY);
+    if (!marker || marker.line !== redraw.baseY) {
+      disposeMarker(marker);
+      return false;
+    }
+    replay.used = true;
+    redraw.floor = { marker, scanned: newAgyScan(redraw.baseY + replay.preceding.length, null, true, authored) };
+    return true;
+  }
+
+  function adoptAgyAcquisitionReplay(acquiring: AgyAcquisition, replay: AgyReplayPrefix) {
+    replay.used = true;
+    acquiring.scanned.nextRow = acquiring.row + replay.preceding.length;
+  }
+
+  function hasAgyAcquisitionMarker(acquiring: AgyAcquisition, physical: ReturnType<typeof createAgyRowReader>): boolean {
+    const { marker } = acquiring;
+    return Boolean(marker && !marker.isDisposed && marker.line === acquiring.row && hasAgyWitness(acquiring, physical));
+  }
+
+  function observeAgyReplayBeforePreparation(
+    term: XtermTerminalLike, reads: ReturnType<typeof readAgyRows>, physical: ReturnType<typeof createAgyRowReader>,
+  ) {
+    const { turn, acquisition } = activeAgy;
+    if (turn) {
+      const redraw = turn.redraw;
+      if (redraw?.replay && !redraw.replay.used && !turn.awaitingFullRedraw &&
+          verifiedAgyRedraw(redraw, term) && !readMarkedAgyPrompt(turn, reads.readEntry) &&
+          matchesAgyReplay(redraw.replay, redraw.baseY, physical)) adoptAgyRedrawReplay(redraw, term, turn.authored);
+      return;
+    }
+    if (!acquisition || acquisition.rows !== term.rows || acquisition.cols !== term.cols) return;
+    const erase = acquisition.preWorkErase;
+    const replay = erase ? erase.replay : acquisition.replayPrefix;
+    if (!replay || replay.used || (erase && !verifiedAgyRedraw(erase, term)) ||
+        !matchesAgyReplay(replay, erase?.baseY ?? acquisition.row, physical)) return;
+    if (verifyAgyAcquisitionErase(acquisition, term) && hasAgyAcquisitionMarker(acquisition, physical)) {
+      adoptAgyAcquisitionReplay(acquisition, replay);
+    }
+  }
+
+  function submittedAgyPrefix(
+    screen: LiveScreenSnapshot, baseEntries: readonly StructuralMenuRow[], term: XtermTerminalLike,
+    reads: ReturnType<typeof readAgyRows>, physical: ReturnType<typeof createAgyRowReader>, cutoff: number, acknowledgedEditHead: number,
+  ): { start: number; end: number } | null {
+    const { turn: previous, acquisition: acquiring } = activeAgy;
+    const baseY = screen.baseY ?? 0;
+    if (cutoff <= baseY) return null;
+    let scan: AgyProofScan;
+    let repaintAt: number | null = null;
+    if (previous?.authored) {
+      const redraw = previous.redraw && verifiedAgyRedraw(previous.redraw, term) ? previous.redraw : null;
+      const replay = previous.redraw?.replay;
+      if (replay?.used && (!redraw || !matchesAgyReplay(replay, redraw.baseY, physical))) return null;
+      if (previous.start <= baseY && !redraw) return null;
+      const head = readMarkedAgyPrompt(previous, reads.readEntry);
+      const reprint = verifiedAgyReprint(previous, redraw, head !== null, reads.readEntry);
+      if (previous.start <= baseY && previous.awaitingFullRedraw && !reprint) return null;
+      const watermark = previous.watermark;
+      if (head && watermark && !watermark.isDisposed && watermark.line === previous.start &&
+          (!previous.awaitingFullRedraw || redraw) && (!previous.tool || (previous.tool.marker && !previous.tool.marker.isDisposed)) &&
+          reads.readAuthoredEnd(head.end, previous.authored) === previous.start - 1) {
+        repaintAt = reprint?.baseY ?? null;
+        scan = reprint ? { ...previous.scanned } : newAgyScan(previous.start, previous.prompt, true, previous.authored);
+      } else if (redraw && !previous.awaitingFullRedraw && !head) {
+        scan = redraw.floor ? { ...redraw.floor.scanned } : newAgyScan(redraw.baseY, null, true, previous.authored);
+        if (redraw.floor && (redraw.floor.marker.isDisposed || redraw.floor.marker.line !== redraw.baseY || !replay?.used)) return null;
+      } else return null;
+    } else if (acquiring?.authored && !acquiring.launchHash && acquiring.cols === term.cols && acquiring.rows === term.rows) {
+      const erase = acquiring.preWorkErase;
+      if (erase ? !verifiedAgyRedraw(erase, term) : !hasAgyAcquisitionMarker(acquiring, physical)) return null;
+      const replay = erase ? erase.replay : acquiring.replayPrefix;
+      const floor = erase?.baseY ?? acquiring.row;
+      if (replay?.used && !matchesAgyReplay(replay, floor, physical)) return null;
+      scan = erase ? newAgyScan(floor, null, true, acquiring.authored) : { ...acquiring.scanned };
+    } else return null;
+
+    if (repaintAt === null && scan.prompt && scan.authoredEnd < baseY && scan.authoredCount === scan.authored?.tail.length) return null;
+    const expected = previous?.expected ?? acquiring?.observed?.expected;
+    const recoveredTools = previous ? new Set<string>() : undefined;
+    while (scan.nextRow < baseY || scan.pending) {
+      if (scan.nextRow >= cutoff) return null;
+      if (scan.nextRow === repaintAt && previous) {
+        const repaint = decodeRepeatedRepaint(scan, repaintAt, previous, recoveredTools);
+        if (!repaint) return null;
+        scan = repaint;
+      }
+      const row = physical(scan.nextRow);
+      if (!row || !crossAgyRow(scan, row, expected, recoveredTools)) return null;
+    }
+    for (const entry of baseEntries) {
+      const start = baseY + entry.startRawIdx;
+      const end = baseY + entry.endRawIdx;
+      if (start >= cutoff) break;
+      if (end < scan.nextRow) continue;
+      if (start < scan.nextRow || end >= cutoff || entry.startsWrapped || screen.wrappedLines?.[entry.startRawIdx]) return null;
+      if (start === repaintAt && previous) {
+        const repaint = decodeRepeatedRepaint(scan, repaintAt, previous, recoveredTools);
+        if (!repaint) return null;
+        scan = repaint;
+      }
+      if (foldAgyProof(scan, entry.text, start, end, expected, recoveredTools) === null) return null;
+    }
+    if (repaintAt !== null && (scan.prompt?.absRow !== repaintAt || scan.cancelled || scan.fence ||
+        scan.prefix.count < (expected?.count ?? 0))) return null;
+    if (!ownsAgyPrompt(scan, activeAgy, reads, baseY, null, cutoff, acknowledgedEditHead)) return null;
+    const prompt = scan.prompt!;
+    const head = reads.readEntry(prompt.absRow);
+    return head && head.end === prompt.endRow && hashAgyAnchor(head.text) === prompt.hash &&
+      reads.readAuthoredEnd(head.end, scan.authored) === scan.authoredEnd
+      ? { start: prompt.absRow, end: scan.authoredEnd } : null;
+  }
+
+  function readAgyBoundary(
+    observed: AgyTurnRows,
+    prepared: PreparedLiveScreenAnalysis,
+    term: XtermTerminalLike,
+    owner: AgyOwnership,
+    physical: ReturnType<typeof createAgyRowReader>,
+    beforeErase = false,
+    observeBefore?: number,
+  ): {
+    boundary: AgyTurnBoundary | null;
+    outgoing?: AgyOutgoing;
+    workingBeforeEcho?: { preceding: AgyPreceding | null };
+    commit: (working: boolean) => boolean;
+  } | null {
+    const { screen } = prepared;
+    const previous = owner.turn;
+    const acquiring = owner.acquisition;
+    if (!previous && !acquiring) return null;
+    const observeOnly = observeBefore !== undefined;
+    if (screen.bufferType !== "normal" || term.buffer.active.type !== "normal" ||
+        screen.cols !== term.cols || screen.rows !== term.rows || screen.baseY !== term.buffer.active.baseY) {
+      if (hasUsedAgyReplay(owner)) clearAgyTurn(owner);
+      return null;
+    }
+    const { entries } = observed;
+    let { aboveEndIdx } = observed;
+    const baseY = screen.baseY;
+    const frameTop = observed.frameTop === null ? null : baseY + observed.frameTop;
+    let verifiedOriginalPreceding: AgyPreceding | null = null;
+    if (!observeOnly) {
+      if (previous && !previous.redraw && previous.preceding) {
+        verifiedOriginalPreceding = verifiedAgyPreceding(previous.preceding, baseY, previous.prompt.absRow, physical);
+        previous.preceding = verifiedOriginalPreceding;
+      } else if (acquiring && !acquiring.afterErase && !acquiring.preWorkErase && acquiring.preceding) {
+        // Check the optional history before a changed adjacent witness can stop this sample.
+        verifiedOriginalPreceding = verifiedAgyPreceding(acquiring.preceding, baseY, acquiring.row, physical);
+        acquiring.preceding = verifiedOriginalPreceding;
+      }
+    }
+    const reads = readAgyRows(screen, entries, physical, frameTop);
+    const { readEntry, readAuthoredEnd } = reads;
+    const mark = <T extends AgyTurnRow>(row: T) => ({
+      ...row, marker: registerNormalBufferMarker(term, row.absRow),
+    });
+
+    let scanned: AgyProofScan;
+    let reused = false;
+    let reprint: AgyRedraw | null = null;
+    if (previous) {
+      const entry = readMarkedAgyPrompt(previous, readEntry);
+      const markedFloor = entry ? previous.prompt.absRow : null;
+      const redraw = previous.redraw && verifiedAgyRedraw(previous.redraw, term) ? previous.redraw : null;
+      if (previous.redraw?.replay?.used && (!redraw || !matchesAgyReplay(previous.redraw.replay, redraw.baseY, physical))) {
+        clearAgyTurn(owner);
+        return null;
+      }
+      reprint = verifiedAgyReprint(previous, redraw, markedFloor !== null, readEntry);
+      if (markedFloor !== null && entry && (!previous.awaitingFullRedraw || redraw) &&
+          readAuthoredEnd(entry.end, previous.authored) === previous.start - 1 &&
+          previous.watermark && !previous.watermark.isDisposed && previous.watermark.line === previous.start &&
+          (!previous.tool || (previous.tool.marker && !previous.tool.marker.isDisposed))) {
+        scanned = previous.awaitingFullRedraw ? { ...previous.scanned } : previous.scanned;
+        reused = true;
+      } else {
+        const floor = markedFloor ?? (previous.awaitingFullRedraw ? null : redraw?.baseY ?? null);
+        if (floor === null) return null;
+        if (redraw && markedFloor === null && redraw.replay && !redraw.replay.used) {
+          if (observeOnly) return null;
+          if (matchesAgyReplay(redraw.replay, floor, physical)) {
+            if (!adoptAgyRedrawReplay(redraw, term, previous.authored)) {
+              clearAgyTurn(owner);
+              return null;
+            }
+          } else redraw.replay = undefined;
+        }
+        scanned = redraw?.floor?.scanned ?? newAgyScan(floor, null, true, previous.authored);
+      }
+    } else {
+      if (observeOnly && acquiring?.preWorkErase) return null;
+      if (!acquiring || acquiring.cols !== term.cols || acquiring.rows !== term.rows ||
+          !verifyAgyAcquisitionErase(acquiring, term)) {
+        if (acquiring?.replayPrefix?.used) clearAgyTurn(owner);
+        return null;
+      }
+      const replay = acquiring.replayPrefix;
+      if (!hasAgyAcquisitionMarker(acquiring, physical)) {
+        if (replay?.used) clearAgyTurn(owner);
+        return null;
+      }
+      if (replay) {
+        if (observeOnly && !replay.used) return null;
+        const matches = matchesAgyReplay(replay, acquiring.row, physical);
+        if (!matches && replay.used) {
+          clearAgyTurn(owner);
+          return null;
+        }
+        if (!replay.used) {
+          if (matches) adoptAgyAcquisitionReplay(acquiring, replay);
+          else acquiring.replayPrefix = undefined;
+        }
+      }
+      scanned = acquiring.scanned;
+    }
+
+    if (observeOnly) scanned = { ...scanned };
+
+    // A partial provider render can look like an editor to the screen-only parser.
+    // Only reconsider it at the independently owned echo floor, outside a known draft
+    // or a clipped Ready frame. This supplies facts, not an unframed erase boundary.
+    const editable = prepared.analysis.editableSpan;
+    let inferredEditor = false;
+    if (frameTop === null && !observed.readyFooter && editable?.startIdx === aboveEndIdx &&
+        !prepared.analysis.matchedAcknowledgedDraft) {
+      const head = entries[aboveEndIdx];
+      const ownedEcho = scanned.prompt?.absRow ?? scanned.nextRow;
+      if (head && !head.startsWrapped && baseY + head.startRawIdx === ownedEcho) {
+        inferredEditor = true;
+        aboveEndIdx = entries.length;
+      }
+    }
+
+    const repaintAt = reprint?.baseY ?? null;
+    const expected = previous?.expected ?? acquiring?.observed?.expected;
+    const recoveredTools = previous && (!reused || repaintAt !== null) ? new Set<string>() : undefined;
+    function rememberObserved(scan: AgyProofScan) {
+      if ((scan.cancelled || scan.prefix.count > (expected?.count ?? 0)) && ownsAgyPrompt(scan, owner, reads, baseY, frameTop, observeBefore)) {
+        rememberAgyFacts(owner, scan);
+      }
+      return null;
+    }
+    while (scanned.nextRow < baseY && (observeBefore === undefined || scanned.nextRow < observeBefore)) {
+      if (scanned.nextRow === repaintAt && previous) {
+        const repaint = decodeRepeatedRepaint(scanned, repaintAt, previous, recoveredTools);
+        if (!repaint) return rememberObserved(scanned);
+        scanned = repaint;
+      }
+      const row = physical(scanned.nextRow);
+      if (!row || !crossAgyRow(scanned, row, expected, recoveredTools)) {
+        rememberObserved(scanned);
+        if (!observeOnly) invalidateAgyOwnership(owner);
+        return null;
+      }
+    }
+    if (observeBefore !== undefined && (scanned.nextRow < baseY || scanned.nextRow > observeBefore)) {
+      return rememberObserved(scanned);
+    }
+    let visible = { ...scanned };
+    const end = Math.min(baseY + (entries[aboveEndIdx - 1]?.endRawIdx ?? -1), (observeBefore ?? Infinity) - 1);
+    const excludedRows = new Set<number>();
+    const continuedStart = visible.pending?.start;
+    while (visible.pending && visible.nextRow <= end) {
+      const row = physical(visible.nextRow);
+      if (!row || !crossAgyRow(visible, row, expected, recoveredTools)) {
+        return rememberObserved(visible);
+      }
+    }
+    if (visible.pending && visible.nextRow === frameTop) {
+      const rule = physical(visible.nextRow);
+      if (rule?.wrapped &&
+          foldAgyProof(visible, visible.pending.text.trimEnd(), visible.pending.start, visible.nextRow - 1, expected, recoveredTools)) {
+        visible.pending = null;
+      }
+    }
+    if (visible.pending) return rememberObserved(visible);
+    for (let i = 0; i < aboveEndIdx; i += 1) {
+      const entry = entries[i]!;
+      const at = baseY + entry.startRawIdx;
+      const last = baseY + entry.endRawIdx;
+      if (last > end) return rememberObserved(visible);
+      if (last < visible.nextRow) {
+        if (entry.startsWrapped || (continuedStart !== undefined && at > continuedStart)) excludedRows.add(at);
+        continue;
+      }
+      if (at < visible.nextRow || entry.startsWrapped || screen.wrappedLines?.[entry.startRawIdx]) return rememberObserved(visible);
+      if (at === repaintAt && previous) {
+        const repaint = decodeRepeatedRepaint(visible, repaintAt, previous, recoveredTools);
+        if (!repaint) return rememberObserved(visible);
+        visible = repaint;
+      }
+      const eligibility = foldAgyProof(visible, entry.text, at, last, expected, recoveredTools);
+      if (eligibility === null) return rememberObserved(visible);
+      if (eligibility === "excluded") excludedRows.add(at);
+    }
+    const prompt = visible.prompt;
+    if (!prompt) {
+      // Some redraws show real Working after repeating the entire previous transcript, before
+      // the new echo arrives. Keep the unbound origin only if this accounts for every row.
+      const last = entries[aboveEndIdx - 1];
+      const preceding = acquiring ? currentAgyPreceding(acquiring) : null;
+      const afterPrefix = baseY + (preceding?.length ?? 0);
+      const preEchoFrame = !observeOnly && beforeErase && acquiring && !acquiring.launchHash && !observed.readyFooter &&
+        acquiring.row === (acquiring.afterErase ? baseY : afterPrefix) &&
+        !visible.fence && !visible.pending && !visible.cancelled && last && !last.startsWrapped &&
+        baseY + last.startRawIdx === afterPrefix && last.startRawIdx === last.endRawIdx && frameTop === afterPrefix + 1 &&
+        !excludedRows.has(afterPrefix) && isSubstantiveAgyStatusRow(last.text) &&
+        (!preceding || verifiedAgyPreceding(preceding, baseY, afterPrefix, physical));
+      return acquiring ? {
+        boundary: null,
+        workingBeforeEcho: preEchoFrame ? { preceding } : undefined,
+        commit(working) {
+          acquiring.sawWorking ||= working && !observeOnly;
+          return false;
+        },
+      } : null;
+    }
+    if (!ownsAgyPrompt(visible, owner, reads, baseY, frameTop, observeBefore)) return null;
+    rememberAgyFacts(owner, visible);
+    if (inferredEditor) return null;
+    if (expected && visible.prefix.count < expected.count) return null;
+    const tool = visible.latest;
+    const renderedTool = tool ? readEntry(tool.absRow) : null;
+    const command = renderedTool ? readAgyToolRow(renderedTool.text) : null;
+    if (tool && (!command || command.hash !== tool.hash)) return null;
+
+    const boundary = {
+      promptHash: prompt.promptHash, promptAbsRow: prompt.absRow, promptEndAbsRow: visible.authoredEnd,
+      toolEndAbsRow: renderedTool?.end ?? null,
+      hasRunningTool: visible.earlierToolRunning || command?.running === true,
+      canComplete: !visible.cancelled && !previous?.cancelled && !acquiring?.observed?.cancelled && visible.fence === null,
+      excludedRows,
+    };
+    // A provider can split the first Working render before it draws the composer geometry.
+    // The verified in-viewport echo followed immediately by one Working row accounts for
+    // the whole outgoing transcript here. Other unframed output cannot qualify the clear.
+    const last = entries[entries.length - 1];
+    const splitWorkingRow = beforeErase && frameTop === null && prompt.absRow >= baseY &&
+      visible.prefix.count === 0 && boundary.canComplete && last && !last.startsWrapped &&
+      last.startRawIdx === last.endRawIdx && baseY + last.startRawIdx === visible.authoredEnd + 1 &&
+      !excludedRows.has(baseY + last.startRawIdx) && isSubstantiveAgyStatusRow(last.text);
+    const verifiedOutgoing = beforeErase && (frameTop !== null || (!observeOnly && splitWorkingRow)) &&
+      (observeBefore === undefined || (frameTop !== null && frameTop <= observeBefore));
+    const replay = previous?.redraw?.replay;
+    const candidatePreceding = previous
+      ? previous.redraw ? (replay?.used ? replay.preceding : null) : previous.preceding
+      : acquiring ? currentAgyPreceding(acquiring) : null;
+    const preceding = candidatePreceding && candidatePreceding === verifiedOriginalPreceding
+      ? (baseY + candidatePreceding.length <= prompt.absRow ? candidatePreceding : null)
+      : verifiedAgyPreceding(candidatePreceding, baseY, prompt.absRow, physical);
+    return {
+      boundary,
+      outgoing: verifiedOutgoing ? {
+        retired: scanned, prefix: visible.prefix, reprint,
+        preceding,
+      } : undefined,
+      commit(working) {
+        if (observeOnly) return false;
+        // A complete, witnessed repaint replaces tool status while keeping the original turn.
+        if (reprint && previous) {
+          return !working && boundary.canComplete && !boundary.hasRunningTool;
+        }
+        // A Ready-only repaint cannot acquire first identity. After loss, the pre-submit
+        // witness or empty origin must be corroborated anew by substantive Working.
+        if (!previous && !working &&
+            (!acquiring?.sawWorking || acquiring.launchHash || (acquiring.afterErase && acquiring.witness === null))) return false;
+        if (previous?.awaitingFullRedraw) return false;
+        if (reused && previous) {
+          if (tool && previous.tool?.marker?.line !== tool.absRow) {
+            disposeMarker(previous.tool?.marker ?? null);
+            previous.tool = mark(tool);
+          }
+          return true;
+        }
+
+        const start = visible.authoredEnd + 1;
+        const watermark = registerNormalBufferMarker(term, start);
+        const promptMarker = mark(prompt);
+        if (!watermark || !promptMarker.marker) {
+          disposeMarker(watermark);
+          disposeMarker(promptMarker.marker);
+          return false;
+        }
+        // Never re-process the prompt when it was acquired from a clipped first burst.
+        const retired = scanned.nextRow >= start ? scanned : newAgyScan(start, prompt, false, visible.authored);
+        const scope = owner.scope;
+        clearAgyTurn(owner);
+        owner.scope = scope;
+        owner.turn = {
+          prompt: promptMarker, tool: tool ? mark(tool) : null, watermark, start, scanned: retired,
+          expected: visible.prefix, cancelled: Boolean(previous?.cancelled || acquiring?.observed?.cancelled || visible.cancelled),
+          redraw: null, awaitingFullRedraw: false,
+          authored: visible.authored,
+          preceding,
+        };
+        mountAgyScroll(term);
+        return true;
+      },
+    };
+  }
+
   function detachTerminal() {
+    invalidateAgyMarkers();
+    clearAgyTurn();
+    for (const disposable of agyInvalidations) disposable.dispose();
+    agyInvalidations = [];
     if (resizeDisposable) {
       try {
         resizeDisposable.dispose();
@@ -1115,6 +2633,9 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     rawRows: number,
   ): void {
     if (term !== attachedTerminal) return;
+    breakChooserDisplay();
+    retireAgyDraftReceipt();
+    if (acknowledgedDraft) acknowledgedDraft.matchedSingle = undefined;
     const newCols = Number.isFinite(rawCols) ? Math.max(0, Math.floor(rawCols)) : 0;
     const newRows = Number.isFinite(rawRows) ? Math.max(0, Math.floor(rawRows)) : 0;
     const colsShrunk = lastKnownTerminalCols > 0 && newCols > 0 && newCols < lastKnownTerminalCols;
@@ -1133,6 +2654,36 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       scrollbackCap < 0 ||
       normalBuffer.length >= newRows + scrollbackCap ||
       normalBuffer.baseY >= scrollbackCap;
+
+    if (!normalAtCapacity && activeBuffer.type === "normal" && (activeAgy.turn || stagedAgy?.ownership.turn)) {
+      const screen = captureXtermLiveBottomScreen(term);
+      const entries = prepareLiveScreenAnalysis(screen).logicalEntries;
+      agyScroll?.dispose();
+      agyScroll = undefined;
+      clearAgyReady();
+      for (const owner of [activeAgy, stagedAgy?.ownership]) {
+        if (!owner) continue;
+        const prompt = owner.turn?.prompt;
+        const marker = prompt?.marker;
+        const entry = marker && !marker.isDisposed && entries.find((line) =>
+          !line.startsWrapped && line.startRawIdx === marker.line - activeBuffer.baseY,
+        );
+        if (prompt && marker && entry && hashAgyAnchor(entry.text) === prompt.hash) {
+          // Reflow may move a live marker. Only retain a complete echo positively re-read
+          // at its new position. The old decoder and tool markers cannot survive reflow.
+          prompt.marker = null;
+          invalidateAgyOwnership(owner);
+          prompt.marker = marker;
+          prompt.absRow = marker.line;
+          prompt.endRow = activeBuffer.baseY + entry.endRawIdx;
+        } else {
+          invalidateAgyOwnership(owner);
+        }
+      }
+      if (stagedAgy && !stagedAgy.ownership.turn?.prompt.marker) cancelAgySubmission();
+    } else {
+      invalidateAgyMarkers();
+    }
 
     refreshAnchorOnResize(turnBaselineAnchor, term, newCols, newRows, colsShrunk, normalAtCapacity);
     refreshAnchorOnResize(lastIdleAnchor, term, newCols, newRows, colsShrunk, normalAtCapacity);
@@ -1173,6 +2724,21 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         handleTerminalResize(incoming, cols, rows);
       });
     }
+    const bufferChange = incoming.buffer.onBufferChange?.(() => invalidateAgyMarkers());
+    if (bufferChange) agyInvalidations.push(bufferChange);
+    if (incoming.parser) {
+      agyInvalidations.push(
+        incoming.parser.registerCsiHandler({ final: "J" }, ([mode]) => {
+          if (mode === 2) observeAgyErase(incoming);
+          if (mode === 3) invalidateAgyMarkers();
+          return false;
+        }),
+        incoming.parser.registerEscHandler({ final: "c" }, () => {
+          invalidateAgyMarkers();
+          return false;
+        }),
+      );
+    }
   }
 
   function setIdleAnchor(
@@ -1196,6 +2762,196 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function clearAcknowledgedDraft(): void {
     acknowledgedDraft = null;
+    retireAgyDraftReceipt();
+  }
+
+  function acknowledgedDraftScreenHint(draft: AcknowledgedDraftRef | null): readonly string[] | undefined {
+    return draft && draft.agentId === agentId && !draft.screenMatchLost && !draft.unretained &&
+      (draft.lines.length > 1 || draft.lines[0]) ? draft.lines : undefined;
+  }
+
+  function sameAgyScope(left: AgyPreparationScope | undefined, right: AgyPreparationScope): boolean {
+    return Boolean(left && left.sessionId === right.sessionId && left.generation === right.generation &&
+      left.roleIncarnation === right.roleIncarnation);
+  }
+
+  function retireAgyDraftReceipt(): void {
+    agyDraftReceipt = null;
+    agyDraftRevision += 1;
+  }
+
+  function currentAgyDraftReceipt(scope: AgyPreparationScope, draft: AcknowledgedDraftRef | null): AgyDraftReceipt | null {
+    const receipt = agyDraftReceipt;
+    const term = attachedTerminal;
+    return receipt && receipt.draft === draft && draft.exactCaret && !draft.uncertainEdit && !draft.unretained &&
+      !draft.screenMatchLost && sameAgyScope(receipt.scope, scope) && term === receipt.terminal &&
+      term.buffer.active.type === "normal" && term.rows === receipt.rows && term.cols === receipt.cols ? receipt : null;
+  }
+
+  function prepareAgyDraftInput(
+    target: CliAgentId | null, scope: AgyPreparationScope,
+    field?: { screen: LiveScreenSnapshot; completeEmpty: boolean; body?: { text: string; caretOffset: number }; continueUnseen?: boolean },
+  ): AgyDraftInputProof | undefined {
+    if (!isAgyAgent(target) || target !== agentId || !scope.sessionId) return;
+    const draft = currentAcknowledgedDraft(scope.sessionId, scope.generation);
+    const existing = currentAgyDraftReceipt(scope, draft);
+    let receipt = existing;
+    if (field) {
+      const { screen, body } = field;
+      const term = getLiveScreenTerminal(screen);
+      if (!term || screen.bufferType !== "normal" || term.buffer.active.type !== "normal" ||
+          term.rows !== screen.rows || term.cols !== screen.cols || term.buffer.active.baseY !== screen.baseY ||
+          term.buffer.active.cursorY !== screen.cursorY || term.buffer.active.cursorX !== screen.cursorX) return;
+      const fresh = field.completeEmpty && (!draft || (isExactEmptyDraft(draft) && !draft.unretained && !draft.screenMatchLost));
+      const matches = existing && existing.terminal === term && body && draft &&
+        draft.lines.join("\n") === body.text && body.caretOffset === draft.cursorCol +
+          draft.lines.slice(0, draft.cursorLine).reduce((offset, line) => offset + line.length + 1, 0);
+      const unseen = field.continueUnseen && field.completeEmpty && body?.text === "" && body.caretOffset === 0 &&
+        draft && !draft.hasMatchedScreen && !draft.matchedSingle && existing?.terminal === term && !existing.seenRendered;
+      if (!fresh && !matches && !unseen) {
+        retireAgyDraftReceipt();
+        return;
+      }
+      syncAttachedTerminal(term);
+      if (matches) {
+        existing.seenRendered = true;
+        if (draft.lines.length === 1) draft.matchedSingle = true;
+      }
+      receipt = matches || unseen ? existing : { terminal: term, rows: screen.rows, cols: screen.cols, scope: { ...scope }, seenRendered: false };
+    }
+    if (!receipt) return;
+    const { terminal, rows, cols } = receipt;
+    const revision = agyDraftRevision;
+    let pending = true;
+    return () => {
+      if (!pending) return null;
+      pending = false;
+      return revision === agyDraftRevision && agentId === target && acknowledgedDraft === draft && attachedTerminal === terminal &&
+        terminal.buffer.active.type === "normal" && terminal.rows === rows && terminal.cols === cols ? receipt : null;
+    };
+  }
+
+  function canObserveAgyDraft(
+    draft: AcknowledgedDraftRef | null, matchedAcknowledgedDraft: boolean | undefined,
+  ): draft is AcknowledgedDraftRef {
+    return draft !== null && Boolean(
+      agyDraftReceipt || draft.matchedSingle || (!draft.uncertainEdit && draft.hasMatchedScreen) || matchedAcknowledgedDraft,
+    );
+  }
+
+  function observeAgyDraftReceipt(
+    prepared: PreparedLiveScreenAnalysis, rows: AgyTurnRows | null, status: AgentSemanticStatus | undefined,
+  ): void {
+    const receipt = agyDraftReceipt;
+    const draft = acknowledgedDraft;
+    const term = attachedTerminal;
+    const { screen } = prepared;
+    const { editableSpan, menu, hasAmbiguousClippedMenu, matchedAcknowledgedDraft } = prepared.analysis;
+    if (!canObserveAgyDraft(draft, matchedAcknowledgedDraft) ||
+        !term || getLiveScreenTerminal(screen) !== term ||
+        draft.agentId !== agentId || !isAgyAgent(agentId)) return;
+    const entry = editableSpan && prepared.logicalEntries[editableSpan.startIdx];
+    const buffer = term.buffer.active;
+    const stable = screen.bufferType === "normal" && buffer.type === "normal" &&
+      term.rows === screen.rows && term.cols === screen.cols && buffer.baseY === screen.baseY &&
+      buffer.cursorX === screen.cursorX && buffer.cursorY === screen.cursorY;
+    if (receipt && (receipt.draft !== draft || receipt.terminal !== term || !stable ||
+        term.rows !== receipt.rows || term.cols !== receipt.cols)) {
+      retireAgyDraftReceipt();
+      return;
+    }
+    if (!stable) return;
+
+    const ready = status === "idle" && rows?.readyTop != null;
+    const raw = getLiveScreenCursorEvidence(screen);
+    const lower = rows?.entries[rows.entries.length - 2];
+    const hardEditor = ready && !menu && !hasAmbiguousClippedMenu && lower && entry && !editableSpan.isMultiline &&
+      !entry.startsWrapped && entry.startRawIdx === entry.endRawIdx && entry.startRawIdx === screen.cursorY &&
+      entry === rows.entries[rows.entries.length - 3] && screen.lines[entry.startRawIdx] === entry.text;
+    const empty = hardEditor && /^[❯›>]$/.test(entry.text) && (raw?.emptyFieldThrough ?? -1) >= lower.startRawIdx;
+    const occupied = hardEditor && (raw?.unobscuredFieldThrough ?? -1) >= lower.startRawIdx && rows.readyInput;
+    const single = occupied && draft.lines.length === 1 && entry.text.replace(/^[❯›>] /, "") === draft.lines[0];
+    const tail = editableSpan && prepared.logicalEntries[editableSpan.endIdx];
+    const differentMultiline = draft.matchedSingle && ready && !menu && !hasAmbiguousClippedMenu && editableSpan?.isMultiline &&
+      entry && tail && lower &&
+      rows.entries[editableSpan.startIdx - 1]?.startRawIdx === rows.readyTop &&
+      tail === rows.entries[rows.entries.length - 3] && entry.endRawIdx < tail.startRawIdx &&
+      screen.cursorY >= entry.startRawIdx && screen.cursorY <= tail.endRawIdx &&
+      (raw?.hardFieldStart ?? Infinity) <= entry.startRawIdx && (raw?.hardFieldEnd ?? -1) >= lower.startRawIdx;
+    if (matchedAcknowledgedDraft) draft.hasMatchedScreen = true;
+    if (single || (matchedAcknowledgedDraft && (ready || status === "working"))) {
+      if (receipt) receipt.seenRendered = true;
+      if (single) draft.matchedSingle = true;
+      return;
+    }
+    if (empty && receipt && !receipt.seenRendered && !draft.hasMatchedScreen && !draft.matchedSingle) return;
+    if (!matchedAcknowledgedDraft && (draft.matchedSingle && (empty || occupied || differentMultiline) ||
+        (!draft.uncertainEdit && draft.hasMatchedScreen) ||
+        status === "working" || status === "needs_approval" || status === "needs_input" || status === "blocked")) {
+      draft.matchedSingle = undefined;
+      draft.hasMatchedScreen = false;
+      draft.screenMatchLost = true;
+    }
+    if (receipt) retireAgyDraftReceipt();
+  }
+
+  function prepareAgyScreen(
+    screen: LiveScreenSnapshot, target: CliAgentId | null,
+    { draft, scope, term, physical, observe, view = screen }: {
+      draft: AcknowledgedDraftRef | null;
+      scope?: AgyPreparationScope;
+      term?: XtermTerminalLike;
+      physical?: ReturnType<typeof createAgyRowReader>;
+      observe?: boolean;
+      view?: LiveScreenSnapshot;
+    },
+  ): PreparedLiveScreenAnalysis {
+    const lines = target === agentId ? acknowledgedDraftScreenHint(draft) : undefined;
+    const trusted = lines && draft && !draft.uncertainEdit && isAgyAgent(target) && scope &&
+      draft.sessionId === scope.sessionId && draft.generation === scope.generation && sameAgyScope(activeAgy.scope, scope) &&
+      term && physical && term === attachedTerminal && getLiveScreenTerminal(screen) === term &&
+      screen.bufferType === "normal" && term.buffer.active.type === "normal" && screen.baseY === term.buffer.active.baseY &&
+      screen.cols === term.cols && screen.rows === term.rows;
+    return prepareLiveScreenAnalysis(view, {
+      acknowledgedDraftLines: lines,
+      agyDraft: isAgyAgent(target),
+      submittedHeading: trusted && term && physical ? (entries): SubmittedHeadingTest => {
+        const reads = readAgyRows(view, entries, physical);
+        // Only the normal committed observer may adopt a dependency before exposing this analysis.
+        if (observe && !stagedAgy) observeAgyReplayBeforePreparation(term, reads, physical);
+        const baseY = view.baseY ?? 0;
+        const ownerLimit = stagedAgy ? agyProspectiveFloor(stagedAgy.ownership) : Infinity;
+        let cutoff: number | null = null;
+        let prefix: ReturnType<typeof submittedAgyPrefix> = null;
+        return (rows, headerIdx, firstSelectableIdx, acknowledgedHeadIdx) => {
+          const acknowledgedEditHead = baseY + rows[acknowledgedHeadIdx]!.startRawIdx;
+          const endBefore = Math.min(ownerLimit, acknowledgedEditHead);
+          if (cutoff === null) {
+            cutoff = endBefore;
+            prefix = submittedAgyPrefix(view, entries, term, reads, physical, cutoff, acknowledgedEditHead);
+          }
+          const heading = rows[headerIdx]!;
+          return Boolean(cutoff === endBefore && prefix && baseY + heading.startRawIdx >= prefix.start &&
+            baseY + heading.endRawIdx <= prefix.end && prefix.end < baseY + rows[firstSelectableIdx]!.startRawIdx);
+        };
+      } : undefined,
+    });
+  }
+
+  function prepareAcknowledgedScreen(screen: LiveScreenSnapshot, target: CliAgentId | null, scope: AgyPreparationScope): PreparedLiveScreenAnalysis {
+    const term = getLiveScreenTerminal(screen) ?? undefined;
+    const draft = target === agentId ? currentAcknowledgedDraft(scope.sessionId, scope.generation) : null;
+    const physical = term && isAgyAgent(target) ? createAgyRowReader(screen, term) : undefined;
+    const prepared = prepareAgyScreen(screen, target, { draft, scope, term, physical });
+    if (term && physical) {
+      const current = {
+        prepared, target, scope: { ...scope }, terminal: term, physical, draft,
+        owner: activeAgy.turn ?? activeAgy.acquisition, pending: stagedAgy,
+      };
+      paneAgyPreparation = current;
+      queueMicrotask(() => { if (paneAgyPreparation === current) paneAgyPreparation = null; });
+    }
+    return prepared;
   }
 
   function currentAcknowledgedDraft(sessionId: string | null, generation: number): AcknowledgedDraftRef | null {
@@ -1300,13 +3056,18 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     cursorOffset: number,
     ctx: { sessionId: string | null; generation: number; trustPadding?: boolean },
   ): void {
+    checkChooserDraftScope(ctx);
+    retireAgyDraftReceipt();
     acknowledgedDraft = createAcknowledgedDraft(text, cursorOffset, ctx);
   }
 
   function onAcknowledgedDraftInput(
     data: string,
-    ctx: { sessionId: string | null; generation: number; allowUnpositionedDeletionProof?: boolean },
+    ctx: { sessionId: string | null; generation: number; allowUnpositionedDeletionProof?: boolean; agyProof?: AgyDraftInputProof },
   ): void {
+    checkChooserDraftScope(ctx);
+    const receipt = ctx.agyProof?.();
+    retireAgyDraftReceipt();
     if (!agentId || !data) {
       acknowledgedDraft = null;
       return;
@@ -1338,9 +3099,15 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       hasMatchedScreen: false,
       screenMatchLost: isExactEmptyDraft(updated) ? undefined : updated.screenMatchLost,
     };
+    if (receipt && receipt.scope.sessionId === ctx.sessionId && receipt.scope.generation === ctx.generation &&
+        isRetainedExactAgyEdit(updated)) agyDraftReceipt = { ...receipt, draft: acknowledgedDraft };
   }
 
   function clearTurnTracking() {
+    chooserDisplay = null;
+    clearAgyTurn();
+    clearAgyReady();
+    releaseAgyScrollIfUnused();
     clearAcknowledgedDraft();
     interruptedByUser = false;
     hasDeliberateAction = false;
@@ -1421,10 +3188,13 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function onAgentChanged(
     nextAgentId: CliAgentId | null,
-    opts?: { cleanExit?: boolean; hasInitialPromptArg?: boolean },
+    opts?: { cleanExit?: boolean; hasInitialPromptArg?: boolean; agySubmission?: AgySubmissionCommit },
   ): AgentTurnTransition {
     const prevAgent = agentId;
     if (prevAgent === nextAgentId) return unchanged();
+    if (stagedAgy && (prevAgent !== null || stagedAgy.originAgent !== null || stagedAgy.agent !== nextAgentId)) {
+      cancelAgySubmission();
+    }
 
     retireCurrentIncarnation();
     clearIdleAnchor();
@@ -1485,6 +3255,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       hasDeliberateAction = true;
       lastSubmitAt = now();
       sawWorkingDuringTurn = true;
+      sawRenderedWorkingSinceSubmit = adoptAgySubmission(opts.agySubmission, false, "launch");
       return applyState({
         status: "working",
         reason: "Running",
@@ -1511,7 +3282,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
    * screen-only Ready presentation frames while never reviving an incarnation that already had
    * meaningful submit/work/wait/completion/interrupt lifecycle activity or a different role.
    */
-  function acknowledgeInitialPromptLaunch(expectedAgentId: CliAgentId): AgentTurnTransition {
+  function acknowledgeInitialPromptLaunch(expectedAgentId: CliAgentId, evidence?: AgySubmissionCommit): AgentTurnTransition {
     if (
       agentId !== expectedAgentId ||
       incarnationHadLifecycleActivity ||
@@ -1535,6 +3306,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     hasDeliberateAction = true;
     lastSubmitAt = now();
     sawWorkingDuringTurn = true;
+    sawRenderedWorkingSinceSubmit = adoptAgySubmission(evidence, true, "launch");
     if (status === "working" && turnActive) {
       return unchanged();
     }
@@ -1550,18 +3322,32 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   /** Retained for caller compatibility; raw parsed bytes alone never qualify as work-to-ready completion. */
   function onParsedOutput(): void {
-    // Intentionally does not mark completion evidence (R1-03).
+    // A parse can invalidate a pre-write field observation, but cannot prove completion.
+    if (isAgyAgent(agentId)) agyDraftRevision += 1;
   }
 
   /**
    * Record a slash command (e.g. `/help`, `/model`, `/compact`) without eagerly flipping to Working.
    * Local commands stay Idle; model-invoking commands promote when verified work evidence arrives.
    */
-  function onSlashCommand(): AgentTurnTransition {
+  function onSlashCommand(evidence?: AgySubmissionCommit): AgentTurnTransition {
+    breakChooserDisplay();
     clearAcknowledgedDraft();
     if (!agentId) return unchanged();
     incarnationHadLifecycleActivity = true;
     pendingSlashActionAt = now();
+    if (isAgyAgent(agentId)) {
+      clearAgyTurn();
+      if (adoptAgySubmission(evidence, true, "slash")) {
+        promotePendingSlashIfRecent(now());
+        sawWorkingDuringTurn = true;
+        sawRenderedWorkingSinceSubmit = true;
+        return applyState({
+          status: "working", reason: "Running", confirmedCompletion: false, turnActive: true,
+          waitFingerprint: null, source: "lifecycle",
+        });
+      }
+    }
     return unchanged();
   }
 
@@ -1578,7 +3364,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function startDeliberateWork(
     nextSource: AgentTurnSource,
-    opts?: { isWaitResponse?: boolean; nextTurnKey?: string | null },
+    opts?: { isWaitResponse?: boolean; nextTurnKey?: string | null; agySubmission?: AgySubmissionCommit },
   ): AgentTurnTransition {
     const t = now();
     const isWaitResponse = Boolean(opts?.isWaitResponse);
@@ -1587,23 +3373,18 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       (status === "needs_approval" || status === "needs_input") &&
       !waitingForSetupConsent;
 
-    if (
-      (isWaitResponse ||
-        status === "needs_approval" ||
-        status === "needs_input" ||
-        status === "blocked") &&
-      waitFingerprint
-    ) {
-      suppressedWaitFingerprint = waitFingerprint;
-      suppressedWaitUntil = t + POST_WAIT_RESPONSE_SUPPRESS_MS;
-    }
+    const wasWaiting = isWaitResponse || status === "needs_approval" || status === "needs_input" || status === "blocked";
+    updateWaitSuppression(t, wasWaiting ? waitFingerprint : null, isWaitResponse, nextSource);
 
+    let observedWork = false;
     if (!wasMidTurnWait) {
+      clearAgyTurn();
+      observedWork = adoptAgySubmission(opts?.agySubmission);
       retireCurrentTurnKey();
       clearTurnBaselineAnchor();
       turnBaselineAnchor = lastIdleAnchor;
       lastIdleAnchor = null;
-      sawWorkingDuringTurn = false;
+      sawWorkingDuringTurn = observedWork;
       sawMidTurnWait = false;
       prepPendingPostPrepWork = false;
       sawWorkingAfterProviderBind = false;
@@ -1627,7 +3408,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     pendingSlashActionAt = 0;
     readyAfterWorkWhileBound = false;
     lastSubmitAt = t;
-    sawRenderedWorkingSinceSubmit = false;
+    sawRenderedWorkingSinceSubmit = observedWork;
     lastProviderWaitAt = 0;
     pendingStopObserved = false;
     pendingStopCorrelated = false;
@@ -1645,17 +3426,13 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function onRealSubmit(
     _kind: RealSubmitKind,
-    opts?: { isWaitResponse?: boolean },
+    opts?: { isWaitResponse?: boolean; agySubmission?: AgySubmissionCommit },
   ): AgentTurnTransition {
     clearAcknowledgedDraft();
     if (!agentId) return unchanged();
     incarnationHadLifecycleActivity = true;
     if (opts?.isWaitResponse && waitingForSetupConsent) {
-      const t = now();
-      if (waitFingerprint) {
-        suppressedWaitFingerprint = waitFingerprint;
-        suppressedWaitUntil = t + POST_WAIT_RESPONSE_SUPPRESS_MS;
-      }
+      updateWaitSuppression(now(), waitFingerprint, true);
       waitingForSetupConsent = false;
       interruptedByUser = false;
       hasDeliberateAction = false;
@@ -1677,13 +3454,17 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       });
     }
     waitingForSetupConsent = false;
-    return startDeliberateWork("lifecycle", { isWaitResponse: Boolean(opts?.isWaitResponse) });
+    return startDeliberateWork("lifecycle", { isWaitResponse: Boolean(opts?.isWaitResponse), agySubmission: opts?.agySubmission });
   }
 
   function onInterrupt(): AgentTurnTransition {
     clearAcknowledgedDraft();
     if (!agentId) return unchanged();
     interruptedByUser = true;
+    clearAgyTurn();
+    clearAgyReady();
+    cancelAgySubmission();
+    releaseAgyScrollIfUnused();
     incarnationHadLifecycleActivity = true;
     pendingSlashActionAt = 0;
     pendingStopObserved = false;
@@ -1705,11 +3486,84 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       turnBaselineAnchor = null;
     }
     retireCurrentTurnKey();
-    if (waitFingerprint) {
-      suppressedWaitFingerprint = waitFingerprint;
-      suppressedWaitUntil = now() + POST_WAIT_RESPONSE_SUPPRESS_MS;
-    }
+    updateWaitSuppression(now(), waitFingerprint, true);
     return unchanged();
+  }
+
+  function breakChooserDisplay(): void {
+    if (chooserDisplay !== null) chooserDisplay = "broken";
+  }
+
+  function checkChooserDraftScope(scope: Pick<AgyPreparationScope, "sessionId" | "generation">): void {
+    if (chooserDisplay && chooserDisplay !== "broken" && (chooserDisplay.scope.sessionId !== scope.sessionId ||
+        chooserDisplay.scope.generation !== scope.generation)) breakChooserDisplay();
+  }
+
+  function updateWaitSuppression(
+    t: number, fingerprint: string | null, sameResponse: boolean, nextSource: AgentTurnSource = "lifecycle",
+  ): void {
+    if (nextSource !== "lifecycle") chooserDisplay = null;
+    if (chooserDisplay === "broken") return;
+    if (chooserDisplay?.phase === "response") {
+      const responseState = (source === "screen" && status === "needs_input") ||
+        (source === "lifecycle" && (status === "working" || status === "unknown"));
+      if (!sameResponse || !responseState || chooserDisplay.occurrence !== occurrenceId || t >= suppressedWaitUntil) {
+        breakChooserDisplay();
+      }
+      // Repeated input does not start another window for this display.
+      return;
+    }
+    if (!fingerprint) {
+      chooserDisplay = null;
+      return;
+    }
+    suppressedWaitFingerprint = fingerprint;
+    suppressedWaitUntil = t + POST_WAIT_RESPONSE_SUPPRESS_MS;
+    if (chooserDisplay && status === "needs_input" && source === "screen" && chooserDisplay.occurrence === occurrenceId) {
+      chooserDisplay.phase = "response";
+    } else {
+      breakChooserDisplay();
+    }
+  }
+
+  function compareChooserDisplay(
+    prepared: PreparedLiveScreenAnalysis,
+    terminal: XtermTerminalLike,
+    retiringDraft: AcknowledgedDraftRef | null,
+    t: number,
+  ): "same" | "changed" | "stale" | undefined {
+    const { screen } = prepared;
+    const previous = chooserDisplay;
+    const scope = activeAgy.scope;
+    const buffer = terminal.buffer.active;
+    if (screen.bufferType !== "normal" || buffer.type !== "normal" || screen.baseY !== buffer.baseY ||
+        screen.rows !== terminal.rows || screen.cols !== terminal.cols) {
+      breakChooserDisplay();
+      return previous ? "changed" : undefined;
+    }
+
+    if (previous && previous !== "broken" && previous.terminal === terminal && previous.baseY === buffer.baseY &&
+        previous.rows === screen.rows && previous.cols === screen.cols && previous.occurrence === occurrenceId &&
+        (!scope || sameAgyScope(previous.scope, scope))) {
+      const current = readAgyMenuDisplay(prepared, previous);
+      if (current) {
+        const same = current.matchesPrevious === true;
+        if (previous.phase === "response" && same && t < suppressedWaitUntil) return "stale";
+        const changed = !same || previous.phase === "response";
+        chooserDisplay = { ...previous, ...current, phase: "active" };
+        return changed ? "changed" : "same";
+      }
+    }
+
+    chooserDisplay = null;
+    if (scope?.sessionId && retiringDraft?.sessionId === scope.sessionId && retiringDraft.generation === scope.generation) {
+      const current = readAgyMenuDisplay(prepared);
+      if (current) chooserDisplay = {
+        ...current, scope: { ...scope }, terminal, baseY: buffer.baseY, cols: screen.cols,
+        rows: screen.rows, phase: "active", occurrence: occurrenceId,
+      };
+    }
+    return previous ? "changed" : undefined;
   }
 
   function applyWaitState(
@@ -1717,10 +3571,18 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     nextReason: string | null,
     nextFingerprint: string,
     nextSource: AgentTurnSource,
-    opts?: { isSetupConsent?: boolean },
+    opts?: { isSetupConsent?: boolean; display?: "same" | "changed" | "stale" },
   ): AgentTurnTransition {
+    const display = opts?.display;
+    if (nextSource !== "screen") chooserDisplay = null;
+    if (display === "stale") {
+      return status === nextStatus && source === "screen" && (waitFingerprint !== nextFingerprint || reason !== nextReason)
+        ? applyState({ status, reason: nextReason, confirmedCompletion, turnActive, waitFingerprint: nextFingerprint, source })
+        : unchanged();
+    }
     const t = now();
     if (
+      display !== "changed" &&
       suppressedWaitFingerprint &&
       t < suppressedWaitUntil &&
       nextFingerprint === suppressedWaitFingerprint
@@ -1762,9 +3624,9 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       sawWorkingAfterProviderBind = false;
     }
 
-    if (status === nextStatus && waitFingerprint === nextFingerprint) {
+    if (status === nextStatus && (display === "same" || (display !== "changed" && waitFingerprint === nextFingerprint))) {
       waitingForSetupConsent = setupGate;
-      if (reason === nextReason && source === nextSource) return unchanged();
+      if (reason === nextReason && source === nextSource && waitFingerprint === nextFingerprint) return unchanged();
       return applyState({
         status: nextStatus,
         reason: nextReason,
@@ -1864,6 +3726,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (hadMeaningfulLifecycleActivity) {
       incarnationHadLifecycleActivity = true;
     }
+    clearAgyTurn();
     interruptedByUser = false;
     hasDeliberateAction = false;
     pendingSlashActionAt = 0;
@@ -2128,7 +3991,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   }
 
   function onScreenSnapshot(screen: LiveScreenSnapshot): AgentTurnTransition {
-    if (!agentId) return unchanged();
+    if (!agentId && !stagedAgy) return unchanged();
     const t = now();
     const incomingTerminal = getLiveScreenTerminal(screen);
     syncAttachedTerminal(incomingTerminal);
@@ -2137,12 +4000,65 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       acknowledgedDraft !== null && acknowledgedDraft.agentId === agentId && !isExactEmptyDraft(acknowledgedDraft)
         ? acknowledgedDraft
         : null;
-    const prepared = activeDraft && !activeDraft.screenMatchLost
-      ? prepareLiveScreenAnalysis(screen, { acknowledgedDraftLines: activeDraft.lines })
+    const liveAgy = isAgyAgent(agentId) && incomingTerminal !== null;
+    const requiresAgyProof = isAgyAgent(agentId) && attachedTerminal !== null &&
+      hasDeliberateAction && turnActive && !interruptedByUser;
+    const pending = stagedAgy;
+    const pendingSlashProof = pendingSlashActionAt > 0 && t - pendingSlashActionAt < SLASH_WORK_CORROBORATE_WINDOW_MS;
+    const physical = incomingTerminal && (liveAgy || pending) ? createAgyRowReader(screen, incomingTerminal) : undefined;
+    const prepared = (activeDraft && !activeDraft.screenMatchLost) || liveAgy || stagedAgy
+      ? prepareAgyScreen(screen, agentId, {
+        draft: activeDraft, scope: activeAgy.scope, term: incomingTerminal ?? undefined, physical,
+        observe: !pending && (requiresAgyProof || pendingSlashProof),
+      })
       : undefined;
-    const classified = classifyLiveBottomWidget(agentId, screen, prepared);
+    const agyRows = (liveAgy || stagedAgy) && prepared ? observeAgyTurnRows(prepared) : null;
+    const clippedReady = Boolean(liveAgy && agyRows?.readyFooter &&
+      (agyRows.readyTop === null || (activeDraft && activeDraft.lines.length > 1 && !prepared?.analysis.matchedAcknowledgedDraft)) &&
+      agyReady?.marker && !agyReady.marker.isDisposed && agyReady.marker.line === agyReady.row &&
+      agyReady.row < (screen.baseY ?? 0));
+    if (!pending && clippedReady && incomingTerminal && physical && activeDraft &&
+        recoverClippedAgyDraft(screen, incomingTerminal, activeDraft, physical, activeAgy.scope)) {
+      breakChooserDisplay();
+      if (agyRows && prepared) readAgyBoundary(agyRows, prepared, incomingTerminal, activeAgy, physical, false, agyReady?.row ?? -Infinity);
+      activeDraft.hasMatchedScreen = true;
+      if (agyDraftReceipt?.draft === activeDraft) agyDraftReceipt.seenRendered = true;
+      return unchanged();
+    }
+    let prospectiveWait: ReturnType<typeof classifyLiveBottomWidget> = null;
+    if (pending && pending.terminal === incomingTerminal && agyRows && physical && prepared) {
+      readAgyBoundary(agyRows, prepared, incomingTerminal, activeAgy, physical, false, agyProspectiveFloor(pending.ownership));
+      const owner = pending.ownership;
+      const proof = readAgyBoundary(agyRows, prepared, incomingTerminal, owner, physical);
+      const widget = classifyLiveBottomWidget(pending.agent, screen, prepared, {
+        agyRows, agyTurn: proof?.boundary, agyTranscriptStart: owner.acquisition?.row,
+      });
+      if (widget?.status === "working" && !widget.isPreparationWork && !widget.isFooterOnlyWork) {
+        if (proof?.commit(true)) pending.working = true;
+        if (owner.acquisition?.sawWorking && !owner.acquisition.launchHash) pending.working = true;
+      } else if (widget?.status === "idle" && agyRows.readyTop !== null) {
+        proof?.commit(false);
+      }
+      // The staged render belongs to a possible new turn. Continue displaying independent
+      // wait/error widgets, but do not use that render to change the acknowledged turn.
+      if (!agentId || widget?.status === "working" || widget?.status === "idle" || !widget) {
+        breakChooserDisplay();
+        return unchanged();
+      }
+      prospectiveWait = widget;
+    }
+    if (!agentId) return unchanged();
+    if (!pendingSlashProof && pendingSlashActionAt > 0 && !hasDeliberateAction) clearAgyTurn();
+    const agyProof = !pending && (requiresAgyProof || pendingSlashProof) && agyRows && incomingTerminal && physical && prepared
+      ? readAgyBoundary(agyRows, prepared, incomingTerminal, activeAgy, physical) : null;
+    const hadDraftHint = Boolean(acknowledgedDraftScreenHint(activeDraft));
+    const classified = prospectiveWait ?? classifyLiveBottomWidget(agentId, screen, prepared, {
+      agyTurn: agyProof?.boundary, agyRows, agyTranscriptStart: activeAgy.acquisition?.row,
+    });
+    if (prepared) observeAgyDraftReceipt(prepared, agyRows, classified?.status);
+    if (liveAgy && classified?.status !== "idle" && !clippedReady) clearAgyReady();
     if (activeDraft) {
-      if (prepared?.analysis.matchedAcknowledgedDraft) {
+      if (prepared?.analysis.matchedAcknowledgedDraft && !activeDraft.screenMatchLost) {
         activeDraft.hasMatchedScreen = true;
       } else if (
         classified?.status === "working" ||
@@ -2155,9 +4071,14 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         activeDraft.screenMatchLost = true;
       }
     }
+    const currentChooser = !pending && liveAgy && prepared?.analysis.menu && classified?.status === "needs_input" &&
+      !classified.isSetupConsent;
+    if (!currentChooser) breakChooserDisplay();
     if (!classified) return unchanged();
 
     if (classified.status === "working") {
+      const substantiveWork = !classified.isPreparationWork && !classified.isFooterOnlyWork;
+      if (substantiveWork) agyProof?.commit(true);
       // Preserve fresh provider PermissionRequest briefly while TUI finishes drawing modal chrome.
       if (
         status === "needs_approval" &&
@@ -2175,7 +4096,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         if (activeTurnKey === null && !sawMidTurnWait && !classified.hasReplyBeforePrep) {
           prepPendingPostPrepWork = true;
         }
-      } else {
+      } else if (substantiveWork) {
         if (pendingStopObserved && t - stopObservedAt >= POST_STOP_CONTINUE_MS) {
           pendingStopObserved = false;
           pendingStopCorrelated = false;
@@ -2195,7 +4116,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         status: "working",
         reason: classified.reason,
         confirmedCompletion: false,
-        turnActive: classified.isPreparationWork ? turnActive || hasDeliberateAction : true,
+        turnActive: substantiveWork || turnActive || hasDeliberateAction,
         waitFingerprint: null,
         source: "screen",
       });
@@ -2206,17 +4127,31 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       classified.status === "needs_input" ||
       classified.status === "blocked"
     ) {
-      return applyWaitState(
+      const display = currentChooser && prepared && incomingTerminal ? compareChooserDisplay(
+        prepared, incomingTerminal, hadDraftHint && activeDraft?.screenMatchLost ? activeDraft : null, t,
+      ) : undefined;
+      const result = applyWaitState(
         classified.status,
         classified.reason,
         classified.fingerprint ?? `screen:${classified.status}`,
         "screen",
-        { isSetupConsent: classified.isSetupConsent },
+        { isSetupConsent: classified.isSetupConsent, display },
       );
+      if (chooserDisplay && chooserDisplay !== "broken" && chooserDisplay.phase === "active") {
+        if (status === "needs_input" && source === "screen") chooserDisplay.occurrence = occurrenceId;
+        else chooserDisplay = null;
+      }
+      return result;
     }
 
     // classified.status === "idle": ready bottom composer evidence.
-    const completionEvidence = classified.completionEvidence ?? null;
+    const completionEvidence = requiresAgyProof && (agyRows?.readyTop == null || !agyProof?.commit(false))
+      ? null : classified.completionEvidence ?? null;
+    if (liveAgy && !clippedReady) {
+      const authored = prepared && agyRows ? readAgyAuthored(prepared, agyRows, activeDraft) : null;
+      cacheAgyReady(agyRows, screen, incomingTerminal, physical ?? null, authored);
+    }
+    if (pendingSlashProof && !hasDeliberateAction && activeAgy.acquisition) return unchanged();
     if (completionEvidence) {
       setIdleAnchor(completionEvidence, incomingTerminal);
     } else if (
@@ -2294,10 +4229,12 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   }
 
   function dispose(): void {
+    clearAgyTurn();
     clearAcknowledgedDraft();
     clearTurnBaselineAnchor();
     clearIdleAnchor();
     detachTerminal();
+    chooserDisplay = null;
   }
 
   return {
@@ -2309,12 +4246,20 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     acknowledgeInitialPromptLaunch,
     onParsedOutput,
     onSlashCommand,
+    stageAgySubmission,
+    cancelAgySubmission,
+    hasStagedAgySubmission: () => stagedAgy !== null,
+    readClippedAgyExpectedDraft,
     onRealSubmit,
     onInterrupt,
     onProviderEvent,
     onOscProgress,
     onOscNotification,
     onScreenSnapshot,
+    prepareAcknowledgedScreen,
+    prepareAgyDraftInput,
+    canStartAgyDraftWithChunk: (data: string) => isRetainedExactAgyEdit(applyAcknowledgedDraftChunk(null, data, false, false)),
+    retireAgyDraftReceipt,
     onAcknowledgedDraftInput,
     syncAcknowledgedDraft,
     getAcknowledgedDraftLines,

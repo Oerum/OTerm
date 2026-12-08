@@ -24,6 +24,8 @@ export interface GitFileEntry {
 export interface GitSourceControlStatus {
   isRepo: boolean;
   repoRoot: string | null;
+  worktreeId?: string | null;
+  isWorktree?: boolean;
   branch: string | null;
   upstream: string | null;
   ahead: number;

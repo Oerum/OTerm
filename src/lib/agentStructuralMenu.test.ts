@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { prepareLiveScreenAnalysis } from "./agentBottomWidgetClassifier";
 import {
+  APPROVAL_PROMPT_RE,
   analyzeLiveViewportMenu,
   classifyWrappedExternalComponent,
   expandConPtyWrappedOptions,
@@ -33,6 +35,451 @@ function makeRows(lines: string[], wrapped: boolean[] = []): StructuralMenuRow[]
     .map((entry) => ({ ...entry, text: entry.text.trimEnd() }))
     .filter((entry) => entry.text.trim().length > 0);
 }
+
+it.each(["Run this command?", "Run command? npm test", "│Run this command?│"])(
+  "matches the approval punctuation without consuming the command or rail (%s)", (heading) => {
+    expect(APPROVAL_PROMPT_RE.exec(heading)?.[0]).toBe(heading.includes("this") ? "Run this command?" : "Run command?");
+    expect(APPROVAL_PROMPT_RE.test("Rerun this command?")).toBe(false);
+    expect(APPROVAL_PROMPT_RE.test("Run this command")).toBe(false);
+  },
+);
+
+it.each([
+  { heading: "Run this command? npm test", overridesDraft: true },
+  { heading: "Permission required", overridesDraft: true },
+  { heading: "Action: Permission required", overridesDraft: true },
+  { heading: '"build" · Permission required', overridesDraft: true },
+  { heading: "Agent's request: Permission required", overridesDraft: true },
+  { heading: 'Permission required for "build"', overridesDraft: true },
+  { heading: '"Log field: Permission required"', overridesDraft: false },
+  { heading: "'Log field: Permission required'", overridesDraft: false },
+  { heading: "`Log field: Permission required`", overridesDraft: false },
+  { heading: "'Owners' logs: Permission required'", overridesDraft: false },
+  { heading: "Élodie's request: Permission required", overridesDraft: true },
+  { heading: "Users' request: Permission required", overridesDraft: true },
+  { heading: "'Names' Permission required for 'build'", overridesDraft: true },
+  { heading: '"Allow action" · Permission required', overridesDraft: true },
+  { heading: '"Allow action" · "Permission required"', overridesDraft: false },
+  { heading: '"Say \\"Allow action\\"" · Permission required', overridesDraft: true },
+  { heading: '"Say \\"Permission required\\" now"', overridesDraft: false },
+  { heading: '"Payload ends with an even slash pair\\\\" · Permission required', overridesDraft: true },
+  { heading: "\x60\x60Example \x60Permission required\x60 text\x60\x60", overridesDraft: false },
+  { heading: "\x60\x60\x60Example \x60Permission required\x60 text\x60\x60\x60", overridesDraft: false },
+  { heading: "  > Permission required", overridesDraft: false },
+  { heading: "Question 1/1", overridesDraft: false },
+])("requires an independent heading to displace an acknowledged draft ($heading)", ({ heading, overridesDraft }) => {
+  const rail = "─".repeat(60);
+  const draft = ["1. Allow once", "2. Allow always", "3. Deny", "4. Tell agent what to do"];
+  const rows = makeRows([heading, rail, `❯ ${draft[0]}`, ...draft.slice(1).map(line => `  ${line}`), rail, "Enter to select"]);
+  const result = analyzeLiveViewportMenu(rows, {
+    cursorRawY: 2, cursorX: 4, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false, acknowledgedDraftLines: draft,
+  });
+  expect(result.menu?.startIdx ?? null).toBe(overridesDraft ? 0 : null);
+  expect(result.editableSpan?.startIdx ?? null).toBe(overridesDraft ? null : 2);
+  expect(Boolean(result.matchedAcknowledgedDraft)).toBe(!overridesDraft);
+});
+
+it.each([
+  ["~~~", "Permission required"],
+  ["~~~~", "~~~", "Permission required"],
+  ["~~~", "```", "Permission required"],
+  ["```", "~~~", "Permission required"],
+  ["~~~", "Permission required", "~~~"],
+  ["```", "Permission required", "```"],
+])("prevents a fenced title from overriding acknowledged options (%j)", (...heading) => {
+  const rail = "─".repeat(60);
+  const draft = ["1. Allow once", "2. Allow always", "3. Deny"];
+  const rows = makeRows([...heading, rail, `❯ ${draft[0]}`, ...draft.slice(1).map(line => `  ${line}`), rail, "Enter to select"]);
+  const result = analyzeLiveViewportMenu(rows, {
+    cursorRawY: heading.length + 1, cursorX: 4, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false, acknowledgedDraftLines: draft,
+  });
+  expect(result.menu).toBeNull();
+  expect(result.matchedAcknowledgedDraft).toBe(true);
+  expect(result.fencedIndices.has(heading.indexOf("Permission required")))
+    .toBe(heading[0] === "```" && heading[heading.length - 1] === "```");
+});
+
+it("accepts a genuine approval heading after a longer matching fence closes", () => {
+  const rail = "─".repeat(60);
+  const draft = ["1. Allow once", "2. Deny"];
+  const rows = makeRows(["~~~", "literal content", "~~~~", "Permission required", rail, "❯ 1. Allow once", "  2. Deny", rail, "Enter to select"]);
+  const result = analyzeLiveViewportMenu(rows, {
+    cursorRawY: 5, cursorX: 4, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false, acknowledgedDraftLines: draft,
+  });
+  expect(result.menu).toMatchObject({ startIdx: 3, endIdx: 8, hasHeader: true });
+  expect(result.editableSpan).toBeNull();
+  expect(result.fencedIndices.size).toBe(0);
+});
+
+it("keeps an acknowledged trailing description outside the selectable option interval", () => {
+  const rail = "─".repeat(60);
+  const draft = ["1. Allow once", "2. Deny", "      Explanation for the selected choice"];
+  const rows = makeRows(["Permission required", rail, `❯ ${draft[0]}`, ...draft.slice(1).map(line => `  ${line}`), rail, "Enter to select"]);
+  const opts = {
+    cursorRawY: 4, cursorX: 11, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false,
+  };
+  expect(analyzeLiveViewportMenu(rows, opts).menu?.endIdx).toBeGreaterThan(4);
+  const result = analyzeLiveViewportMenu(rows, { ...opts, acknowledgedDraftLines: draft });
+  expect(result.matchedAcknowledgedDraft).toBe(true);
+  expect(result.menu).toBeNull();
+});
+
+it("retains a disjoint flat picker after refusing a partial collision with acknowledged text", () => {
+  const draft = ["Initial heading", "Current text"];
+  const rows = makeRows(["❯ Initial heading", "  Current text", "  First mode", "▶ Second mode", "Enter to select"]);
+  const result = analyzeLiveViewportMenu(rows, {
+    cursorRawY: 1, cursorX: 4, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false, acknowledgedDraftLines: draft,
+  });
+  expect(result.matchedAcknowledgedDraft).toBe(true);
+  expect(result.menu).toMatchObject({ startIdx: 2, endIdx: 4, hasHeader: false });
+});
+
+it("keeps a genuine externally headed flat selector whose choices equal the draft", () => {
+  const rail = "─".repeat(60);
+  const draft = ["Allow once", "Deny"];
+  const rows = makeRows(["Permission required", rail, "❯ Allow once", "  Deny", rail, "Enter to select"]);
+  const result = analyzeLiveViewportMenu(rows, {
+    cursorRawY: 2, cursorX: 4, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false, acknowledgedDraftLines: draft,
+  });
+  expect(result.menu).toMatchObject({ startIdx: 0, endIdx: 5, hasHeader: true });
+  expect(result.editableSpan).toBeNull();
+});
+
+describe("exact cancel footers on acknowledged options", () => {
+  const rail = "─".repeat(60);
+  const cancel = "esc to cancel          auto · Gemini 4 Neon · xhigh";
+
+  function prepare(lines: string[], acknowledgedDraftLines?: string[], wrappedFooter = false, cursorY = 2) {
+    return prepareLiveScreenAnalysis({
+      lines, cursorY, cursorX: 4, rows: 24, cols: 80, bufferType: "normal",
+      ...(wrappedFooter ? { wrappedLines: lines.map((_, idx) => idx === lines.length - 1) } : {}),
+    }, { acknowledgedDraftLines });
+  }
+
+  it.each([1, 2, 3, 4, 5])("qualifies %s flat choices only with a fully matched draft", (count) => {
+    const draft = ["Allow once", "Deny", "Allow always", "Review later", "Cancel"].slice(0, count);
+    const lines = ["Permission required", rail, `❯ ${draft[0]}`, ...draft.slice(1).map(label => `  ${label}`), rail, cancel];
+    expect(prepare(lines).analysis.menu).toBeNull();
+    expect(prepare(lines, [...draft.slice(0, -1), "Other label"]).analysis.menu).toBeNull();
+    const { analysis } = prepare(lines, draft);
+    expect(analysis.menu?.hasHeader ?? false).toBe(count >= 2);
+    if (count >= 2) expect(analysis.matchedAcknowledgedDraft).toBeUndefined();
+  });
+
+  it.each([
+    { name: "model only", tail: [rail, "auto · Gemini 4 Neon · xhigh"] },
+    { name: "cancel prose", tail: [rail, "you can press esc to cancel"] },
+    { name: "inline approval", tail: [rail, "esc to cancel · [y/N]"] },
+    { name: "quote", tail: [rail, `"${cancel}"`] },
+    { name: "wrapped continuation", tail: ["╰" + rail + "╯", cancel], wrapped: true },
+    { name: "physical gap", tail: [rail, "", cancel] },
+    { name: "missing lower rail", tail: [cancel] },
+    { name: "superseding Ready", tail: [rail, cancel, "? for shortcuts"] },
+    { name: "counter only", heading: "Question 1/2", tail: [rail, cancel] },
+    { name: "free text", heading: "Waiting for your answer", tail: [rail, cancel] },
+    { name: "quoted heading", heading: "'Log field: Permission required'", tail: [rail, cancel] },
+  ])("does not give $name provisional cancel authority", ({ tail, wrapped, heading }) => {
+    const lines = [heading ?? "Permission required", rail, "❯ Allow once", "  Deny", ...tail];
+    expect(prepare(lines, ["Allow once", "Deny"], wrapped).analysis.menu).toBeNull();
+  });
+
+  it("keeps a deeper flat description out of the selectable interval", () => {
+    const lines = ["Permission required", rail, "❯ Allow once", "  Deny", "      Explanation for the selected choice", rail, cancel];
+    const { analysis } = prepare(lines, ["Allow once", "Deny", "    Explanation for the selected choice"]);
+    expect(analysis.menu).toBeNull();
+    expect(analysis.matchedAcknowledgedDraft).toBe(true);
+  });
+
+  it.each([
+    ["'The admins' 2FA policy: Permission required'", false],
+    ["Note: 'Users' (prod): Permission required'", false],
+    ["'Users' Permission required, not admins'", false],
+    ["'The admins' recorded examples' — Permission required", true],
+    ["'Users' 5\" disk: Permission required'", false],
+    ["'logs' Permission required for users' records", true],
+    ["'Files' Permission required for '/etc/hosts'", true],
+    ['Hooks need review for "Run this command?"', true],
+    ['Hooks need review for "Question 1/2"', true],
+    ['Select a mode: "Permission required"', true],
+    ['"Permission required" - Waiting for your answer', true],
+    ['"Permission required" - Example title', false],
+  ] as const)("qualifies independently unquoted heading %s", (heading, menu) => {
+    const draft = ["1. Allow once", "2. Deny"];
+    const result = prepare([heading, rail, `❯ ${draft[0]}`, `  ${draft[1]}`, rail, "Enter to select"], draft);
+    expect(Boolean(result.analysis.menu)).toBe(menu);
+    expect(result.analysis.matchedAcknowledgedDraft === true).toBe(!menu);
+  });
+
+  it.each(["flat", "numbered"] as const)("searches the existing two-row heading window for competing %s options", (kind) => {
+    const draft = kind === "flat" ? ["Allow once", "Deny"] : ["1. Allow once", "2. Deny"];
+    const command = '  Write-Output "Permission required"';
+    for (const footer of ["Enter to select", cancel]) {
+      const read = (titles: string[]) => prepare([...titles, rail, `❯ ${draft[0]}`, `  ${draft[1]}`, rail, footer], draft, false, titles.length + 1).analysis;
+      expect(read(["Run this command?", command]).menu?.startIdx).toBe(0);
+      expect(read([command])).toMatchObject({ menu: null, matchedAcknowledgedDraft: true });
+      expect(read(["Run this command?", "  Details below.", command])).toMatchObject({ menu: null, matchedAcknowledgedDraft: true });
+    }
+  });
+
+  it.each([0, 1, 2, 3])("anchors a competing flat heading above %s earlier options", earlier => {
+    const preceding = ["  Never", "  Hourly", "  Monthly"].slice(0, earlier);
+    const draft = ["Daily", "Weekly"];
+    for (const heading of ['Select a mode:', 'Select a mode: "Daily"', '"Daily" Hooks need review']) {
+      const { analysis } = prepare([heading, ...preceding, "❯ Daily", "  Weekly", "Enter to select"], draft, false, earlier + 1);
+      expect.soft(analysis.menu?.startIdx, heading).toBe(0);
+      expect.soft(analysis.matchedAcknowledgedDraft, heading).toBeUndefined();
+    }
+  });
+
+  it.each([
+    'a"Daily"', 'the"Permission required"', 'your"Daily"', 'a`Daily`', '"Daily"s', '"x"m',
+    '"Daily" / "Weekly"', '"Daily" 2', '2 "Daily"', '- "Daily"', 'a 2 "Daily"',
+    'a-"Daily"', 'a--"Daily"', '"Daily"-a', 'A-"Daily"-1', 'A--"Daily"-1', 'A--1"Daily"', '"Daily"A--1',
+    ...["a", "an", "the", "your"].flatMap(word => [`${word} "Daily"`, `"Daily" ${word}`, `"Daily" ${word} "Weekly"`]),
+  ])("does not invent a choice noun in %s", subject => {
+    const draft = ["1. Daily", "2. Weekly"];
+    const { analysis } = prepare([`Select ${subject}:`, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft);
+    expect(analysis.menu).toBeNull();
+    expect(analysis.matchedAcknowledgedDraft).toBe(true);
+  });
+
+  it.each([
+    '"Daily" / "Weekly" mode', '"Daily"-style mode', '"v1" / "v2" target', '`a` / `b` mode',
+    '"Daily" 2 theme', '"Daily" a mode', 'mode "Daily"', 'a "Daily" mode', 'a mode for "Daily"',
+  ])("keeps the independent choice noun in %s", subject => {
+    const draft = ["1. Daily", "2. Weekly"];
+    const { analysis } = prepare([`Select ${subject}:`, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft);
+    expect(analysis.menu?.startIdx).toBe(0);
+    expect(analysis.matchedAcknowledgedDraft).toBeUndefined();
+  });
+
+  it.each(["A1", "A-1", "A_1", "A/1", "A--1", "A/-1", "the__2", "a-mode", "A-1-", "mode"])(
+    "keeps the complete choice label %s beside a literal",
+    label => {
+      const draft = ["1. Daily", "2. Weekly"];
+      for (const heading of [`Select ${label}: "Daily"`, `Select "Daily" ${label}:`]) {
+        const { analysis } = prepare([heading, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft);
+        expect.soft(analysis.menu?.startIdx, heading).toBe(0);
+        expect.soft(analysis.matchedAcknowledgedDraft, heading).toBeUndefined();
+      }
+    },
+  );
+
+  it.each(["a-", "a--", "a/-", "the__", "a -1", "a -- 1"])("does not extend the bare determiner in %s", label => {
+    const draft = ["1. Daily", "2. Weekly"];
+    for (const heading of [`Select ${label}: "Daily"`, `Select "Daily" ${label}:`]) {
+      const { analysis } = prepare([heading, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft);
+      expect(analysis.menu, heading).toBeNull();
+      expect(analysis.matchedAcknowledgedDraft, heading).toBe(true);
+    }
+  });
+
+  it.each(["flat", "numbered"] as const)("keeps whole digit-led labels in competing %s headings", kind => {
+    const draft = kind === "flat" ? ["Daily", "Weekly"] : ["1. Daily", "2. Weekly"];
+    const options = [`❯ ${draft[0]}`, `  ${draft[1]}`];
+    const positive = [
+      '"Daily" 1A', '"Daily" 1an', '"Daily" 1the', '"Daily" 1your', '"Daily" 2-A', '"Daily" 2/_A',
+      '"Daily" 2_the', '"Daily" 2_an', '"Daily" 3--your', '"Daily" 1-a-2', '"Daily" 2_the_1',
+      '"Daily" 2-A-', '"Daily" 2_the--', '"Daily"-1A', '"Daily"/2_the', '"Daily" the 2-A',
+      '"Daily" A1', '"Daily" 2-B', '"Daily" 2-A mode', '"Daily" 2-- mode', 'A-1 "Daily"',
+    ];
+    const negative = [
+      '1A "Daily"', '2-A "Daily"', 'a 2-A "Daily"', '"Daily" 21', '"Daily" 2-1', '"Daily" 2--',
+      '"Daily" 2 A', '"Daily" 2/ the', '"Daily" 2 - a', '"Daily"-a', '"Daily"/the', '"Daily"_your',
+      '"Daily" -a', '1-"Daily"-A', '"Daily" 1-"Weekly"-A', '"Daily"1A', '"Daily" 1A"Weekly"',
+      '"Daily" 21"Weekly" mode', '"Daily" a',
+    ];
+    const valid = positive.map(subject => `Select ${subject}:`);
+    const invalid = negative.map(subject => `Select ${subject}:`);
+    invalid.push('Select 2_the: "Daily"', 'Select 1A: "Daily"');
+    for (const [headings, expected] of [[valid, true], [invalid, false]] as const) for (const heading of headings) {
+      const { analysis } = prepare([heading, rail, ...options, rail, "Enter to select"], draft);
+      expect.soft(analysis.menu?.startIdx, heading).toBe(expected ? 0 : undefined);
+      expect.soft(analysis.matchedAcknowledgedDraft === true, heading).toBe(!expected);
+    }
+  });
+
+  it("counts every digit and connector toward the bounded choice subject", () => {
+    const draft = ["1. Daily", "2. Weekly"];
+    const test = (heading: string, expected: boolean) => {
+      const { analysis } = prepare([heading, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft);
+      expect.soft(Boolean(analysis.menu), heading).toBe(expected);
+      expect.soft(analysis.matchedAcknowledgedDraft === true, heading).toBe(!expected);
+    };
+    for (const units of [49, 50]) {
+      test(`Select "Daily" ${"2".repeat(units - 4)}-A:`, units === 49);
+    }
+    for (const length of [140, 141]) {
+      const head = 'Select "', tail = '" 1A:';
+      test(head + "x".repeat(length - head.length - tail.length) + tail, length === 140);
+    }
+  });
+
+  it("composes independent heading evidence across 64 literal and category cases", () => {
+    let cases = 0;
+    for (const delimiter of ["'", '"', "`", "``"]) for (const payload of ["Daily", "Permission required"]) {
+      const literal = delimiter + payload + delimiter;
+      const headings = [
+        [literal + " Hooks need review", "Hooks " + literal + " need review"],
+        ["Select a mode: " + literal, "Select a " + literal + ":"],
+        ["Select action for " + literal + ":", delimiter === "'" ? "Se " + literal + " lect action:" : "Se" + literal + "lect action:"],
+        ["Choose policy for " + literal + " prompts?", "Permission " + literal + " required"],
+      ];
+      for (const [positive, negative] of headings) for (const [heading, expected] of [[positive!, true], [negative!, false]] as const) {
+        const draft = ["1. Daily", "2. Weekly"];
+        const analysis = prepare([heading, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft).analysis;
+        const id = `${delimiter}/${payload}/${heading}`;
+        expect.soft(Boolean(analysis.menu), id).toBe(expected);
+        expect.soft(Boolean(analysis.matchedAcknowledgedDraft), id).toBe(!expected);
+        cases += 1;
+      }
+    }
+    expect(cases).toBe(64);
+  });
+
+  it("qualifies competing headings in 36 real option layouts and lookback cases", () => {
+    let cases = 0;
+    for (const kind of ["flat", "numbered"] as const) for (const layout of ["unframed", "framed", "cancel"] as const) {
+      const draft = kind === "flat" ? ["Daily", "Weekly"] : ["1. Daily", "2. Weekly"];
+      for (const literal of ['"Daily"', '"Permission required"']) for (const nearest of [0, 1, 2]) {
+        const headings = ["Select a mode: " + literal, ...Array(nearest).fill('Note: "Run this command?"')];
+        const top = layout === "unframed" ? headings : [...headings, rail];
+        const tail = layout === "unframed" ? ["Enter to select"] : [rail, layout === "cancel" ? cancel : "Enter to select"];
+        const analysis = prepare([...top, `❯ ${draft[0]}`, `  ${draft[1]}`, ...tail], draft, false, top.length).analysis;
+        const id = `${kind}/${layout}/${literal}/${nearest}`;
+        expect.soft(Boolean(analysis.menu), id).toBe(nearest < 2);
+        expect.soft(Boolean(analysis.matchedAcknowledgedDraft), id).toBe(nearest === 2);
+        if (analysis.menu) expect.soft(analysis.menu.startIdx, id).toBe(0);
+        cases += 1;
+      }
+    }
+    expect(cases).toBe(36);
+  });
+
+  it.each([
+    ["Se'Permission required'lect action:", true],
+    ["Se 'Permission required' lect action:", false],
+    ['Perm"private"ission required', false],
+    ['Permission "private" required', false],
+    ['Select waiting for your answer "unclosed', true],
+    ["'Files' Permission required for 'unclosed", true],
+  ] as const)("preserves independent heading evidence in %s", (title, expected) => {
+    const draft = ["1. Daily", "2. Weekly"];
+    const result = prepare([title, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft).analysis;
+    expect(Boolean(result.menu)).toBe(expected);
+    expect(Boolean(result.matchedAcknowledgedDraft)).toBe(!expected);
+  });
+
+  it.each([
+    ["Note: 'Users' 5\" disk' — \"Permission required\"", false],
+    ["Note: 'Users' `disk' — `Permission required`", false],
+    ["Check 'Files' — Waiting for your answer on 5\" disk and \"'/etc/hosts'\"", true],
+    ["Check 'Files' — Waiting for your answer on \"'/etc/hosts'\" (5\" disk)", true],
+    ["Check 'Files' — Waiting for your answer on `\"` and \"'/etc/hosts'\"", true],
+    ["Check 'Files' — Waiting for your answer on root/'/etc/hosts'", true],
+    ["Run 'tasks' — Waiting for your answer on non-'--dry-run'", true],
+    ["Note: 'Users' /tmp/'. \"Permission required\"", false],
+    ["Users’ notes: \"Permission required\"", false],
+    ["Example \\\"Permission required\\\"", true],
+    ["Example \\\\\"Permission required\"", false],
+    ["Select action for ``x`y``:", true],
+    ["Select action for \"quoted\"\\\"!", false],
+  ] as const)("preserves complete quote bounds for %s", (heading, expected) => {
+    const draft = ["1. Daily", "2. Weekly"];
+    const result = prepare([heading, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft).analysis;
+    expect(Boolean(result.menu)).toBe(expected);
+    expect(Boolean(result.matchedAcknowledgedDraft)).toBe(!expected);
+  });
+
+  it.each([139, 140, 141])("caps a competing heading at %s UTF-16 units", length => {
+    const prefix = 'Select action for "', suffix = '":';
+    const title = prefix + "x".repeat(length - prefix.length - suffix.length) + suffix;
+    const draft = ["1. Daily", "2. Weekly"];
+    const result = prepare([title, rail, "❯ 1. Daily", "  2. Weekly", rail, "Enter to select"], draft).analysis;
+    expect(Boolean(result.menu)).toBe(length <= 140);
+    expect(Boolean(result.matchedAcknowledgedDraft)).toBe(length > 140);
+  });
+
+  it("keeps flat descriptions and hard trailing blanks out of a strong menu's selectable interval", () => {
+    for (const [extra, expectedMenu] of [["    Authored detail", false], ["", false], ["Review later", true]] as const) {
+      const draft = ["Allow once", "Deny", extra];
+      const lines = ["Permission required", rail, "❯ Allow once", "  Deny", extra ? `  ${extra}` : "", rail, "Enter to select"];
+      const result = prepare(lines, draft).analysis;
+      expect(Boolean(result.menu), extra).toBe(expectedMenu);
+      expect(Boolean(result.matchedAcknowledgedDraft), extra).toBe(!expectedMenu);
+    }
+  });
+
+  it("requires a verified physical draft extent even at the captured bottom edge", () => {
+    const lines = ["Permission required", "❯ 1. Allow once", "  2. Deny"];
+    const draft = ["1. Allow once", "2. Deny"];
+    const classify = (screenLines: string[], acknowledgedDraftLines: string[]) => prepareLiveScreenAnalysis({
+      lines: screenLines, cursorY: 1, cursorX: 4, rows: 24, cols: 80, bufferType: "normal",
+    }, { acknowledgedDraftLines }).analysis;
+    expect(classify(lines, draft).menu?.hasHeader).toBe(true);
+    expect(classify(lines, [...draft, ""]).menu?.hasHeader).toBe(true);
+    const result = classify([...lines, ""], [...draft, ""]);
+    expect(result.menu).toBeNull();
+    expect(result.editableSpan).toEqual({ startIdx: 1, endIdx: 2, isMultiline: true });
+    expect(result.matchedAcknowledgedDraft).toBe(true);
+  });
+
+  it("keeps existing full-width ConPTY rail and footer normalization", () => {
+    const lines = ["Permission required", rail, "❯ Allow once", "  Deny", "─".repeat(80), cancel];
+    const { analysis } = prepare(lines, ["Allow once", "Deny"], true);
+    expect(analysis.menu?.hasHeader).toBe(true);
+    expect(analysis.matchedAcknowledgedDraft).toBeUndefined();
+  });
+
+  it("keeps an ordinary disjoint navigation footer above an exact cancel line", () => {
+    const lines = ["❯ Initial heading", "  Current text", "  First mode", "▶ Second mode", "Enter to select", rail, cancel];
+    const analysis = prepareLiveScreenAnalysis({
+      lines, cursorY: 1, cursorX: 4, rows: 24, cols: 80, bufferType: "normal",
+    }, { acknowledgedDraftLines: ["Initial heading", "Current text"] }).analysis;
+    expect(analysis.menu).toMatchObject({ startIdx: 2, endIdx: 4, hasHeader: false });
+    expect(analysis.matchedAcknowledgedDraft).toBe(true);
+  });
+});
+
+it.each([
+  { heading: "Type your answer", draft: ["1. First example", "2. Second example"], footer: "Enter to submit · Esc to cancel" },
+  { heading: "Permission required", draft: ["1. First example", "2. Second example"], footer: "? for shortcuts" },
+  { heading: "", draft: ["Intro", "Permission required", "1. First example", "2. Second example"], footer: "Enter to select" },
+])("preserves acknowledged free-text, obsolete or internal headings ($heading, $footer)", ({ heading, draft, footer }) => {
+  const rail = "─".repeat(60);
+  const rows = makeRows([heading, rail, `❯ ${draft[0]}`, ...draft.slice(1).map(line => `  ${line}`), rail, footer]);
+  const result = analyzeLiveViewportMenu(rows, {
+    cursorRawY: 2, cursorX: 4, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false, acknowledgedDraftLines: draft,
+  });
+  expect(result.matchedAcknowledgedDraft).toBe(true);
+  expect(result.menu).toBeNull();
+});
+
+it.each([1, 2])("matches %s acknowledged trailing hard blanks without treating them as logical rows", (blanks) => {
+  const rule = "─".repeat(60);
+  const head = "Inspect the current task.";
+  const rows = makeRows([rule, "> " + head, ...Array<string>(blanks).fill(""), rule, "? for shortcuts"]);
+  const opts = {
+    cursorRawY: blanks + 1, cursorX: 2, topRawIdx: 0, isTopClipped: false,
+    isWorkingLine: () => false, isBorderedCancelFooter: () => false,
+    acknowledgedDraftLines: [head, ...Array<string>(blanks).fill("")],
+  };
+  const matched = analyzeLiveViewportMenu(rows, opts);
+  expect(matched.matchedAcknowledgedDraft).toBe(true);
+  expect(matched.editableSpan).toEqual({ startIdx: 1, endIdx: 1, isMultiline: false });
+  expect(analyzeLiveViewportMenu(rows, { ...opts, cursorRawY: blanks + 2 }).matchedAcknowledgedDraft).toBeUndefined();
+  expect(analyzeLiveViewportMenu(rows, {
+    ...opts, acknowledgedDraftLines: [...opts.acknowledgedDraftLines, ""],
+  }).matchedAcknowledgedDraft).toBeUndefined();
+  expect(analyzeLiveViewportMenu(rows.slice(0, 2), opts).matchedAcknowledgedDraft).toBeUndefined();
+});
 
 const isWorkingStub = (line: string) =>
   /^\s*[•●◦]?\s*(?:working|thinking|running)\s*\(\d+\s*s\b/i.test(line);

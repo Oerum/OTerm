@@ -1,4 +1,8 @@
-use crate::terminal::agent_process::{detect_agent_in_tree, refresh_processes, ProcessTree};
+#[cfg(windows)]
+use crate::terminal::agent_process::refresh_process_descendants;
+#[cfg(not(windows))]
+use crate::terminal::agent_process::refresh_processes;
+use crate::terminal::agent_process::{detect_agent_in_tree, ProcessTree};
 use crate::terminal::output::{Attachment, SessionOutput};
 use crate::terminal::profiles::{resolve_shell, ShellProfile};
 use crate::terminal::shell_integration::prepare_shell_launch;
@@ -182,9 +186,7 @@ impl PtyManager {
     }
 
     pub fn query_active_agent(&self, session_id: &str) -> Result<Option<String>, String> {
-        let root_pid = self.session(session_id)?.root_pid;
-        let mut system = sysinfo::System::new().map_err(|err| err.to_string())?;
-        Ok(detect_agent_in_tree(&mut system, root_pid))
+        detect_agent_in_tree(self.session(session_id)?.root_pid)
     }
 
     pub(crate) fn live_mcp_root(&self, root: Identity) -> Option<String> {
@@ -293,6 +295,7 @@ type MonitoredRoot = (String, u32, Arc<SessionOutput>);
 
 #[derive(Default)]
 struct AgentMonitor {
+    #[cfg(not(windows))]
     system: Option<sysinfo::System>,
     last: HashMap<String, AgentObservation>,
 }
@@ -310,13 +313,23 @@ impl AgentMonitor {
         if roots.is_empty() {
             return;
         }
-        if self.system.is_none() {
-            self.system = sysinfo::System::new().ok();
-        }
-        let Some(system) = self.system.as_mut() else {
+        #[cfg(windows)]
+        let Ok(system) = refresh_process_descendants(roots.iter().map(|(_, pid, _)| *pid)) else {
             return;
         };
-        refresh_processes(system);
+        #[cfg(windows)]
+        let system = &system;
+        #[cfg(not(windows))]
+        let system = {
+            if self.system.is_none() {
+                self.system = sysinfo::System::new().ok();
+            }
+            let Some(system) = self.system.as_mut() else {
+                return;
+            };
+            refresh_processes(system);
+            system
+        };
         let tree = ProcessTree::new(system);
         for (id, root_pid, output) in roots {
             if output.stopped() || !tree.contains(root_pid) {
@@ -517,6 +530,7 @@ mod tests {
         monitor.sweep(Vec::new(), |_, _, _, _, _| {
             panic!("empty monitor published")
         });
+        #[cfg(not(windows))]
         assert!(monitor.system.is_none());
         assert!(monitor.last.is_empty());
         let cancelled = SessionOutput::new(Arc::new(Sink::default()));
@@ -525,6 +539,7 @@ mod tests {
             vec![("cancelled".into(), std::process::id(), cancelled)],
             |_, _, _, _, _| panic!("cancelled monitor published"),
         );
+        #[cfg(not(windows))]
         assert!(monitor.system.is_none());
         assert!(monitor.last.is_empty());
     }
@@ -562,6 +577,13 @@ mod tests {
                 .unwrap(),
         );
         assert!(child.0.try_wait().unwrap().is_none());
+        #[cfg(windows)]
+        {
+            let system = refresh_process_descendants([child.0.id(), child.0.id()]).unwrap();
+            let tree = ProcessTree::new(&system);
+            assert!(tree.contains(child.0.id()));
+            assert!(!tree.contains(std::process::id()));
+        }
         let mut monitor = AgentMonitor::default();
         let roots = ["one", "two"].map(|id| {
             (
