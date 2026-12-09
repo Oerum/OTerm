@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shellQuote, quoteForShell } from "./shellQuote";
+import { formatTerminalDroppedPaths, quoteForShell, shellQuote } from "./shellQuote";
 
 describe("shellQuote", () => {
   it("leaves safe alphanumeric strings, dots, dashes, and underscores unquoted", () => {
@@ -47,7 +47,7 @@ describe("quoteForShell", () => {
     });
   });
 
-  describe("PowerShell", () => {
+  describe("PowerShell and Elvish", () => {
     it("wraps in single quotes and doubles internal single quotes", () => {
       expect(quoteForShell("my container", "pwsh")).toBe("'my container'");
       expect(quoteForShell("it's a test", "pwsh")).toBe("'it''s a test'");
@@ -55,6 +55,28 @@ describe("quoteForShell", () => {
       expect(quoteForShell("it's a test", "powershell")).toBe("'it''s a test'");
       expect(quoteForShell("$env:PATH; rm -rf", "pwsh")).toBe("'$env:PATH; rm -rf'");
       expect(quoteForShell("", "pwsh")).toBe("''");
+      expect(quoteForShell("it's\\a $(test)", "elvish")).toBe("'it''s\\a $(test)'");
+    });
+  });
+
+  describe("Fish", () => {
+    it("escapes backslashes before single quotes inside single-quoted literals", () => {
+      expect(quoteForShell("my container", "fish")).toBe("'my container'");
+      expect(quoteForShell("it's a test", "fish")).toBe("'it\\'s a test'");
+      expect(quoteForShell("dir\\'; echo sub", "fish")).toBe("'dir\\\\\\'; echo sub'");
+      expect(quoteForShell("trailing\\", "fish")).toBe("'trailing\\\\'");
+      expect(quoteForShell("$PATH; (id)", "fish")).toBe("'$PATH; (id)'");
+      expect(quoteForShell("", "fish")).toBe("''");
+    });
+  });
+
+  describe("Nushell", () => {
+    it("uses single quotes when free of apostrophes and escaped double quotes otherwise", () => {
+      expect(quoteForShell("my container", "nu")).toBe("'my container'");
+      expect(quoteForShell("C:\\Users\\demo", "nu")).toBe("'C:\\Users\\demo'");
+      expect(quoteForShell("$(id); $env:PATH", "nu")).toBe("'$(id); $env:PATH'");
+      expect(quoteForShell("it's \"a\\b\" $(id)", "nu")).toBe('"it\'s \\"a\\\\b\\" $(id)"');
+      expect(quoteForShell("", "nu")).toBe("''");
     });
   });
 
@@ -73,7 +95,32 @@ describe("quoteForShell", () => {
       const payload = "safe\r\ncalc\x03\x1b[31m\x00\x7f";
       expect(quoteForShell(payload, "cmd")).toBe('"safecalc[31m"');
       expect(quoteForShell(payload, "pwsh")).toBe("'safecalc[31m'");
+      expect(quoteForShell(payload, "elvish")).toBe("'safecalc[31m'");
+      expect(quoteForShell(payload, "fish")).toBe("'safecalc[31m'");
+      expect(quoteForShell(payload, "nu")).toBe("'safecalc[31m'");
       expect(quoteForShell(payload, "bash")).toBe("'safecalc[31m'");
     });
+  });
+});
+
+describe("formatTerminalDroppedPaths", () => {
+  it("quotes each dropped path for the target shell and strips control characters", () => {
+    expect(
+      formatTerminalDroppedPaths(["/tmp/my file.txt", "/tmp/a\nb; $(id)"], "bash"),
+    ).toBe("'/tmp/my file.txt' '/tmp/ab; $(id)'");
+    expect(
+      formatTerminalDroppedPaths(["/tmp/o\\'brien"], "fish"),
+    ).toBe("'/tmp/o\\\\\\'brien'");
+    expect(
+      formatTerminalDroppedPaths(["/tmp/o'brien"], "nu"),
+    ).toBe('"/tmp/o\'brien"');
+    expect(
+      formatTerminalDroppedPaths(["C:\\Program Files\\o'brien"], "pwsh"),
+    ).toBe("'C:\\Program Files\\o''brien'");
+  });
+
+  it("ignores empty entries and handles empty lists", () => {
+    expect(formatTerminalDroppedPaths([], "bash")).toBe("");
+    expect(formatTerminalDroppedPaths(["", "/tmp/file.txt"], "bash")).toBe("'/tmp/file.txt'");
   });
 });
