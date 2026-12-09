@@ -508,12 +508,15 @@ async function squashFromSelection() {
 function runReset(mode: ResetMode, targetHash = details.value?.hash) {
   resetMenuOpen.value = false;
   if (!targetHash || busy.value) return;
+  const repoRoot = props.repoRoot;
   const shortHash = targetHash.slice(0, 7);
-  const execute = () =>
-    runAction(() => resetCommit(props.repoRoot, targetHash, mode), {
+  const execute = () => {
+    if (busy.value || props.repoRoot !== repoRoot) return;
+    return runAction(() => resetCommit(repoRoot, targetHash, mode), {
       activityMessage: "Resetting branch…",
       successMessage: `Reset branch (${mode}) to ${shortHash}`,
     });
+  };
   if (mode !== "hard") {
     void execute();
     return;
@@ -659,12 +662,14 @@ function onCommitContextCherryPick() {
 function onCommitContextResetMixed() {
   const hash = commitContextTarget.value?.hash;
   closeCommitContextMenu();
+  if (!hash) return;
   runReset("mixed", hash);
 }
 
 function onCommitContextResetHard() {
   const hash = commitContextTarget.value?.hash;
   closeCommitContextMenu();
+  if (!hash) return;
   runReset("hard", hash);
 }
 
@@ -1002,6 +1007,9 @@ onUnmounted(() => {
   document.removeEventListener("mousedown", onDocumentMouseDown);
 });
 watch(() => props.repoRoot, () => {
+  resetMenuOpen.value = false;
+  closeCommitContextMenu();
+  resolveConfirm(false);
   collapsedDefaultsApplied.value = false;
   collapsedFolders.value = new Set();
   void load();

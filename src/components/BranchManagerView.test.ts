@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createApp, defineComponent, h, nextTick } from "vue";
+import { createApp, defineComponent, h, nextTick, ref } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BranchRefInfo,
@@ -137,19 +137,21 @@ function makeDetails(hash: string, shortHash: string, subject: string): CommitDe
   };
 }
 
-function mountBranchManager() {
+function mountBranchManager(initialRepoRoot = "/repo") {
   const container = document.createElement("div");
   document.body.appendChild(container);
+  const repoRoot = ref(initialRepoRoot);
   const app = createApp({
     render: () =>
       h(BranchManagerView, {
-        repoRoot: "/repo",
+        repoRoot: repoRoot.value,
         switchBranch: vi.fn(async () => undefined),
       }),
   });
   app.mount(container);
   return {
     container,
+    repoRoot,
     unmount: () => {
       app.unmount();
       container.remove();
@@ -354,6 +356,28 @@ describe("BranchManagerView reset confirmation and targeting", () => {
           "success",
         );
       });
+    } finally {
+      unmount();
+    }
+  });
+
+  it("cancels a pending hard-reset confirmation when repoRoot changes", async () => {
+    const { repoRoot, unmount } = mountBranchManager("/repo-a");
+    try {
+      await flush();
+
+      findButton("Reset").click();
+      await flush();
+      findButton("Delete Changes (--hard)").click();
+      await flush();
+
+      expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+      repoRoot.value = "/repo-b";
+      await flush();
+
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(mockState.resetCommit).not.toHaveBeenCalled();
     } finally {
       unmount();
     }
