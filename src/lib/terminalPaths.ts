@@ -46,7 +46,7 @@ const PATTERNS: RegExp[] = [
   /(?<=^|[\s"':=,;(\[\]])\/[\w.-]+(?:\/[\w.-]+)+/g,
   // Home-relative paths
   /(?<=^|[\s"':=,;(\[\]])~\/[\w./-]+/g,
-];
+] as const;
 
 function trimPathEdges(raw: string): string {
   let text = raw;
@@ -70,6 +70,7 @@ function isValidPath(text: string, start = 0, source = text): boolean {
 }
 
 function mergeOverlapping(matches: PathMatch[]): PathMatch[] {
+  if (matches.length <= 1) return matches;
   const sorted = [...matches].sort((a, b) => a.start - b.start || b.end - a.end);
   const merged: PathMatch[] = [];
   for (const match of sorted) {
@@ -80,62 +81,97 @@ function mergeOverlapping(matches: PathMatch[]): PathMatch[] {
   return merged;
 }
 
-/** Scan a single terminal line for file-system paths. Paths split across wrapped lines are not linked (v1). */
-export function scanLineForPaths(line: string): PathMatch[] {
+const [
+  QUOTED_WINDOWS_PATH,
+  QUOTED_UNIX_PATH,
+  UNC_PATH,
+  WINDOWS_DRIVE_PATH,
+  RELATIVE_DOT_PATH,
+  UNIX_ABS_PATH,
+  HOME_PATH,
+] = PATTERNS;
+
+function collectPatternMatches(
+  pattern: RegExp,
+  text: string,
+  from: number,
+  hasProtocol: boolean,
+  matches: PathMatch[],
+): void {
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index < from) continue;
+    const raw = match[0];
+    if (hasProtocol && raw.startsWith("/") && text.slice(Math.max(0, match.index - 6), match.index + raw.length).includes("://")) {
+      continue;
+    }
+    const pathText = trimPathEdges(raw);
+    if (!isValidPath(pathText, match.index, text)) continue;
+    const quoted =
+      (raw.startsWith('"') && raw.endsWith('"')) ||
+      (raw.startsWith("'") && raw.endsWith("'"));
+    const start = match.index + (quoted ? 1 : 0);
+    matches.push({ start, end: start + pathText.length, text: pathText });
+  }
+}
+
+function collectPathMatches(text: string, from: number, matches: PathMatch[]): void {
+  const firstSlash = text.indexOf("/", from);
+  const hasSlash = firstSlash !== -1;
+  const hasBackslash = text.indexOf("\\", from) !== -1;
+  if (!hasSlash && !hasBackslash) return;
+
+  // Guard each regex with a literal substring precondition starting at `from` so non-matching lines skip regex work.
+  const hasProtocol = hasSlash && text.includes("://");
+  if (hasBackslash && text.includes('"', from) && (text.includes(":\\", from) || text.includes("\\\\", from))) {
+    collectPatternMatches(QUOTED_WINDOWS_PATH, text, from, hasProtocol, matches);
+  }
+  if (hasSlash && text.includes("'", from)) collectPatternMatches(QUOTED_UNIX_PATH, text, from, hasProtocol, matches);
+  if (hasBackslash && text.includes("\\\\", from)) collectPatternMatches(UNC_PATH, text, from, hasProtocol, matches);
+  if ((hasBackslash && text.includes(":\\", from)) || (hasSlash && text.includes(":/", from))) {
+    collectPatternMatches(WINDOWS_DRIVE_PATH, text, from, hasProtocol, matches);
+  }
+  if (hasSlash && text.includes("./", from)) collectPatternMatches(RELATIVE_DOT_PATH, text, from, hasProtocol, matches);
+  if (hasSlash && text.indexOf("/", firstSlash + 1) !== -1) collectPatternMatches(UNIX_ABS_PATH, text, from, hasProtocol, matches);
+  if (hasSlash && text.includes("~/", from)) collectPatternMatches(HOME_PATH, text, from, hasProtocol, matches);
+}
+
+function scanLine(line: string, includePaths: boolean, includeUrls: boolean): PathMatch[] {
+  // Fast exit before ANSI stripping/prompt matching: every path and HTTP(S) URL contains '/' (or '\\' for paths).
+  if (includePaths ? !line.includes("/") && !line.includes("\\") : !line.includes("/")) return [];
   const text = stripAnsiForPrompt(line);
+  if (!text.trim()) return [];
   const promptPrefixLen = getShellPromptPrefixLength(text);
-  if (!text.trim() || promptPrefixLen >= text.length) return [];
+  if (promptPrefixLen >= text.length) return [];
 
   const matches: PathMatch[] = [];
-  for (const pattern of PATTERNS) {
-    pattern.lastIndex = 0;
+  if (includePaths) collectPathMatches(text, promptPrefixLen, matches);
+  if (includeUrls && text.includes("://", promptPrefixLen)) {
+    HTTP_URL_PATTERN.lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = pattern.exec(text)) !== null) {
+    while ((match = HTTP_URL_PATTERN.exec(text)) !== null) {
       if (match.index < promptPrefixLen) continue;
-      const raw = match[0];
-      if (raw.startsWith("/") && text.slice(Math.max(0, match.index - 6), match.index + raw.length).includes("://")) {
-        continue;
-      }
-      const pathText = trimPathEdges(raw);
-      if (!isValidPath(pathText, match.index, text)) continue;
-      const quoted =
-        (raw.startsWith('"') && raw.endsWith('"')) ||
-        (raw.startsWith("'") && raw.endsWith("'"));
-      const start = match.index + (quoted ? 1 : 0);
-      const end = start + pathText.length;
-      matches.push({ start, end, text: pathText });
+      const urlText = trimPathEdges(match[0]);
+      if (!isHttpUrl(urlText)) continue;
+      matches.push({ start: match.index, end: match.index + urlText.length, text: urlText });
     }
   }
-
   return mergeOverlapping(matches);
+}
+
+/** Scan a single terminal line for file-system paths. Paths split across wrapped lines are not linked (v1). */
+export function scanLineForPaths(line: string): PathMatch[] {
+  return scanLine(line, true, false);
 }
 
 /** Scan a single terminal line for http(s) URLs. */
 export function scanLineForUrls(line: string): PathMatch[] {
-  const text = stripAnsiForPrompt(line);
-  const promptPrefixLen = getShellPromptPrefixLength(text);
-  if (!text.trim() || promptPrefixLen >= text.length) return [];
-
-  const matches: PathMatch[] = [];
-  HTTP_URL_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = HTTP_URL_PATTERN.exec(text)) !== null) {
-    if (match.index < promptPrefixLen) continue;
-    const raw = match[0];
-    const urlText = trimPathEdges(raw);
-    if (!isHttpUrl(urlText)) continue;
-    matches.push({
-      start: match.index,
-      end: match.index + urlText.length,
-      text: urlText,
-    });
-  }
-
-  return mergeOverlapping(matches);
+  return scanLine(line, false, true);
 }
 
 export function scanLineForTerminalLinks(line: string): PathMatch[] {
-  return mergeOverlapping([...scanLineForPaths(line), ...scanLineForUrls(line)]);
+  return scanLine(line, true, true);
 }
 
 export function findPathAtColumn(line: string, col: number): PathMatch | null {
