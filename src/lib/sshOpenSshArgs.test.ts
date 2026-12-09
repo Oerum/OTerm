@@ -405,4 +405,27 @@ describe("buildTerminalLaunchCommand", () => {
     const cmd = buildTerminalLaunchCommand(badEnv, mockLibrary);
     expect(cmd).toContain("TOKEN=abcdef");
   });
+
+  it("quotes SSH command arguments safely for fish, elvish, and nu shells", () => {
+    const endpoint = defaultSshEndpoint({
+      id: "test-shells",
+      label: "Shell Quoting",
+      host: "example.com",
+      username: "root",
+      auth: { method: "agent" },
+      startupSnippet: "echo o\\'brien",
+    });
+
+    const fishCmd = buildTerminalLaunchCommand(endpoint, mockLibrary, "fish");
+    expect(fishCmd).toContain("'--' 'root@example.com'");
+    expect(fishCmd).toContain("'bash -lc \\'echo o\\\\\\'\\\\\\'\\'brien");
+
+    const elvishCmd = buildTerminalLaunchCommand(endpoint, mockLibrary, "elvish");
+    expect(elvishCmd).toContain("'--' 'root@example.com'");
+    expect(elvishCmd).toContain("'bash -lc ''echo o\\''\\''''brien");
+
+    const nuCmd = buildTerminalLaunchCommand(endpoint, mockLibrary, "nu");
+    expect(nuCmd).toContain("'--' 'root@example.com'");
+    expect(nuCmd).toContain(String.raw`"bash -lc 'echo o\\'\\''brien`);
+  });
 });

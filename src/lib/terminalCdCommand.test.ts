@@ -74,6 +74,20 @@ describe("buildTerminalCdCommand", () => {
     });
   });
 
+  describe("Fish, Nushell, and Elvish", () => {
+    it("quotes directories safely for fish, nu, and elvish", () => {
+      expect(buildTerminalCdCommand("/home/user/o\\'brien", "fish")).toBe(
+        "cd '/home/user/o\\\\\\'brien'",
+      );
+      expect(buildTerminalCdCommand("/home/user/o'brien", "nu")).toBe(
+        'cd "/home/user/o\'brien"',
+      );
+      expect(buildTerminalCdCommand("/home/user/o'brien", "elvish")).toBe(
+        "cd '/home/user/o''brien'",
+      );
+    });
+  });
+
   describe("empty or whitespace only cases", () => {
     it("returns empty string if input is empty or only newlines", () => {
       expect(buildTerminalCdCommand("")).toBe("");
