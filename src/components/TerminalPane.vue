@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "../lib/secureOpenUrl";
+import { formatTerminalDroppedPaths } from "../lib/shellQuote";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -5159,10 +5160,13 @@ onMounted(async () => {
           const rect = containerRef.value.getBoundingClientRect();
           const inBounds = rect.width > 0 && rect.height > 0 && pos.x >= rect.left && pos.x <= rect.right && pos.y >= rect.top && pos.y <= rect.bottom;
           if (inBounds && event.payload.paths.length > 0) {
-            const textToInsert = event.payload.paths.map(p => {
-              return p.includes(" ") ? `"${p}"` : p;
-            }).join(" ");
-            void forwardTerminalInput(textToInsert);
+            const textToInsert = formatTerminalDroppedPaths(
+              event.payload.paths,
+              isSshSession.value ? undefined : props.shellId,
+            );
+            if (textToInsert) {
+              void forwardTerminalInput(textToInsert);
+            }
           }
         }
       });

@@ -141,3 +141,41 @@ describe("findPathAtColumn", () => {
     expect(findPathAtColumn(line, 0)).toBeNull();
   });
 });
+
+describe("scanLine precondition edge cases", () => {
+  it("skips prompt paths when followed by plain commands and keeps trailing paths", () => {
+    expect(scanLineForTerminalLinks("user@host:/home/user/projects$ ls")).toEqual([]);
+    expect(scanLineForTerminalLinks("PS C:\\Users\\dev\\repo> ls")).toEqual([]);
+    const links = scanLineForTerminalLinks("PS C:\\Users\\dev\\repo> cat ./src/main.ts");
+    expect(links.map((l) => l.text)).toEqual(["./src/main.ts"]);
+  });
+
+  it("handles ANSI sequences and blank/non-path slash lines accurately", () => {
+    expect(scanLineForTerminalLinks("\x1b]133;A\x1b\\   ")).toEqual([]);
+    expect(scanLineForTerminalLinks("Compiling step 14/80 without paths")).toEqual([]);
+    expect(scanLineForUrls("See https:\x1b[0m//example.com/a/b").map((u) => u.text)).toEqual([
+      "https://example.com/a/b",
+    ]);
+  });
+
+  it("matches all path kinds and URLs together and returns fresh arrays", () => {
+    const line =
+      'open "C:\\Program Files\\a.txt" \'/var/log/syslog\' \\\\srv\\share\\f.txt D:/work/app.ts ./rel/file.ts /etc/nginx/nginx.conf ~/notes.md https://example.com/docs';
+    expect(scanLineForTerminalLinks(line).map((m) => m.text)).toEqual([
+      "C:\\Program Files\\a.txt",
+      "/var/log/syslog",
+      "\\\\srv\\share\\f.txt",
+      "D:/work/app.ts",
+      "./rel/file.ts",
+      "/etc/nginx/nginx.conf",
+      "~/notes.md",
+      "https://example.com/docs",
+    ]);
+
+    const emptyA = scanLineForTerminalLinks("plain line");
+    const emptyB = scanLineForTerminalLinks("another plain line");
+    expect(emptyA).not.toBe(emptyB);
+    emptyA.push({ start: 0, end: 1, text: "x" });
+    expect(scanLineForTerminalLinks("plain line")).toEqual([]);
+  });
+});
