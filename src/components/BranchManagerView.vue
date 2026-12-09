@@ -505,10 +505,26 @@ async function squashFromSelection() {
   await squashCommits(props.repoRoot, count, message.trim());
 }
 
-function runReset(mode: ResetMode) {
+function runReset(mode: ResetMode, targetHash = details.value?.hash) {
   resetMenuOpen.value = false;
-  if (!details.value) return;
-  void runAction(() => resetCommit(props.repoRoot, details.value!.hash, mode));
+  if (!targetHash || busy.value) return;
+  const shortHash = targetHash.slice(0, 7);
+  const execute = () =>
+    runAction(() => resetCommit(props.repoRoot, targetHash, mode), {
+      activityMessage: "Resetting branch…",
+      successMessage: `Reset branch (${mode}) to ${shortHash}`,
+    });
+  if (mode !== "hard") {
+    void execute();
+    return;
+  }
+  requestConfirm({
+    title: "Hard reset branch?",
+    message: `Reset current branch to ${shortHash} with --hard? All uncommitted working tree and staged changes will be permanently discarded.`,
+    confirmLabel: "Delete changes (--hard)",
+    dangerous: true,
+    onConfirm: execute,
+  });
 }
 
 function folderKey(section: string, label: string): string {
@@ -641,13 +657,15 @@ function onCommitContextCherryPick() {
 }
 
 function onCommitContextResetMixed() {
-  runReset('mixed');
+  const hash = commitContextTarget.value?.hash;
   closeCommitContextMenu();
+  runReset("mixed", hash);
 }
 
 function onCommitContextResetHard() {
-  runReset('hard');
+  const hash = commitContextTarget.value?.hash;
   closeCommitContextMenu();
+  runReset("hard", hash);
 }
 
 function onCommitContextCreateBranch() {
