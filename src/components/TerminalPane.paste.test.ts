@@ -8735,4 +8735,72 @@ return {
       term.dispose();
     }
   });
+
+  it("stages direct keyboard Agy 1.5.27 typing across shortcut-less footers, word-wrapped drafts, Ctrl+Backspace, and history recall", async () => {
+    const rule = "─".repeat(96);
+    const readyEmpty = "? for shortcuts".padEnd(68) + "plan · Gemini 4 Neon · xhigh";
+    const readyTyped = " ".repeat(68) + "plan · Gemini 4 Neon · xhigh";
+    const cancel = "esc to cancel".padEnd(68) + "plan · Gemini 4 Neon · xhigh";
+    const line1 = "Why does OTerm not correctly know what state agy is in?";
+    const line2 = "C:\\Users\\Filip\\AppData\\Local\\Temp\\oterm\\clipboard-paste\\479604be-9bfa-4319-8541-544c17bee8b9.png";
+
+    for (const scenario of ["wrapped-typing", "ctrl-backspace-wrapped", "history-recall-wrapped"] as const) {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100 });
+      const write = (value: string) => new Promise<void>((complete) => term.write(value, complete));
+      let stagedOnEnter = false;
+      const h = createPasteHarness({
+        agentId: "agy",
+        terminal: term,
+        inspectOnSchedule: true,
+        writeImpl: async (_session, data) => {
+          if (data === "\r") stagedOnEnter = h.tracker.hasStagedAgySubmission();
+        },
+      });
+      try {
+        await write("\x1b[2J\x1b[H" + [rule, ">", rule, readyEmpty].join("\r\n") + "\x1b[2;3H");
+        h.inspectLive();
+
+        if (scenario === "wrapped-typing") {
+          await h.send(`${line1} `);
+          await write("\x1b[2J\x1b[H" + [rule, `> ${line1} `, rule, readyTyped].join("\r\n") + `\x1b[2;${4 + line1.length}H`);
+          h.inspectLive();
+          await h.send(line2);
+          await write("\x1b[2J\x1b[H" + [rule, `> ${line1}`, `  ${line2}`, rule, readyTyped].join("\r\n") + `\x1b[3;${3 + line2.length}H`);
+          h.inspectLive();
+          expect(h.tracker.getAcknowledgedDraftState("session-a", 10)?.screenMatchLost).toBeUndefined();
+        } else if (scenario === "ctrl-backspace-wrapped") {
+          await h.send(`${line1} extra`);
+          await h.send("\x17");
+          await h.send(line2);
+          await write("\x1b[2J\x1b[H" + [rule, `> ${line1}`, `  ${line2}`, rule, readyTyped].join("\r\n") + `\x1b[3;${3 + line2.length}H`);
+          h.inspectLive();
+        } else {
+          await h.send("\x1b[A");
+          await write("\x1b[2J\x1b[H" + [rule, `> ${line1}`, `  ${line2}`, rule, readyTyped].join("\r\n") + `\x1b[3;${3 + line2.length}H`);
+          h.inspectLive();
+        }
+
+        await h.send("\r");
+        expect(stagedOnEnter, scenario).toBe(true);
+        await write(
+          "\x1b[2J\x1b[H" +
+          [`> ${line1}`, `  ${line2}`, "⣷  Calling MCP tool...", "└ Tip: Press ctrl+o to expand or collapse tool details.", rule, ">", rule, cancel].join("\r\n"),
+        );
+        h.inspectLive();
+        expect(h.tracker.snapshot().status, scenario).toBe("working");
+
+        await write(
+          "\x1b[2J\x1b[H" +
+          [`> ${line1}`, `  ${line2}`, "  Here is why OTerm stayed working.", rule, ">", rule, readyEmpty].join("\r\n"),
+        );
+        h.inspectLive();
+        expect(h.tracker.snapshot(), scenario).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+        expect(h.notifications, scenario).toEqual(["done"]);
+      } finally {
+        h.tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    }
+  });
 });

@@ -82,6 +82,44 @@ fn hook_schema_preserves_only_opaque_stable_correlation() {
         assert!(parse_hook(Provider::Codex, rejected).is_none());
     }
     assert!(Request::parse(br#"{"operation":"agent_hook","provider":"codex","event":"Stop","identity":{"provider_session_key":"invalid-raw-session","turn_key":null,"occurrence_key":null}}"#).is_none());
+
+    let (agy_submit_event, agy_first) = request(
+        Provider::Agy,
+        r#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":0,"initialNumSteps":4,"lastUserInput":"private-marker"}"#,
+    );
+    let (_, agy_next) = request(
+        Provider::Agy,
+        r#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":0,"initialNumSteps":9}"#,
+    );
+    let (agy_stop_event, agy_stop) = request(
+        Provider::Agy,
+        r#"{"hookEventName":"Stop","conversationId":"raw-session","executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#,
+    );
+    assert_eq!(agy_submit_event, ProviderEventKind::UserPromptSubmit);
+    assert_eq!(agy_stop_event, ProviderEventKind::Stop);
+    assert_eq!(
+        agy_first.provider_session_key,
+        agy_next.provider_session_key
+    );
+    assert_eq!(
+        agy_first.provider_session_key,
+        agy_stop.provider_session_key
+    );
+    assert!(agy_first.turn_key.is_some());
+    assert!(agy_first.occurrence_key.is_some());
+    assert_ne!(agy_first.turn_key, agy_next.turn_key);
+    assert!(agy_stop.turn_key.is_none());
+
+    for rejected in [
+        br#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":1,"initialNumSteps":4}"#.as_slice(),
+        br#"{"hookEventName":"PreInvocation","conversationId":"   ","invocationNum":0,"initialNumSteps":4}"#,
+        br#"{"hookEventName":"Stop","conversationId":"raw-session","terminationReason":"USER_CANCELED","fullyIdle":true}"#,
+        br#"{"hookEventName":"Stop","conversationId":"raw-session","terminationReason":"NO_TOOL_CALL","fullyIdle":false}"#,
+        br#"{"hookEventName":"Stop","conversationId":"raw-session","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#,
+        br#"{"hookEventName":"PostToolUse","conversationId":"raw-session"}"#,
+    ] {
+        assert!(parse_hook(Provider::Agy, rejected).is_none());
+    }
 }
 
 #[tokio::test]

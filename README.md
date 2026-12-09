@@ -99,7 +99,7 @@ OTerm checks standard install locations, including Windows standalone, WinGet an
 
 ### Optional provider status hooks
 
-Codex and Claude Code can send OTerm status observations from a local interactive pane. This works with Terminal MCP switched off. The helper exits silently and leaves the provider's approval and continuation decisions to the provider.
+Codex, Claude Code, and Antigravity CLI (`agy`) can send OTerm status observations from a local interactive pane. This works with Terminal MCP switched off. The helper exits silently (or prints `{}` for Antigravity CLI) and leaves the provider's approval and continuation decisions to the provider.
 
 For a project where you want these observations, merge the following `hooks` entries into **.codex/hooks.json**. Use the absolute path to the installed helper and keep the `--agent-hook codex` argument. Review and trust the entries in Codex's **/hooks** screen. [Codex hooks](https://developers.openai.com/codex/hooks)
 
@@ -126,6 +126,29 @@ For a project where you want these observations, merge the following `hooks` ent
 ```
 
 For Claude Code, merge the same three entries into **.claude/settings.local.json** and change each invocation to `--agent-hook claude`. On Windows use the PowerShell invocation shown above as the `command` and set `"shell": "powershell"` inside each hook. Remove `commandWindows` from the Claude entries. [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+
+For Antigravity CLI (`agy`), merge the following entry into **~/.gemini/config/hooks.json** (global) or **.agents/hooks.json** (workspace), replacing the helper path with your installed executable (on Windows, use `"\"C:\\Program Files\\OTerm\\oterm-terminal-mcp.exe\" --agent-hook agy"` since `agy` invokes hook commands via `cmd /c`):
+
+```json
+{
+  "oterm-status": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"/usr/bin/oterm-terminal-mcp\" --agent-hook agy",
+        "timeout": 2
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"/usr/bin/oterm-terminal-mcp\" --agent-hook agy",
+        "timeout": 2
+      }
+    ]
+  }
+}
+```
 
 These hooks report prompt submissions, permission requests, and Stop observations from a verified foreground process. OTerm uses opaque identifiers to associate an observation with its session and turn when the provider supplies those identifiers. Rendered terminal controls cover questions, observations without enough correlation, and providers without these hooks.
 

@@ -1673,6 +1673,11 @@ describe("agentStructuralMenu", () => {
       "? for shortcuts                                      plan · Gemini 3.1 Pro · l",
       "? for shortcuts                                      plan · Gemini 3.1 Pro ·",
       "? for shortcuts                                      plan · Gemini 3.",
+      "                                                     plan · Gemini 4 Neon · xhigh",
+      "auto · Gemini 4 Neon · xhigh",
+      "manual · Gemini 3.1 Pro · l",
+      "auto · Claude Sonnet 4.6 · high",
+      "auto · GPT-OSS 120B (Medium) · medium",
     ]) {
       expect(isStandaloneIdleComposerFooter(validFooter), `valid: ${validFooter}`).toBe(true);
     }
@@ -1712,6 +1717,11 @@ describe("agentStructuralMenu", () => {
       "  Run /help for details",
       "› Plan mode: research & plan only",
       "• See ? for shortcuts",
+      "esc to cancel                                        auto · Gemini 4 Neon · xhigh",
+      "esc to cancel · auto · Gemini 4 Neon · xhigh",
+      "  plan",
+      "  Gemini 4 Neon",
+      "  plan · Review Gemini 4 Neon notes",
     ]) {
       expect(isStandaloneIdleComposerFooter(ordinaryProse), `prose: ${ordinaryProse}`).toBe(false);
       expect(isCertifiedPassiveStatusRow(ordinaryProse), `passive-prose: ${ordinaryProse}`).toBe(

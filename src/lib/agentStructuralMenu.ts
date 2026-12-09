@@ -110,10 +110,12 @@ const STANDALONE_IDLE_FOOTER_BARE_MODE_RE =
   /^(?:plan\s+mode|manual\s+mode|accept\s+edits|bypass\s+permissions)$/i;
 const STANDALONE_IDLE_SHORTCUTS_SEGMENT_RE =
   /^(?:press\s+)?\?\s*for\s+shortcuts(?:\s*\([^)\n]{1,32}\))?$/i;
+const STANDALONE_IDLE_FOOTER_MODE_CHIP_RE =
+  /^(?:plan|manual|auto(?:-accept)?|normal|vim|default|yolo|ask)$/i;
 const STANDALONE_IDLE_FOOTER_COMPANION_RE =
-  /^(?:←\s*for\s+agents|(?:↑\/↓|▲\/▼)\s+(?:(?:for|to\s+browse|to\s+cycle|to\s+recall)\s+)?history|(?:f\d+|tab|esc|enter|space|(?:ctrl|alt|shift|cmd|meta)\+[a-z0-9]+)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{0,27}|⚠[\ufe0e\ufe0f]?\s*\d+\s+(?:warnings?|errors?)|plan|manual|auto(?:-accept)?|normal|vim|default|yolo|fast|low|medium|high|xhigh|max|[lmh])$/i;
+  /^(?:←\s*for\s+agents|(?:↑\/↓|▲\/▼)\s+(?:(?:for|to\s+browse|to\s+cycle|to\s+recall)\s+)?history|(?:f\d+|tab|esc|enter|space|(?:ctrl|alt|shift|cmd|meta)\+[a-z0-9]+)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{0,27}|⚠[\ufe0e\ufe0f]?\s*\d+\s+(?:warnings?|errors?)|plan|manual|auto(?:-accept)?|normal|vim|default|yolo|ask|fast|off|minimal|none|low|medium|high|xhigh|max|[lmh])$/i;
 const STANDALONE_IDLE_FOOTER_MODEL_SEGMENT_RE =
-  /^(?:(?:gemini|claude|gpt|codex|o[134]|sonnet|opus|haiku|deepseek|qwen|llama)(?:(?:[-.\s](?:v?\d+(?:[.-]\d+)*\.?|pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|exp|low|medium|high|xhigh|fast|default|latest|auto))|\s*\((?:low|medium|high|xhigh|fast|default|auto|thinking)\)){0,4}|[a-z][a-z0-9._-]{1,20}[\s-]\d+(?:\.\d+)+(?:[\s-](?:pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|low|medium|high|xhigh|fast)){0,2})$/i;
+  /^(?:(?:gemini|claude|gpt|codex|o[134]|sonnet|opus|haiku|deepseek|qwen|llama)(?:(?:[-.\s](?:v?\d+(?:[.-]\d+)*\.?|\d+b|pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|exp|oss|neon|carbon|ultra|low|medium|high|xhigh|fast|default|latest|auto|off|minimal|none))|\s*\((?:low|medium|high|xhigh|max|fast|default|auto|thinking|off|minimal|none)\)){0,4}|[a-z][a-z0-9._-]{1,20}[\s-]\d+(?:\.\d+)+(?:[\s-](?:pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|oss|neon|carbon|ultra|low|medium|high|xhigh|fast)){0,2})$/i;
 const PASSIVE_STATUS_GROUP_RE =
   /^[a-z0-9][a-z0-9._\s/-]{1,40}\s+[·•|]\s+(?:[^·•|\r\n]{1,32}\s+[·•|]\s+)?(?:[~./\\]|\S*(?:\/|\\)\S*)$/i;
 const MAX_EXTERNAL_FOOTER_SEMANTIC_CHARS = 220;
@@ -202,6 +204,8 @@ function parseStandaloneIdleComposerFooter(text: string): ParsedIdleComposerFoot
 
   let hasStrong = false;
   let hasBareMode = false;
+  let hasModeChip = false;
+  let hasModelSegment = false;
   let hasCompanion = false;
   let hasShortcuts = false;
   let chromeSegmentCount = 0;
@@ -223,6 +227,7 @@ function parseStandaloneIdleComposerFooter(text: string): ParsedIdleComposerFoot
     for (const rawSeg of rawSegments) {
       const seg = rawSeg.trim();
       if (!seg) return null;
+      if (/^(?:esc|ctrl\+c)\s+to\s+(?:cancel|interrupt|stop)$/i.test(seg)) return null;
       chromeSegmentCount += 1;
       if (STANDALONE_IDLE_FOOTER_STRONG_SEGMENT_RE.test(seg)) {
         hasStrong = true;
@@ -231,11 +236,13 @@ function parseStandaloneIdleComposerFooter(text: string): ParsedIdleComposerFoot
         }
       } else if (STANDALONE_IDLE_FOOTER_BARE_MODE_RE.test(seg)) {
         hasBareMode = true;
-      } else if (
-        STANDALONE_IDLE_FOOTER_COMPANION_RE.test(seg) ||
-        STANDALONE_IDLE_FOOTER_MODEL_SEGMENT_RE.test(seg) ||
-        /^gemini 4 (?:neon|carbon)$/i.test(seg)
-      ) {
+      } else if (STANDALONE_IDLE_FOOTER_MODEL_SEGMENT_RE.test(seg)) {
+        hasModelSegment = true;
+        hasCompanion = true;
+      } else if (STANDALONE_IDLE_FOOTER_COMPANION_RE.test(seg)) {
+        if (STANDALONE_IDLE_FOOTER_MODE_CHIP_RE.test(seg)) {
+          hasModeChip = true;
+        }
         hasCompanion = true;
       } else {
         return null;
@@ -245,6 +252,9 @@ function parseStandaloneIdleComposerFooter(text: string): ParsedIdleComposerFoot
 
   if (hasStrong) return { hasShortcuts };
   if (hasBareMode && (chromeSegmentCount === 1 || hasCompanion)) {
+    return { hasShortcuts: false };
+  }
+  if (groups.length === 1 && hasModeChip && hasModelSegment) {
     return { hasShortcuts: false };
   }
   return null;

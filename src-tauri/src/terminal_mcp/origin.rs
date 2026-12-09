@@ -21,6 +21,7 @@ impl Origin {
         let agent = match provider {
             Provider::Claude => Agent::Claude,
             Provider::Codex => Agent::Codex,
+            Provider::Agy => Agent::Agy,
         };
         (self.agent.1 == agent).then_some(self.agent.0)
     }
@@ -145,6 +146,11 @@ mod tests {
         let old = payload(&origin, Provider::Claude).unwrap();
         assert_eq!(Some(&old), payload(&origin, Provider::Claude).as_ref());
         assert!(payload(&origin, Provider::Codex).is_none());
+        assert!(payload(&origin, Provider::Agy).is_none());
+        origin.agent.1 = Agent::Agy;
+        assert!(payload(&origin, Provider::Agy).is_some());
+        assert!(payload(&origin, Provider::Claude).is_none());
+        origin.agent.1 = Agent::Claude;
         origin.agent.0.started += 1;
         let new = payload(&origin, Provider::Claude).unwrap();
         assert_ne!(old["agentInstanceKey"], new["agentInstanceKey"]);

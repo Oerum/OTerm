@@ -154,6 +154,29 @@ describe("buildSessionRadar", () => {
     });
     expect(dirtyIdle.attention).toBe("dirty-git");
     expect(dirtyIdle.statusLabel).toBe("Agy · main · 2");
+
+    const idleWithMcpChild = buildSessionRadar({
+      ...base,
+      activeAgentId: "agy",
+      agentDisplayName: "Agy",
+      agentStatus: "idle",
+      activeProcessCmd: "nuget.mcp.server",
+    });
+    expect(idleWithMcpChild.attention).toBe("idle-agent");
+    expect(idleWithMcpChild.statusLabel).toBe("Agy");
+
+    const dirtyIdleWithMcpChild = buildSessionRadar({
+      ...base,
+      activeAgentId: "agy",
+      agentDisplayName: "Agy",
+      agentStatus: "idle",
+      activeProcessCmd: "nuget.mcp.server",
+      gitIsRepo: true,
+      gitBranch: "main",
+      gitChangedFiles: 2,
+    });
+    expect(dirtyIdleWithMcpChild.attention).toBe("dirty-git");
+    expect(dirtyIdleWithMcpChild.statusLabel).toBe("Agy · main · 2");
   });
 
   it("prioritizes running process over dirty git and hides git diff when clean", () => {

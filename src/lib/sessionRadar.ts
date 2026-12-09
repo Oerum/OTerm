@@ -97,7 +97,7 @@ function resolveAttention(
   if (agentDisplay === "done") return "done-agent";
   if (hasUnseenNotification) return "unseen-output";
   if (agentDisplay === "working") return "working-agent";
-  if (processCmd) return "running-process";
+  if (!agentDisplay && processCmd) return "running-process";
   if (dirty) return "dirty-git";
   if (agentDisplay === "idle") return "idle-agent";
   return "none";

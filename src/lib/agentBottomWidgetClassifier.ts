@@ -177,20 +177,35 @@ const STRICT_WORKING_TIMER_LINE_RE =
 // Narrowly admits ASCII `*` (U+002A) only in this provider-shaped single-gerund ellipsis grammar — never in generic bullets or summaries.
 const CLAUDE_WHIMSICAL_WORKING_RE =
   /^\s*[│┃]?\s*[·✢✳✶✻✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒*]\s+[A-Z][a-zA-Z\u00C0-\u024F'-]{2,31}ing(?:…|\.{3})(?:\s*\([^)\n]{1,60}\))?\s*[│┃]?\s*$/;
-// Agy braille spinner lines include `⣷ Generating...` and `⣯ Running command...`.
-// Narrowly anchored to start-of-line braille glyph + status verb so prose mentions never match.
+// Agy braille spinner lines include `⣷ Generating...`, `⣯ Running command...`, `⣷  Calling MCP tool...`,
+// and `⢿  Running command... 5s`. Narrowly anchored to start-of-line braille glyph + status verb so prose never matches.
 const AGY_BRAILLE_WORKING_RE =
-  /^\s*[│┃]?\s*[\u282f\u287f\u28bf\u28df\u28ef\u28f7\u28fb\u28fd\u28fe]\s+(?:generating|working|thinking|planning|reasoning|running(?:\s+command)?|executing|streaming|searching|reading|editing|analyzing|compacting)(?:…|\.{3})?(?:\s*\([^)\n]{1,60}\))?\s*[│┃]?\s*$/i;
+  /^\s*[│┃]?\s*[\u282f\u287f\u28bf\u28df\u28ef\u28f7\u28fb\u28fd\u28fe]\s+(?:generating|working|thinking|planning|reasoning|running(?:\s+(?:command|tool|hook))?|executing|streaming|searching(?:\s+\S+)?|reading(?:\s+\S+)?|writing(?:\s+\S+)?|editing(?:\s+\S+)?|updating(?:\s+\S+)?|creating(?:\s+\S+)?|deleting(?:\s+\S+)?|listing(?:\s+\S+)?|exploring(?:\s+\S+)?|fetching(?:\s+\S+)?|analyzing|compacting|calling(?:\s+(?:mcp\s+)?tools?)?|waiting(?:\s+for\s+[\w\s-]{1,32})?|loading(?:\s+\S+)?|connecting(?:\s+\S+)?|preparing(?:\s+\S+)?|synthesizing)(?:…|\.{3})?(?:\s*(?:\([^)\n]{1,60}\)|(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s))?\s*[│┃]?\s*$/i;
 // Agy/Gemini active cancel footer anchored at col 0 directly beneath a bordered `>` composer
 // (e.g. `esc to cancel          plan · Gemini 3.1 Pro · l`). Never matches picker/approval hints.
 const AGY_BORDERED_CANCEL_FOOTER_RE =
   /^esc\s+to\s+cancel(?:\s{2,}\S.*|\s*[·•|—–]\s*\S.*|\s*)$/i;
 const AGY_SUBMITTED_PROMPT_RE = /^[❯›>]\s+\S/;
 const AGY_INDENTED_REPLY_LINE_RE = /^  \S/;
-const AGY_COLLAPSED_COMMAND_RE = /^●\s+(running|ran)\s+\((.+)\)\s+\(ctrl\+o to expand\)$/i;
-const AGY_REASONING_SPINNER_RE = /^[⠯⡿⢿⣟⣯⣷⣻⣽⣾] {2,}\S.{0,119}(?:…|\.{3})\s+\d+(?:\.\d+)?s$/;
+const AGY_EXPAND_HINT_SUFFIX_RE = /\s+\(ctrl\+o to expand\)$/i;
+const AGY_COMMAND_BODY_RE = /^[●○]\s+(running|ran)\s+\((.+)\)$/i;
+const AGY_TOOL_SUMMARY_RE =
+  /^[●○]\s+(?:(exploring|calling|editing|creating|deleting|reading|searching|listing|fetching|updating|writing)|(explored|called|edited|created|deleted|read|searched|listed|fetched|updated|wrote))\s+\S/i;
+const AGY_TIP_LINE_RE = /^└\s+Tip:\s+\S/i;
+const AGY_THOUGHT_HEADER_RE = /^(?:[▾▸○●]\s+)?Thought\s+for\s+\d+(?:\.\d+)?\s*[smh]\b/i;
+const AGY_REASONING_SPINNER_RE =
+  /^[⠯⡿⢿⣟⣯⣷⣻⣽⣾] {2,}\S.{0,119}(?:…|\.{3})\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/;
 const AGY_CANCELLED_REPLY_RE =
   /^\s*(?:(?:request|generation|operation|turn|response)\s+cancell?ed|cancell?ed(?:\s+by\s+user)?|interrupted(?:\s+by\s+user)?|aborted)\b[.!]?\s*$/i;
+
+function isAgyCommandRow(text: string): boolean {
+  return AGY_COMMAND_BODY_RE.test(text.replace(AGY_EXPAND_HINT_SUFFIX_RE, ""));
+}
+
+function readAgyToolSummaryRow(text: string): { running: boolean } | null {
+  const match = AGY_TOOL_SUMMARY_RE.exec(text);
+  return match ? { running: Boolean(match[1]) } : null;
+}
 
 export function isSubstantiveAgyStatusRow(text: string): boolean {
   return !/^[\s│┃]|[│┃]\s*$/.test(text) && (AGY_BRAILLE_WORKING_RE.test(text) || AGY_REASONING_SPINNER_RE.test(text));
@@ -201,8 +216,10 @@ function isAgySpinnerRow(text: string): boolean {
 }
 
 function isAgyReplyChrome(text: string): boolean {
+  const unwrapped = unwrapBoxedRow(text).replace(/\s*[│┃]$/, "");
   return isAgySpinnerRow(text) || isWorkingFooterChromeLine(text) ||
-    AGY_COLLAPSED_COMMAND_RE.test(unwrapBoxedRow(text).replace(/\s*[│┃]$/, ""));
+    isAgyCommandRow(unwrapped) || AGY_TOOL_SUMMARY_RE.test(unwrapped) ||
+    AGY_TIP_LINE_RE.test(unwrapped) || AGY_THOUGHT_HEADER_RE.test(unwrapped);
 }
 const WORKING_CHROME_SEGMENT_RE =
   /^(?:esc\s+to\s+(?:interrupt|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop)|tab\s+to\s+queue|press\s+esc\s+to\s+(?:interrupt|stop)|(?:(?:[⏵⏸▸▶][\ufe0e\ufe0f]?)+\s*)?(?:manual|plan|auto(?:-accept)?|normal|vim|insert|default|yolo|accept\s+edits?|bypass\s+permissions?)(?:\s+mode)?(?:\s+(?:on|off))?(?:\s*\([^)\n]{1,32}\))?|(?:[←→↑↓]|shift\+tab|ctrl\+[a-z]|alt\+[a-z]|esc|tab|\?)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{1,28}|(?:[↑↓]\s*)?\d+(?:\.\d+)?k?\s*tokens?|\d+%\s*context\s+left|\d+\s*[smh](?:\s+\d+\s*[sm])?|thought\s+for\s+\d+\s*[smh](?:\s+\d+\s*[sm])?|working|thinking|planning|reasoning|running|executing|generating|streaming|searching|reading|editing|analyzing|compacting|calling\s+tool|waiting\s+for\s+tool)$/i;
@@ -1532,12 +1549,49 @@ export function readAgyRowEligibility(fence: AgyFence, text: string): { fence: A
   return { fence, eligible: fence === null && !isQuotedOrToolOutputLine(text) };
 }
 
-export function readAgyToolRow(text: string): { hash: string; running: boolean } | null {
-  const command = AGY_COLLAPSED_COMMAND_RE.exec(text);
-  return command ? {
-    hash: hashEvidenceText(command[2]!),
+export interface AgyToolFingerprint {
+  hash: string;
+  prefixLen: number | null;
+  prefixHash: string | null;
+}
+
+export interface AgyToolRowInfo extends AgyToolFingerprint {
+  running: boolean;
+  /** Verify whether a previously captured (possibly ellipsis-truncated) tool preview matches this row. */
+  matchesPrior(prior: AgyToolFingerprint): boolean;
+}
+
+const MIN_TRUNCATED_TOOL_PREFIX_LEN = 8;
+
+export function readAgyToolRow(text: string): AgyToolRowInfo | null {
+  const command = AGY_COMMAND_BODY_RE.exec(text.replace(AGY_EXPAND_HINT_SUFFIX_RE, ""));
+  if (!command) return null;
+  const body = command[2]!;
+  const hash = hashEvidenceText(body);
+  let prefixLen: number | null = null;
+  let prefixHash: string | null = null;
+  if (body.endsWith("...") && body.length - 3 >= MIN_TRUNCATED_TOOL_PREFIX_LEN) {
+    prefixLen = body.length - 3;
+    prefixHash = hashEvidenceText(body.slice(0, prefixLen));
+  } else if (body.endsWith("…") && body.length - 1 >= MIN_TRUNCATED_TOOL_PREFIX_LEN) {
+    prefixLen = body.length - 1;
+    prefixHash = hashEvidenceText(body.slice(0, prefixLen));
+  }
+  return {
+    hash,
+    prefixLen,
+    prefixHash,
     running: command[1]!.toLowerCase() === "running",
-  } : null;
+    matchesPrior(prior) {
+      if (prior.hash === hash) return true;
+      return Boolean(
+        prior.prefixLen !== null &&
+        prior.prefixHash !== null &&
+        body.length >= prior.prefixLen &&
+        hashEvidenceText(body.slice(0, prior.prefixLen)) === prior.prefixHash,
+      );
+    },
+  };
 }
 
 export function observeAgyTurnRows(prepared: PreparedLiveScreenAnalysis): AgyTurnRows {
@@ -1647,15 +1701,27 @@ function extractAnchoredCompletionEvidenceAbove(
     if (isQuotedOrToolOutputLine(entry.text)) {
       continue;
     }
+    let isAgyNonReplyChrome = false;
     if (isAgyProvider && !entry.startsWrapped) {
       if (readAgyBoundaryKind(entry.text) === "cancel") return null;
       const command = readAgyToolRow(entry.text);
       if (command) {
+        isAgyNonReplyChrome = true;
         if (lastAgyCommandIdx === -1) lastAgyCommandIdx = i;
         hasRunningAgyTool ||= command.running;
+      } else {
+        const toolSummary = readAgyToolSummaryRow(entry.text);
+        if (toolSummary) {
+          isAgyNonReplyChrome = true;
+          if (lastAgyCommandIdx === -1) lastAgyCommandIdx = i;
+          hasRunningAgyTool ||= toolSummary.running;
+        } else if (AGY_THOUGHT_HEADER_RE.test(entry.text) || AGY_TIP_LINE_RE.test(entry.text)) {
+          isAgyNonReplyChrome = true;
+        }
       }
     }
     if (
+      !isAgyNonReplyChrome &&
       i >= scanFloor && baseY + entry.startRawIdx > replyAfter && lastAgyCommandIdx === -1 &&
       !entry.startsWrapped &&
       (COMPLETED_SUMMARY_LINE_RE.test(entry.text) ||
