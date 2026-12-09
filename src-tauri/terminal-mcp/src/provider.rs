@@ -1,7 +1,7 @@
 use crate::{endpoint, Request};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -15,6 +15,7 @@ pub const HOOK_DEADLINE: Duration = Duration::from_millis(if cfg!(windows) { 800
 pub enum Provider {
     Claude,
     Codex,
+    Agy,
 }
 
 impl Provider {
@@ -22,6 +23,7 @@ impl Provider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
         }
     }
 }
@@ -89,9 +91,86 @@ struct HookInput<'a> {
     agent_transcript_path: Option<serde::de::IgnoredAny>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyHookInput<'a> {
+    #[serde(borrow)]
+    hook_event_name: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    conversation_id: std::borrow::Cow<'a, str>,
+    invocation_num: Option<u64>,
+    initial_num_steps: Option<u64>,
+    #[serde(borrow)]
+    termination_reason: Option<std::borrow::Cow<'a, str>>,
+    fully_idle: Option<bool>,
+    continuation_active: Option<bool>,
+}
+
+fn parse_agy_hook(bytes: &[u8]) -> Option<Request> {
+    let input: AgyHookInput<'_> = serde_json::from_slice(bytes).ok()?;
+    let valid_id = |id: &str| !id.trim().is_empty() && id.len() <= 256;
+    if !valid_id(&input.conversation_id) {
+        return None;
+    }
+
+    let provider_session_key = opaque_key(
+        b"provider-session",
+        &[
+            Provider::Agy.id().as_bytes(),
+            input.conversation_id.as_bytes(),
+        ],
+    );
+    let session = provider_session_key.as_bytes();
+
+    match input.hook_event_name.as_ref() {
+        "PreInvocation" => {
+            if input.invocation_num != Some(0) {
+                return None;
+            }
+            let turn_key = input.initial_num_steps.map(|steps| {
+                let step_str = steps.to_string();
+                opaque_key(b"provider-turn", &[session, step_str.as_bytes()])
+            });
+            let occurrence_key = turn_key
+                .as_ref()
+                .map(|turn| opaque_key(b"submit", &[session, turn.as_bytes()]));
+            Some(Request::AgentHook {
+                provider: Provider::Agy,
+                event: ProviderEventKind::UserPromptSubmit,
+                identity: HookIdentity {
+                    provider_session_key,
+                    turn_key,
+                    occurrence_key,
+                },
+            })
+        }
+        "Stop" => {
+            if input.fully_idle == Some(false)
+                || input.continuation_active == Some(true)
+                || input.termination_reason.as_deref() == Some("USER_CANCELED")
+            {
+                return None;
+            }
+            Some(Request::AgentHook {
+                provider: Provider::Agy,
+                event: ProviderEventKind::Stop,
+                identity: HookIdentity {
+                    provider_session_key,
+                    turn_key: None,
+                    occurrence_key: None,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_hook(provider: Provider, bytes: &[u8]) -> Option<Request> {
     if bytes.len() > MAX_HOOK_INPUT {
         return None;
+    }
+    if provider == Provider::Agy {
+        return parse_agy_hook(bytes);
     }
     let input: HookInput<'_> = serde_json::from_slice(bytes).ok()?;
     let valid_id = |id: &str| !id.trim().is_empty() && id.len() <= 256;
@@ -111,6 +190,7 @@ pub(crate) fn parse_hook(provider: Provider, bytes: &[u8]) -> Option<Request> {
     let turn = match provider {
         Provider::Claude => input.prompt_id,
         Provider::Codex => input.turn_id,
+        Provider::Agy => unreachable!(),
     };
     let turn_key = turn
         .filter(|id| valid_id(id))
@@ -150,6 +230,7 @@ pub fn run_hook(provider: &str) {
     let provider = match provider {
         "claude" => Provider::Claude,
         "codex" => Provider::Codex,
+        "agy" => Provider::Agy,
         _ => return,
     };
     let deadline = Instant::now() + HOOK_DEADLINE;
@@ -160,11 +241,16 @@ pub fn run_hook(provider: &str) {
             forward_hook(provider, deadline);
             let _ = finished.send(());
         })
-        .is_err()
+        .is_ok()
     {
-        return;
+        let _ = wait.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
-    let _ = wait.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if provider == Provider::Agy {
+        // Antigravity CLI parses hook stdout strictly as protojson; emit an empty valid object.
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"{}\n");
+        let _ = out.flush();
+    }
 }
 
 fn forward_hook(provider: Provider, deadline: Instant) {

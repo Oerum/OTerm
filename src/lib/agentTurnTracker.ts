@@ -16,6 +16,7 @@ import {
   readAgyToolRow,
   type AgyFence,
   type AgyMenuDisplayRange,
+  type AgyToolFingerprint,
   type AgyTurnBoundary,
   type AgyTurnRow,
   type AgyTurnRows,
@@ -671,8 +672,8 @@ interface GeometryAnchor {
 
 type AgyRowMarker = AgyTurnRow & { marker: XtermMarkerLike | null };
 type AgyPrompt = ReturnType<typeof readAgyPrompt>;
-type AgyTool = AgyTurnRow & { running: boolean };
-type AgyToolPrefix = { count: number; digest: string };
+type AgyTool = AgyTurnRow & AgyToolFingerprint & { running: boolean };
+type AgyToolPrefix = { count: number; digest: string; items: readonly AgyToolFingerprint[] };
 type AgyRowFingerprint = { length: number; hash: string };
 type AgyPreceding = AgyRowFingerprint & { baseY: number };
 type AgyReplayPrefix = { preceding: AgyPreceding; used: boolean };
@@ -766,6 +767,101 @@ type StagedAgySubmission = {
   working: boolean;
 };
 const AGY_EXTRA_PROOF_ROWS = 64;
+const MAX_AGY_PREFIX_ITEMS = 64;
+
+function matchesWrappedAgyLine(
+  entries: readonly StructuralMenuRow[],
+  startRowIdx: number,
+  endRowIdx: number,
+  expected: string,
+  firstFrag: string,
+): number {
+  if (!expected.startsWith(firstFrag)) return -1;
+  let pos = firstFrag.length;
+  let rowIdx = startRowIdx;
+  while (pos < expected.length) {
+    rowIdx += 1;
+    if (rowIdx > endRowIdx) return -1;
+    const cont = entries[rowIdx]!;
+    const prev = entries[rowIdx - 1]!;
+    if (cont.startRawIdx !== prev.endRawIdx + 1 || !cont.text.startsWith("  ")) return -1;
+    const frag = cont.text.slice(2);
+    if (!frag.length) return -1;
+    if (expected.startsWith(frag, pos)) {
+      pos += frag.length;
+      continue;
+    }
+    let nextPos = pos;
+    let matched = false;
+    while (nextPos < expected.length && expected[nextPos] === " ") {
+      nextPos += 1;
+      if (expected.startsWith(frag, nextPos)) {
+        pos = nextPos + frag.length;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return -1;
+  }
+  return rowIdx;
+}
+
+/**
+ * Linear O(N) verification that an Agy bordered editable span is an exact character-for-character
+ * word-wrap or line-wrap of `draftLines` (handling Ink's explicit `isWrapped: false` 2-space
+ * hanging-indent wraps on both single-line and multiline prompts).
+ */
+function matchesWrappedAgyDraft(
+  entries: readonly StructuralMenuRow[],
+  span: { startIdx: number; endIdx: number; isMultiline: boolean },
+  draftLines: readonly string[],
+): boolean {
+  if (!span.isMultiline || draftLines.length === 0 || span.startIdx < 0 || span.endIdx >= entries.length || span.startIdx >= span.endIdx) {
+    return false;
+  }
+  let didWrap = false;
+  let rowIdx = span.startIdx;
+  const headRow = entries[rowIdx]!;
+  const headMatch = /^[❯›>](?: |$)/.exec(headRow.text);
+  if (!headMatch) return false;
+  const headFrag = headRow.text.slice(headMatch[0].length);
+  const firstExpected = draftLines[0]!.trimEnd();
+  if (!firstExpected) {
+    if (headFrag.length > 0) return false;
+  } else {
+    const nextRowIdx = matchesWrappedAgyLine(entries, rowIdx, span.endIdx, firstExpected, headFrag);
+    if (nextRowIdx === -1) return false;
+    if (nextRowIdx > rowIdx) didWrap = true;
+    rowIdx = nextRowIdx;
+  }
+
+  let expectedBlanks = 0;
+  for (let draftIdx = 1; draftIdx < draftLines.length; draftIdx += 1) {
+    const expected = draftLines[draftIdx]!.trimEnd();
+    if (!expected) {
+      expectedBlanks += 1;
+      continue;
+    }
+    rowIdx += 1;
+    if (rowIdx > span.endIdx) return false;
+    const row = entries[rowIdx]!;
+    const prev = entries[rowIdx - 1]!;
+    if (row.startRawIdx - prev.endRawIdx - 1 !== expectedBlanks || !row.text.startsWith("  ")) return false;
+    expectedBlanks = 0;
+    const firstFrag = row.text.slice(2);
+    if (!firstFrag.length) return false;
+    const nextRowIdx = matchesWrappedAgyLine(entries, rowIdx, span.endIdx, expected, firstFrag);
+    if (nextRowIdx === -1) return false;
+    if (nextRowIdx > rowIdx) didWrap = true;
+    rowIdx = nextRowIdx;
+  }
+  if (!didWrap || rowIdx !== span.endIdx) return false;
+  if (expectedBlanks > 0) {
+    const next = entries[span.endIdx + 1];
+    if (!next || next.startRawIdx - entries[span.endIdx]!.endRawIdx - 1 !== expectedBlanks) return false;
+  }
+  return true;
+}
 
 function hashAgyAuthoredRow(authored: AgyAuthored, text: string, head: boolean): string | null {
   if (!authored.projected) return hashAgyAnchor(text);
@@ -777,7 +873,7 @@ function newAgyScan(
   nextRow: number, prompt: AgyPrompt | null = null, recovering = false, authored: AgyAuthored | null = null,
 ): AgyProofScan {
   return {
-    nextRow, prompt, pending: null, prefix: { count: 0, digest: "" }, latest: null,
+    nextRow, prompt, pending: null, prefix: { count: 0, digest: "", items: [] }, latest: null,
     earlierToolRunning: false, fence: null, cancelled: false, recovering, authored,
     authoredCount: prompt ? authored?.tail.length ?? 0 : 0,
     authoredEnd: prompt ? nextRow - 1 : -1,
@@ -1367,24 +1463,17 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       fingerprintAgyRows(origin.row - origin.witness.length, origin.row, physical) === origin.witness.hash;
   }
 
-  function readAgyAuthored(
-    prepared: ReturnType<typeof prepareLiveScreenAnalysis>, rows: AgyTurnRows, draft: AcknowledgedDraftRef | null,
+  function buildAgyAuthoredFromSpan(
+    prepared: ReturnType<typeof prepareLiveScreenAnalysis>, rows: AgyTurnRows, trailingBlanks = 0,
   ): AgyAuthored | null {
-    if (!draft || draft.screenMatchLost || draft.uncertainEdit || draft.unretained || !rows.readyInput) return null;
+    if (!rows.readyInput) return null;
     const span = prepared.analysis.editableSpan;
     if (!span) return null;
     const entries = prepared.logicalEntries;
     const first = entries[span.startIdx]!;
     const last = entries[span.endIdx]!;
-    if (last.endRawIdx - first.startRawIdx >= AGY_EXTRA_PROOF_ROWS ||
+    if (last.endRawIdx + trailingBlanks - first.startRawIdx >= AGY_EXTRA_PROOF_ROWS ||
         first.startRawIdx + (prepared.screen.baseY ?? 0) !== rows.readyInput.absRow) return null;
-    if (draft.lines.length > 1 ? !prepared.analysis.matchedAcknowledgedDraft
-      : span.isMultiline || first.text.replace(/^[❯›>] /, "") !== draft.lines[0]?.trimEnd()) return null;
-
-    let trailingBlanks = 0;
-    for (let i = draft.lines.length - 1; i > 0 && !draft.lines[i]!.trim(); i -= 1) trailingBlanks += 1;
-    if (last.endRawIdx + trailingBlanks - first.startRawIdx >= AGY_EXTRA_PROOF_ROWS) return null;
-
     const tail: { hash: string; blanks: number }[] = [];
     for (let i = span.startIdx + 1; i <= span.endIdx; i += 1) {
       const row = entries[i]!;
@@ -1395,6 +1484,25 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       tail,
       trailingBlanks,
     };
+  }
+
+  function readAgyAuthored(
+    prepared: ReturnType<typeof prepareLiveScreenAnalysis>, rows: AgyTurnRows, draft: AcknowledgedDraftRef | null,
+  ): AgyAuthored | null {
+    if (!draft || draft.screenMatchLost || draft.uncertainEdit || draft.unretained || !rows.readyInput) return null;
+    const span = prepared.analysis.editableSpan;
+    if (!span) return null;
+    const first = prepared.logicalEntries[span.startIdx]!;
+    const matched = draft.lines.length > 1
+      ? (prepared.analysis.matchedAcknowledgedDraft || matchesWrappedAgyDraft(prepared.logicalEntries, span, draft.lines))
+      : (!span.isMultiline
+          ? first.text.replace(/^[❯›>] /, "") === draft.lines[0]?.trimEnd()
+          : matchesWrappedAgyDraft(prepared.logicalEntries, span, draft.lines));
+    if (!matched) return null;
+
+    let trailingBlanks = 0;
+    for (let i = draft.lines.length - 1; i > 0 && !draft.lines[i]!.trim(); i -= 1) trailingBlanks += 1;
+    return buildAgyAuthoredFromSpan(prepared, rows, trailingBlanks);
   }
 
   function projectAgyAuthored(
@@ -1558,7 +1666,17 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
           draft.lines.some(line => line.trim()) &&
           opts.confirmEmptyField?.(prepared);
         const pendingOnEmpty = Boolean(unseen && opts.pendingInput?.firstEditOnEmpty && reuse);
-        const authored = readAgyAuthored(prepared, rows, draft) ?? (completeEmpty ? hashAgyAuthoredLines(draft.lines) : null);
+        const liveFramedMultiline = Boolean(
+          !opts.pendingInput &&
+          rows.readyInput &&
+          prepared.analysis.editableSpan?.isMultiline &&
+          prepared.analysis.menu === null &&
+          !prepared.analysis.hasAmbiguousClippedMenu &&
+          (!draft || (draft.uncertainEdit && !draft.screenMatchLost && !draft.unretained)),
+        );
+        const authored = readAgyAuthored(prepared, rows, draft) ??
+          (completeEmpty ? hashAgyAuthoredLines(draft.lines) : null) ??
+          (liveFramedMultiline ? buildAgyAuthoredFromSpan(prepared, rows) : null);
         if (authored || pendingOnEmpty || (!prepared.analysis.editableSpan?.isMultiline && (draft?.lines.length ?? 0) <= 1)) {
           const projected = opts.pendingInput ? projectAgyAuthored(opts.pendingInput, draft, context, pendingOnEmpty) : null;
           if (!opts.pendingInput || (projected && (!rows.readyInput || authored))) {
@@ -1876,13 +1994,36 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (!scan.prompt) return scan.recovering && (boundary === "cancel" || tool) ? null : "eligible";
     if (boundary === "cancel") scan.cancelled = true;
     if (tool) {
-      const prefix = { count: scan.prefix.count + 1, digest: hashAgyAnchor(scan.prefix.digest + tool.hash) };
+      const expectedItem = expected && scan.prefix.count < expected.items.length
+        ? expected.items[scan.prefix.count] : undefined;
+      if (expectedItem && !tool.matchesPrior(expectedItem)) return null;
+      const canonicalHash = expectedItem ? expectedItem.hash : tool.hash;
+      const itemFingerprint: AgyToolFingerprint = {
+        hash: canonicalHash,
+        prefixLen: expectedItem ? expectedItem.prefixLen : tool.prefixLen,
+        prefixHash: expectedItem ? expectedItem.prefixHash : tool.prefixHash,
+      };
+      const items = scan.prefix.items.length < MAX_AGY_PREFIX_ITEMS
+        ? [...scan.prefix.items, itemFingerprint] : scan.prefix.items;
+      const prefix: AgyToolPrefix = {
+        count: scan.prefix.count + 1,
+        digest: hashAgyAnchor(scan.prefix.digest + canonicalHash),
+        items,
+      };
       if (expected && prefix.count === expected.count && prefix.digest !== expected.digest) return null;
       if (recoveredTools && expected && prefix.count > expected.count && recoveredTools.has(tool.hash)) return null;
-      recoveredTools?.add(tool.hash);
+      recoveredTools?.add(canonicalHash);
+      if (tool.hash !== canonicalHash) recoveredTools?.add(tool.hash);
       scan.prefix = prefix;
       scan.earlierToolRunning ||= scan.latest?.running ?? false;
-      scan.latest = { ...tool, absRow: start, endRow: end };
+      scan.latest = {
+        hash: tool.hash,
+        prefixLen: tool.prefixLen,
+        prefixHash: tool.prefixHash,
+        running: tool.running,
+        absRow: start,
+        endRow: end,
+      };
     }
     return "eligible";
   }
@@ -2444,7 +2585,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     const tool = visible.latest;
     const renderedTool = tool ? readEntry(tool.absRow) : null;
     const command = renderedTool ? readAgyToolRow(renderedTool.text) : null;
-    if (tool && (!command || command.hash !== tool.hash)) return null;
+    if (tool && (!command || !command.matchesPrior(tool))) return null;
 
     const boundary = {
       promptHash: prompt.promptHash, promptAbsRow: prompt.absRow, promptEndAbsRow: visible.authoredEnd,
@@ -2638,7 +2779,9 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (acknowledgedDraft) acknowledgedDraft.matchedSingle = undefined;
     const newCols = Number.isFinite(rawCols) ? Math.max(0, Math.floor(rawCols)) : 0;
     const newRows = Number.isFinite(rawRows) ? Math.max(0, Math.floor(rawRows)) : 0;
-    const colsShrunk = lastKnownTerminalCols > 0 && newCols > 0 && newCols < lastKnownTerminalCols;
+    const prevCols = lastKnownTerminalCols;
+    const colsShrunk = prevCols > 0 && newCols > 0 && newCols < prevCols;
+    const sameColsResize = prevCols > 0 && newCols === prevCols;
     lastKnownTerminalCols = newCols;
 
     const activeBuffer = term.buffer.active;
@@ -2655,32 +2798,66 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       normalBuffer.length >= newRows + scrollbackCap ||
       normalBuffer.baseY >= scrollbackCap;
 
-    if (!normalAtCapacity && activeBuffer.type === "normal" && (activeAgy.turn || stagedAgy?.ownership.turn)) {
+    if (!normalAtCapacity && activeBuffer.type === "normal" &&
+        (activeAgy.turn || stagedAgy?.ownership.turn ||
+          (sameColsResize && (activeAgy.acquisition || stagedAgy?.ownership.acquisition)))) {
       const screen = captureXtermLiveBottomScreen(term);
       const entries = prepareLiveScreenAnalysis(screen).logicalEntries;
       agyScroll?.dispose();
       agyScroll = undefined;
       clearAgyReady();
+      let preservedSameColsOwner = false;
       for (const owner of [activeAgy, stagedAgy?.ownership]) {
         if (!owner) continue;
-        const prompt = owner.turn?.prompt;
-        const marker = prompt?.marker;
-        const entry = marker && !marker.isDisposed && entries.find((line) =>
-          !line.startsWrapped && line.startRawIdx === marker.line - activeBuffer.baseY,
-        );
-        if (prompt && marker && entry && hashAgyAnchor(entry.text) === prompt.hash) {
-          // Reflow may move a live marker. Only retain a complete echo positively re-read
-          // at its new position. The old decoder and tool markers cannot survive reflow.
-          prompt.marker = null;
-          invalidateAgyOwnership(owner);
-          prompt.marker = marker;
-          prompt.absRow = marker.line;
-          prompt.endRow = activeBuffer.baseY + entry.endRawIdx;
-        } else {
-          invalidateAgyOwnership(owner);
+        const turn = owner.turn;
+        if (turn) {
+          const prompt = turn.prompt;
+          const marker = prompt.marker;
+          const preservedVertical = Boolean(
+            sameColsResize &&
+            !turn.awaitingFullRedraw &&
+            !turn.redraw &&
+            marker && !marker.isDisposed && marker.line === prompt.absRow &&
+            turn.watermark && !turn.watermark.isDisposed && turn.watermark.line === turn.start &&
+            (!turn.tool || (turn.tool.marker && !turn.tool.marker.isDisposed && turn.tool.marker.line === turn.tool.absRow)),
+          );
+          if (preservedVertical) {
+            // Height-only resize at identical width does not reflow normal-buffer rows.
+            turn.preceding = null;
+            preservedSameColsOwner = true;
+            continue;
+          }
+          const entry = marker && !marker.isDisposed && entries.find((line) =>
+            !line.startsWrapped && line.startRawIdx === marker.line - activeBuffer.baseY,
+          );
+          if (marker && entry && hashAgyAnchor(entry.text) === prompt.hash) {
+            // Reflow may move a live marker. Only retain a complete echo positively re-read
+            // at its new position. The old decoder and tool markers cannot survive reflow.
+            prompt.marker = null;
+            invalidateAgyOwnership(owner);
+            prompt.marker = marker;
+            prompt.absRow = marker.line;
+            prompt.endRow = activeBuffer.baseY + entry.endRawIdx;
+          } else {
+            invalidateAgyOwnership(owner);
+          }
+        } else if (owner.acquisition) {
+          const acq = owner.acquisition;
+          if (sameColsResize && !acq.preWorkErase && acq.cols === newCols &&
+              acq.marker && !acq.marker.isDisposed && acq.marker.line === acq.row) {
+            acq.rows = newRows;
+            acq.pristine = null;
+            acq.preceding = null;
+            preservedSameColsOwner = true;
+          } else {
+            invalidateAgyOwnership(owner);
+          }
         }
       }
-      if (stagedAgy && !stagedAgy.ownership.turn?.prompt.marker) cancelAgySubmission();
+      if (stagedAgy && !stagedAgy.ownership.turn?.prompt.marker && !stagedAgy.ownership.acquisition?.marker) {
+        cancelAgySubmission();
+      }
+      if (preservedSameColsOwner) mountAgyScroll(term);
     } else {
       invalidateAgyMarkers();
     }
@@ -2878,14 +3055,25 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       tail === rows.entries[rows.entries.length - 3] && entry.endRawIdx < tail.startRawIdx &&
       screen.cursorY >= entry.startRawIdx && screen.cursorY <= tail.endRawIdx &&
       (raw?.hardFieldStart ?? Infinity) <= entry.startRawIdx && (raw?.hardFieldEnd ?? -1) >= lower.startRawIdx;
-    if (matchedAcknowledgedDraft) draft.hasMatchedScreen = true;
-    if (single || (matchedAcknowledgedDraft && (ready || status === "working"))) {
+    const wrappedMatch = Boolean(
+      ready &&
+      !menu &&
+      !hasAmbiguousClippedMenu &&
+      editableSpan &&
+      rows.readyInput &&
+      !draft.uncertainEdit &&
+      !draft.screenMatchLost &&
+      !draft.unretained &&
+      matchesWrappedAgyDraft(prepared.logicalEntries, editableSpan, draft.lines),
+    );
+    if (matchedAcknowledgedDraft || wrappedMatch) draft.hasMatchedScreen = true;
+    if (single || ((matchedAcknowledgedDraft || wrappedMatch) && (ready || status === "working"))) {
       if (receipt) receipt.seenRendered = true;
       if (single) draft.matchedSingle = true;
       return;
     }
     if (empty && receipt && !receipt.seenRendered && !draft.hasMatchedScreen && !draft.matchedSingle) return;
-    if (!matchedAcknowledgedDraft && (draft.matchedSingle && (empty || occupied || differentMultiline) ||
+    if (!matchedAcknowledgedDraft && !wrappedMatch && (draft.matchedSingle && (empty || occupied || differentMultiline) ||
         (!draft.uncertainEdit && draft.hasMatchedScreen) ||
         status === "working" || status === "needs_approval" || status === "needs_input" || status === "blocked")) {
       draft.matchedSingle = undefined;
@@ -4058,7 +4246,20 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (prepared) observeAgyDraftReceipt(prepared, agyRows, classified?.status);
     if (liveAgy && classified?.status !== "idle" && !clippedReady) clearAgyReady();
     if (activeDraft) {
-      if (prepared?.analysis.matchedAcknowledgedDraft && !activeDraft.screenMatchLost) {
+      const matchedWrappedDraft = Boolean(
+        liveAgy &&
+        !activeDraft.screenMatchLost &&
+        !activeDraft.uncertainEdit &&
+        !activeDraft.unretained &&
+        prepared &&
+        agyRows?.readyTop != null &&
+        agyRows.readyInput &&
+        prepared.analysis.editableSpan &&
+        prepared.analysis.menu === null &&
+        !prepared.analysis.hasAmbiguousClippedMenu &&
+        matchesWrappedAgyDraft(prepared.logicalEntries, prepared.analysis.editableSpan, activeDraft.lines),
+      );
+      if ((prepared?.analysis.matchedAcknowledgedDraft || matchedWrappedDraft) && !activeDraft.screenMatchLost) {
         activeDraft.hasMatchedScreen = true;
       } else if (
         classified?.status === "working" ||

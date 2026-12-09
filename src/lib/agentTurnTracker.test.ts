@@ -9904,4 +9904,206 @@ describe("createAgentTurnTracker end-to-end and partial provider hook flows", ()
       }
     }
   });
+
+  it("tracks Agy 1.5.27 non-empty footers, MCP spinners, hollow/expanded tool rows, tips, and /plan turns end to end", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100, scrollback: 240 });
+    let clock = 20_000;
+    const tracker = createAgentTurnTracker({ now: () => clock });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+    const rule = "─".repeat(96);
+    const readyEmpty = "? for shortcuts".padEnd(68) + "plan · Gemini 4 Neon · xhigh";
+    const readyTyped = " ".repeat(68) + "plan · Gemini 4 Neon · xhigh";
+    const cancelFooter = "esc to cancel".padEnd(68) + "plan · Gemini 4 Neon · xhigh";
+    const context = { sessionId: "agy-1527", generation: 1, roleIncarnation: 0 };
+    const frame = (rows: string[], footer: string, editor: string[] = [">"]) =>
+      [...rows, rule, ...editor, rule, footer].join("\r\n");
+
+    try {
+      tracker.onAgentChanged("agy");
+      await write(frame([], readyEmpty));
+      expect(inspect().snapshot.status).toBe("idle");
+
+      // Typing into Agy's prompt hides `? for shortcuts`, leaving only `plan · Gemini 4 Neon · xhigh`.
+      const promptText = "Check why Agy stays working";
+      tracker.onAcknowledgedDraftInput(promptText, context);
+      await write("\x1b[2J\x1b[H" + frame([], readyTyped, [`> ${promptText}`]) + `\x1b[2;${3 + promptText.length}H`);
+      expect(inspect().snapshot.status).toBe("idle");
+      expect(tracker.getAcknowledgedDraftState(context.sessionId, context.generation)?.screenMatchLost).toBeUndefined();
+
+      const token = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+
+      // Working with Agy 1.5.27 formats: Explored summary, hollow ○ Running (truncated), MCP spinner, and Tip row.
+      const truncatedRunning = '○ Running (rg -n "AgentHook|Provider::|Agy" src-tauri/ crat...) (ctrl+o to expand)';
+      const expandedRan = '● Ran (rg -n "AgentHook|Provider::|Agy" src-tauri/ crates/ 2>$null)';
+      await write(
+        "\x1b[2J\x1b[H" +
+        frame([
+          `> ${promptText}`,
+          "● Explored 3 files (provider_event.rs, read_terminal.json, list_terminals.json)",
+          truncatedRunning,
+          "⣷  Calling MCP tool...",
+          "└ Tip: Press ctrl+o to expand or collapse tool details.",
+        ], cancelFooter),
+      );
+      expect(inspect().snapshot.status).toBe("working");
+
+      // Completed tool summaries without a reply must NOT forge premature Done.
+      const toolOnlyScreen = screen([
+        `> ${promptText}`,
+        "● Explored 3 files (provider_event.rs, read_terminal.json, list_terminals.json)",
+        "○ Called 2 MCP tools (oterm-terminals/list_terminals, oterm-terminals/read_terminal)",
+        expandedRan,
+        rule, ">", rule, readyEmpty,
+      ]);
+      expect(classifyLiveBottomWidget("agy", toolOnlyScreen)?.completionEvidence).toBeUndefined();
+
+      // Transition Running -> Ran (dropping `(ctrl+o to expand)` and expanding truncated preview) + long bullet reply.
+      const longReply = [
+        "▾ Thought for 5s, 162 tokens",
+        ...Array.from({ length: 24 }, (_, i) => `  • Finding ${i + 1}: verified Agy 1.5.27 state transition.`),
+      ];
+      await write(
+        "\x1b[6A\r\x1b[J" +
+        expandedRan + "\r\n" +
+        frame(longReply, readyEmpty),
+      );
+      const snap = captureXtermLiveBottomScreen(term);
+      expect(snap.baseY).toBeGreaterThan(0);
+      expect(snap.lines.some((line) => line.includes(promptText))).toBe(false);
+      const finished = tracker.onScreenSnapshot(snap);
+      expect(finished.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(finished.actionableNotification?.kind).toBe("done");
+
+      // Second consecutive turn via `/plan ...` slash command + >60s duration spinner.
+      const slashPrompt = "/plan Fix Agy status tracking";
+      tracker.onAcknowledgedDraftInput(slashPrompt, context);
+      const composerPromptRow1Based = term.buffer.active.cursorY - 1;
+      await write("\x1b[3A\r\x1b[J" + frame([], readyTyped, [`> ${slashPrompt}`]) + `\x1b[${composerPromptRow1Based};${3 + slashPrompt.length}H`);
+      inspect();
+      const slashToken = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, { kind: "slash" });
+      expect(slashToken).not.toBeNull();
+      tracker.onSlashCommand({ ...context, token: slashToken });
+      clock += 400;
+      await write("\x1b[1A\r\x1b[J" + frame([`> ${slashPrompt}`, "⢿  Running command... 1m 5s"], cancelFooter));
+      expect(inspect().snapshot.status).toBe("working");
+      clock += 2000;
+      await write("\x1b[4A\r\x1b[J" + frame(["  Plan ready for review."], readyEmpty));
+      const slashDone = inspect();
+      expect(slashDone.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(slashDone.actionableNotification?.kind).toBe("done");
+    } finally {
+      tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it("stages word-wrapped single-line Agy drafts and preserves offscreen ownership across vertical-only resize", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100, scrollback: 240 });
+    const tracker = createAgentTurnTracker({ now: () => 30_000 });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+    const rule = "─".repeat(96);
+    const readyEmpty = "? for shortcuts".padEnd(68) + "plan · Gemini 4 Neon · xhigh";
+    const readyTyped = " ".repeat(68) + "plan · Gemini 4 Neon · xhigh";
+    const cancelFooter = "esc to cancel".padEnd(68) + "plan · Gemini 4 Neon · xhigh";
+    const context = { sessionId: "agy-wrap", generation: 1, roleIncarnation: 0 };
+    const line1 = "Why does OTerm not correctly know what state agy is in?";
+    const line2 = "C:\\Users\\Filip\\AppData\\Local\\Temp\\oterm\\clipboard-paste\\479604be-9bfa-4319-8541-544c17bee8b9.png";
+    const fullPrompt = `${line1} ${line2}`;
+
+    try {
+      tracker.onAgentChanged("agy");
+      await write([rule, ">", rule, readyEmpty].join("\r\n") + "\x1b[2;3H");
+      inspect();
+
+      // Simulate direct typing on line 1, then pasting a long path that Ink word-wraps with 2-space indent (`isWrapped: false`).
+      tracker.onAcknowledgedDraftInput(`${line1} `, context);
+      await write("\x1b[2J\x1b[H" + [rule, `> ${line1} `, rule, readyTyped].join("\r\n") + `\x1b[2;${4 + line1.length}H`);
+      inspect();
+      tracker.onAcknowledgedDraftInput(line2, context);
+      await write("\x1b[2J\x1b[H" + [rule, `> ${line1}`, `  ${line2}`, rule, readyTyped].join("\r\n") + `\x1b[3;${3 + line2.length}H`);
+      inspect();
+      expect(tracker.getAcknowledgedDraftState(context.sessionId, context.generation)?.screenMatchLost).toBeUndefined();
+      expect(tracker.getAcknowledgedDraftLines(context.sessionId, context.generation)).toEqual([fullPrompt]);
+
+      const token = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+
+      // Echo wrapped prompt + long working output pushing prompt offscreen, then vertical-only resize (same cols=100).
+      const filler = Array.from({ length: 26 }, (_, i) => `  Progress line ${i + 1}.`);
+      await write(
+        "\x1b[2J\x1b[H" +
+        [`> ${line1}`, `  ${line2}`, ...filler, "⣷  Calling MCP tool...", rule, ">", rule, cancelFooter].join("\r\n"),
+      );
+      expect(inspect().snapshot.status).toBe("working");
+      expect(term.buffer.active.baseY).toBeGreaterThan(2);
+
+      // Height-only resize keeps cols=100 -> normal-buffer rows do not reflow -> ownership stays valid.
+      term.resize(100, 30);
+      await write("\x1b[4A\r\x1b[J" + ["  Final answer after vertical resize.", rule, ">", rule, readyEmpty].join("\r\n"));
+      const done = inspect();
+      expect(done.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(done.actionableNotification?.kind).toBe("done");
+    } finally {
+      tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it("completes an Agy turn via optional PreInvocation + unkeyed Stop hooks even after a mid-turn width resize", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 180 });
+    const tracker = createAgentTurnTracker({ now: () => 40_000 });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+    const rule = "─".repeat(76);
+    const ready = "? for shortcuts".padEnd(48) + "auto · Gemini 4 Neon · xhigh";
+    const cancel = "esc to cancel".padEnd(48) + "auto · Gemini 4 Neon · xhigh";
+
+    try {
+      tracker.onAgentChanged("agy");
+      await write([rule, ">", rule, ready].join("\r\n"));
+      expect(inspect().snapshot.status).toBe("idle");
+
+      tracker.onProviderEvent({
+        agentId: "agy",
+        type: "UserPromptSubmit",
+        agentInstanceKey: "agy-inst-1",
+        providerSessionKey: "agy-conv-1",
+        turnKey: "agy-turn-steps-4",
+        occurrenceKey: "agy-submit-steps-4",
+      });
+      expect(tracker.snapshot().status).toBe("working");
+
+      const body = Array.from({ length: 28 }, (_, i) => `  Streamed reply line ${i + 1}.`);
+      await write("\x1b[2J\x1b[H" + ["> Audit repository", ...body, "⣷  Calling MCP tool...", rule, ">", rule, cancel].join("\r\n"));
+      expect(inspect().snapshot.status).toBe("working");
+
+      // Width resize invalidates clipped Agy screen markers, but hook correlation remains bound.
+      term.resize(79, 24);
+      await write("\x1b[4A\r\x1b[J" + [rule, ">", rule, ready].join("\r\n"));
+      expect(inspect().snapshot.status).toBe("working");
+
+      // Agy Stop hook (unkeyed, matching conversation) settles the turn cleanly to Done.
+      const stopped = tracker.onProviderEvent({
+        agentId: "agy",
+        type: "Stop",
+        agentInstanceKey: "agy-inst-1",
+        providerSessionKey: "agy-conv-1",
+        turnKey: null,
+        occurrenceKey: null,
+      });
+      expect(stopped.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(stopped.actionableNotification?.kind).toBe("done");
+    } finally {
+      tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
 });
