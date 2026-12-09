@@ -57,6 +57,17 @@ describe("quoteForShell", () => {
       expect(quoteForShell("", "pwsh")).toBe("''");
       expect(quoteForShell("it's\\a $(test)", "elvish")).toBe("'it''s\\a $(test)'");
     });
+
+    it("doubles Unicode smart single quotes in PowerShell without altering them in Elvish", () => {
+      const smartPayload = "a\u2018b\u2019c\u201ad\u201b; calc #";
+      expect(quoteForShell(smartPayload, "pwsh")).toBe(
+        "'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201b; calc #'",
+      );
+      expect(quoteForShell(smartPayload, "powershell")).toBe(
+        "'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201b; calc #'",
+      );
+      expect(quoteForShell(smartPayload, "elvish")).toBe(`'${smartPayload}'`);
+    });
   });
 
   describe("Fish", () => {
@@ -117,10 +128,15 @@ describe("formatTerminalDroppedPaths", () => {
     expect(
       formatTerminalDroppedPaths(["C:\\Program Files\\o'brien"], "pwsh"),
     ).toBe("'C:\\Program Files\\o''brien'");
+    expect(
+      formatTerminalDroppedPaths(["C:\\Users\\o\u2019brien; calc #"], "pwsh"),
+    ).toBe("'C:\\Users\\o\u2019\u2019brien; calc #'");
   });
 
-  it("ignores empty entries and handles empty lists", () => {
+  it("ignores empty and control-character-only entries and handles empty lists", () => {
     expect(formatTerminalDroppedPaths([], "bash")).toBe("");
-    expect(formatTerminalDroppedPaths(["", "/tmp/file.txt"], "bash")).toBe("'/tmp/file.txt'");
+    expect(formatTerminalDroppedPaths(["", "\r\n\x1b", "/tmp/file.txt"], "bash")).toBe(
+      "'/tmp/file.txt'",
+    );
   });
 });
