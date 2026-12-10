@@ -1,4 +1,4 @@
-import { submitAgentComposerText, type WriteTerminal } from "./agentComposerSubmit";
+import { sanitizeComposerText, submitAgentComposerText, type WriteTerminal } from "./agentComposerSubmit";
 import { sameSourceControlAgentTarget, type SourceControlAgentTarget } from "./sourceControlAgent";
 import { parseDetectedCliAgentId } from "./terminalAgentReconcile";
 
@@ -26,12 +26,13 @@ export async function sendTerminalAgentPrompt(
     if (context.hasPendingInput()) throw new Error("Finish the current terminal input before sending.");
   };
   try {
-    if (!text.trim()) throw new Error("There is no prompt to send.");
+    const sanitized = sanitizeComposerText(text).trim();
+    if (!sanitized) throw new Error("There is no prompt to send.");
     assertCurrent();
     if (lock.sending || context.composerBusy()) throw new Error("Finish sending or dictating before sending to the agent.");
     assertNoPendingInput();
     lock.sending = ownsLock = true;
-    await submitAgentComposerText(expected.sessionId, expected.agentId, text, async (sessionId, data) => {
+    await submitAgentComposerText(expected.sessionId, expected.agentId, sanitized, async (sessionId, data) => {
       assertCurrent();
       if (sessionId !== expected.sessionId || parseDetectedCliAgentId(await context.detect(sessionId)) !== expected.agentId) {
         throw new Error("The running CLI agent could not be confirmed.");

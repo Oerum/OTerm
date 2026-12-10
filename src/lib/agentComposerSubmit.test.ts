@@ -106,6 +106,43 @@ describe("submitAgentComposerText", () => {
     );
     expect(write.mock.calls[1][1]).toBe("\r");
   });
+
+  it("strips bracketed-paste escapes, unsafe control chars, and normalizes CR before PTY writes", async () => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    await submitAgentComposerText(
+      "sess",
+      "codex",
+      "alpha\x1b[201~\x1b\x1b[201~[201~\x9b201~\rbeta\x03\x1b[31m\tgamma\x7f",
+      write,
+    );
+
+    expect(write.mock.calls).toEqual([
+      ["sess", `${BRACKETED_PASTE_START}alpha[201~\nbeta[31m\tgamma${BRACKETED_PASTE_END}`],
+      ["sess", "\r"],
+    ]);
+
+    write.mockClear();
+    await submitAgentComposerText("sess", "amp", "status\rnext", write);
+    expect(write.mock.calls).toEqual([
+      ["sess", `${BRACKETED_PASTE_START}status\nnext${BRACKETED_PASTE_END}`],
+      ["sess", "\r"],
+    ]);
+
+    write.mockClear();
+    await submitTerminalComposerText("sess", "first\rsecond\x1b[201~\x03", write);
+    expect(write.mock.calls).toEqual([
+      ["sess", `${BRACKETED_PASTE_START}first\nsecond${BRACKETED_PASTE_END}`],
+      ["sess", "\r"],
+    ]);
+
+    write.mockClear();
+    await submitTerminalComposerText("sess", "\x1b[201~\x03\x1b", write);
+    expect(write).not.toHaveBeenCalled();
+
+    expect(formatAgentComposerMessage("prompt", ["/tmp/a\r\n\x1b[201~\x03.png", "\r\x03"])).toBe(
+      "prompt\n/tmp/a[201~.png",
+    );
+  });
 });
 
 describe("insertAgentPromptText", () => {
@@ -136,6 +173,26 @@ describe("insertAgentPromptText", () => {
     expect(write.mock.calls[0][1]).toBe(
       `${BRACKETED_PASTE_START}C:\\Users\\Filip Pictures\\shot.png${BRACKETED_PASTE_END}`,
     );
+  });
+
+  it("strips bracketed-paste escapes, unsafe control chars, and normalizes CR before inserting", async () => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    await insertAgentPromptText("sess", "gemini", "\x1b[201~\x9b201~\x03\x7f", write);
+    expect(write).not.toHaveBeenCalled();
+
+    await insertAgentPromptText(
+      "sess",
+      "gemini",
+      "alpha\x1b[201~\rbeta\x03\x9b201~\tgamma",
+      write,
+    );
+    expect(write.mock.calls).toEqual([
+      ["sess", `${BRACKETED_PASTE_START}alpha\nbeta\tgamma${BRACKETED_PASTE_END}`],
+    ]);
+
+    write.mockClear();
+    await insertAgentPromptText("sess", "gemini", "safe\x03\x1b[201~path.png", write);
+    expect(write.mock.calls).toEqual([["sess", "safepath.png"]]);
   });
 });
 

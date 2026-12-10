@@ -268,4 +268,35 @@ describe("AgentComposer shared draft lifetime", () => {
     expect(draft.text).toBe("");
     expect(submitted).toEqual(["claude --model sonnet"]);
   });
+
+  it("strips control characters in insertText and skips control-only strings", () => {
+    const composerRef = ref<{ insertText?: (text: string) => void } | null>(null);
+    const root = testNode("root");
+    const app = testRenderer.createApp(
+      defineComponent(() => () =>
+        h(Composer, {
+          ref: composerRef,
+          paneId: target.paneId,
+          sessionId: target.sessionId,
+          agentId: target.agentId,
+          cwd: target.cwd,
+        }),
+      ),
+    );
+    app.provide(ssrContextKey, { modules: new Set() });
+    mounted.push(app);
+    app.mount(root);
+
+    const draft = getAgentComposerDraft(target.paneId);
+    expect(typeof composerRef.value?.insertText).toBe("function");
+
+    composerRef.value?.insertText?.("\r\n\x1b\x03");
+    expect(draft.text).toBe("");
+
+    composerRef.value?.insertText?.("/repo/alpha\r\n\x1b[201~\x03beta.ts");
+    expect(draft.text).toBe("/repo/alpha[201~beta.ts");
+
+    composerRef.value?.insertText?.("\x7f\x9b");
+    expect(draft.text).toBe("/repo/alpha[201~beta.ts");
+  });
 });
