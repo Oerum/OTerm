@@ -15,7 +15,7 @@ const UNSAFE_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
 
 export type WriteTerminal = (sessionId: string, data: string) => Promise<void>;
 
-function sanitizeComposerText(text: string): string {
+export function sanitizeComposerText(text: string): string {
   return text
     .replace(BRACKETED_PASTE_SEQUENCE_RE, "")
     .replace(COMPOSER_NEWLINE_RE, "\n")
@@ -113,7 +113,7 @@ export async function insertAgentPromptText(
   text: string,
   write: WriteTerminal,
 ): Promise<void> {
-  const trimmed = text.trim();
+  const trimmed = sanitizeComposerText(text).trim();
   if (!trimmed) return;
 
   if (usesBracketedPasteForInsert(trimmed)) {

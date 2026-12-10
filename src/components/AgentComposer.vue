@@ -420,6 +420,7 @@ async function fetchMentionSuggestions(query: string) {
         ...entry,
         relativePath: formatMentionPath(entry.path, props.cwd),
       }))
+      .filter((entry) => entry.relativePath.length > 0)
       .slice(0, 30);
 
     suggestions.value = items;

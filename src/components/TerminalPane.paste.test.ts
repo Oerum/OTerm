@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import paneSource from "./TerminalPane.vue?raw";
 import {
   insertAgentPromptText,
+  sanitizeComposerText,
   submitAgentComposerText,
   submitTerminalComposerText,
 } from "../lib/agentComposerSubmit";
@@ -322,6 +323,7 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     emit: () => {},
     isAgentExitCommand,
     insertAgentPromptText,
+    sanitizeComposerText,
     submitAgentComposerText,
     submitTerminalComposerText,
     sendTerminalAgentPrompt,
@@ -694,17 +696,16 @@ describe("Agy submission evidence at the physical PTY write", () => {
     const frame = (body: string[], working = false, editor = ">") => [
       ...body, rail, editor, rail, working ? "esc to cancel" : "? for shortcuts",
     ].join("\r\n") + `\x1b[${body.length + 2};${editor === ">" ? 3 : editor.length + 1}H`;
-    for (const route of ["raw", "composer", "source", "fifo", "native", "sync-only", "occupied before paste", "wrong echo", "clipboard wire mismatch"]) {
+    for (const route of ["raw", "composer", "source", "fifo", "native", "sync-only", "occupied before paste", "wrong echo", "sanitized clipboard paste"]) {
       const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80 });
       const write = (value: string) => new Promise<void>(complete => term.write(value, complete));
       const staged: boolean[] = [];
       let captures = 0;
       let canSend = route !== "fifo";
-      const dirtyPaste = paste.replace("Report", "\x1b[201~Report");
       const h = createPasteHarness({ agentId: agent, terminal: term, sourceControlTarget: target, canSendImpl: () => canSend,
         onCapture: () => { captures += 1; }, writeImpl: async (_session, data) => {
         if (data === "\r") staged.push(h.tracker.hasStagedAgySubmission());
-        else expect(data).toBe(route === "clipboard wire mismatch" ? dirtyPaste : paste);
+        else expect(data).toBe(paste);
       } });
       try {
         await write(clear + frame([], false, route === "occupied before paste" ? "> Foreign draft" : ">"));
@@ -721,7 +722,7 @@ describe("Agy submission evidence at the physical PTY write", () => {
         }
         else {
           if (route === "sync-only") h.tracker.syncAcknowledgedDraft(text, text.length, scope);
-          else if (route === "native" || route === "clipboard wire mismatch") {
+          else if (route === "native" || route === "sanitized clipboard paste") {
             const insertion = h.shortcutPaste();
             await tick();
             h.clipboardQueue[0]!.resolve(route === "native" ? text : text.replace("Report", "\x1b[201~Report"));
@@ -732,7 +733,7 @@ describe("Agy submission evidence at the physical PTY write", () => {
           expect(h.notifications).toEqual([]);
           await h.send("\r");
         }
-        const qualified = route !== "sync-only" && route !== "occupied before paste" && route !== "clipboard wire mismatch";
+        const qualified = route !== "sync-only" && route !== "occupied before paste";
         expect(staged, route).toEqual([qualified]);
         if (route === "raw" || route === "fifo") expect(captures, route).toBe(2);
         if (route === "composer" || route === "source") expect(captures, route).toBe(3);
@@ -5432,6 +5433,7 @@ describe("TerminalPane clipboard paste ordering and generation isolation", () =>
         readAgyLaunchLiteral,
         isAgentExitCommand,
         insertAgentPromptText,
+        sanitizeComposerText,
         submitAgentComposerText,
         submitTerminalComposerText,
         sendTerminalAgentPrompt,
@@ -5936,6 +5938,7 @@ return {
             ? (c.trim().split(/\s+/)[0]!.toLowerCase() as CliAgentId)
             : null,
         insertAgentPromptText,
+        sanitizeComposerText,
         submitAgentComposerText,
         submitTerminalComposerText,
         sendTerminalAgentPrompt,
@@ -6411,6 +6414,7 @@ return {
         commandHasAgentPromptArg,
         readAgyLaunchLiteral,
         isAgentExitCommand,
+        sanitizeComposerText,
         submitAgentComposerText,
         submitTerminalComposerText,
         queryTerminalActiveAgent: async (sessionId: string) =>
@@ -8816,6 +8820,29 @@ return {
 
       expect(await h.appendToPrompt("/repo/alpha\r\x1b[201~\x03\x9bbeta.txt", { requirePathInteractions: false })).toBe(true);
       expect(h.writes.map((w) => w.data)).toEqual(["/repo/alpha[201~beta.txt"]);
+    } finally {
+      h.tracker.dispose();
+      term.dispose();
+    }
+  });
+
+  it("strips control sequences and bracketed-paste escapes from native agent clipboard pastes", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 12, cols: 80 });
+    const h = createPasteHarness({ agentId: "codex", terminal: term });
+    try {
+      const emptyPaste = h.shortcutPaste();
+      await tick();
+      h.clipboardQueue[0]!.resolve("\x1b[201~\x03\x9b201~");
+      expect(await emptyPaste).toBe(false);
+      expect(h.writes).toEqual([]);
+
+      const dirtyPaste = h.shortcutPaste();
+      await tick();
+      h.clipboardQueue[1]!.resolve("alpha\x1b[201~\rbeta\x03\x9b201~gamma");
+      expect(await dirtyPaste).toBe(true);
+      expect(h.writes.map((w) => w.data)).toEqual([
+        "\x1b[200~alpha\nbetagamma\x1b[201~",
+      ]);
     } finally {
       h.tracker.dispose();
       term.dispose();

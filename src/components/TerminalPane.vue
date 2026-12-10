@@ -117,6 +117,7 @@ import {
 } from "../lib/agentComposerAttachments";
 import {
   insertAgentPromptText,
+  sanitizeComposerText,
   submitAgentComposerText,
   submitTerminalComposerText,
 } from "../lib/agentComposerSubmit";
@@ -1257,7 +1258,7 @@ function inspectLiveAgentWriteSurface(
 }
 
 async function submitFromAgentComposer(text: string): Promise<void> {
-  const trimmed = text.trim();
+  const trimmed = sanitizeComposerText(text).trim();
   const sessionId = localSessionId.value;
   const generation = bootstrapGeneration;
   if (!trimmed || !isInputGenerationCurrent(sessionId, generation, true)) {
@@ -3896,7 +3897,9 @@ async function insertAcknowledgedAgentText(
   agentId: CliAgentId,
   text: string,
   isStillCurrent: () => boolean,
-) {
+): Promise<boolean> {
+  const sanitized = sanitizeComposerText(text).trim();
+  if (!sanitized) return false;
   const draftHost = rememberDraftInput as DraftInputHost;
   const originalTerminal = terminal;
   const originGeneration = bootstrapGeneration;
@@ -3908,11 +3911,11 @@ async function insertAcknowledgedAgentText(
       turnTracker.retireAgyDraftReceipt();
     }
   };
-  const input = `\x1b[200~${text.trim().replace(/\x1b\[20[01]~/g, "")}\x1b[201~`;
+  const input = `\x1b[200~${sanitized}\x1b[201~`;
   const commit = prepareAcknowledgedAgentEdit(input, agentId, sessionId, originGeneration);
   let matchesTransport = false;
   try {
-    await insertAgentPromptText(sessionId, agentId, text, (target, bytes) => {
+    await insertAgentPromptText(sessionId, agentId, sanitized, (target, bytes) => {
       matchesTransport = bytes === input || (!/[\x00-\x20\x7f]/.test(bytes) && input === `\x1b[200~${bytes}\x1b[201~`);
       return writeSession(target, bytes);
     });
@@ -3922,10 +3925,11 @@ async function insertAcknowledgedAgentText(
   }
   if (!isStillCurrent() || terminal !== originalTerminal || draftHost._altReturnVerifySeq !== originalRevision) {
     retireCurrentReceipt();
-    return;
+    return true;
   }
   if (commit) commit(proof => rememberDraftInput(input, input, true, matchesTransport ? proof : undefined));
   else rememberDraftInput(input);
+  return true;
 }
 
 async function injectClipboardImagePaths(
@@ -3976,12 +3980,15 @@ async function injectClipboardImagePaths(
     let wroteAny = false;
     for (const path of paths) {
       if (!isStillCurrent()) break;
+      let inserted = false;
       try {
-        await insertAcknowledgedAgentText(originSessionId, originAgentId, path, isStillCurrent);
+        inserted = await insertAcknowledgedAgentText(originSessionId, originAgentId, path, isStillCurrent);
       } catch {
         return wroteAny;
       }
-      wroteAny = true;
+      if (inserted) {
+        wroteAny = true;
+      }
     }
     if (wroteAny && isStillCurrent()) {
       pushAppToast("Image pasted into agent prompt", "info");
@@ -4035,11 +4042,13 @@ async function pasteGeminiClipboardImageToPrompt(
       return false;
     }
 
+    let inserted = false;
     try {
-      await insertAcknowledgedAgentText(originSessionId, "gemini", saved.promptReference, isStillCurrent);
+      inserted = await insertAcknowledgedAgentText(originSessionId, "gemini", saved.promptReference, isStillCurrent);
     } catch {
       return false;
     }
+    if (!inserted) return false;
     if (isStillCurrent()) {
       terminal?.focus();
     }
@@ -4108,15 +4117,14 @@ async function handleAgentNativePaste(options?: ClipboardPasteOptions): Promise<
     }
 
     const text = await readClipboardText();
-    const trimmed = text.trim();
+    const trimmed = sanitizeComposerText(text).trim();
     if (!trimmed) return false;
 
     if (!(await waitForInputSlot(slot, true)) || !isStillCurrent()) {
       return false;
     }
 
-    await insertAcknowledgedAgentText(originSessionId, originAgentId, trimmed, isStillCurrent);
-    return true;
+    return await insertAcknowledgedAgentText(originSessionId, originAgentId, trimmed, isStillCurrent);
   } catch {
     return false;
   } finally {
@@ -4750,7 +4758,7 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
   try {
     await waitForInputSlot(slot);
 
-    const trimmedPrompt = text.trim();
+    const trimmedPrompt = sanitizeComposerText(text).trim();
     const preWriteStatus = turnTracker.snapshot().status;
     const requireObservedEcho = expected.agentId === "codex";
     let ownPayloadWritten = false;
@@ -4879,7 +4887,7 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
     ) {
       return;
     }
-    commitActiveAgentTextSubmit(text.trim(), "programmatic", preWriteStatus, agySubmission);
+    commitActiveAgentTextSubmit(trimmedPrompt, "programmatic", preWriteStatus, agySubmission);
     if (sameSourceControlAgentTarget(expected, currentSourceControlAgentTarget())) closeAgentComposer();
   } finally {
     if (writeTerminal !== undefined && terminal === writeTerminal && isInputGenerationCurrent(originSessionId, originGeneration) &&

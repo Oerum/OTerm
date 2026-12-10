@@ -5,6 +5,7 @@ import {
   readNativeClipboardImagePath,
   type ClipboardImageDestination,
 } from "./clipboard";
+import { sanitizeComposerText } from "./agentComposerSubmit";
 
 export type { ClipboardImageDestination };
 
@@ -124,7 +125,7 @@ export async function pickMediaAttachmentPaths(): Promise<string[]> {
 }
 
 export function formatAgentComposerMessage(text: string, paths: string[]): string {
-  const trimmed = text.trim();
+  const trimmed = sanitizeComposerText(text).trim();
   const validPaths = paths
     .map((path) => path.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "").trim())
     .filter(Boolean);

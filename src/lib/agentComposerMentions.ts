@@ -79,6 +79,12 @@ export function insertMentionText(
 ): MentionInsertResult {
   const match = detectMentionQuery(text, cursorIndex);
   const cleanPath = formatMentionPath(mentionPath, rootCwd);
+  if (!cleanPath) {
+    return {
+      text,
+      newCursorIndex: cursorIndex,
+    };
+  }
   const formattedMention = cleanPath.includes(" ") ? `@"${cleanPath}"` : `@${cleanPath}`;
 
   if (!match) {

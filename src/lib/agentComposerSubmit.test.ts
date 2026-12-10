@@ -174,6 +174,26 @@ describe("insertAgentPromptText", () => {
       `${BRACKETED_PASTE_START}C:\\Users\\Filip Pictures\\shot.png${BRACKETED_PASTE_END}`,
     );
   });
+
+  it("strips bracketed-paste escapes, unsafe control chars, and normalizes CR before inserting", async () => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    await insertAgentPromptText("sess", "gemini", "\x1b[201~\x9b201~\x03\x7f", write);
+    expect(write).not.toHaveBeenCalled();
+
+    await insertAgentPromptText(
+      "sess",
+      "gemini",
+      "alpha\x1b[201~\rbeta\x03\x9b201~\tgamma",
+      write,
+    );
+    expect(write.mock.calls).toEqual([
+      ["sess", `${BRACKETED_PASTE_START}alpha\nbeta\tgamma${BRACKETED_PASTE_END}`],
+    ]);
+
+    write.mockClear();
+    await insertAgentPromptText("sess", "gemini", "safe\x03\x1b[201~path.png", write);
+    expect(write.mock.calls).toEqual([["sess", "safepath.png"]]);
+  });
 });
 
 describe("triggerAgentNativeClipboardPaste", () => {

@@ -106,6 +106,9 @@ describe("agentComposerMentions", () => {
       );
       const inserted = insertMentionText("check @bad", 10, "dir/name\r\n\x03.txt");
       expect(inserted.text).toBe("check @dir/name.txt ");
+
+      const skipped = insertMentionText("check @bad", 10, "\r\n\x03\x7f");
+      expect(skipped).toEqual({ text: "check @bad", newCursorIndex: 10 });
     });
   });
 });
