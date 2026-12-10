@@ -8803,4 +8803,22 @@ return {
       }
     }
   });
+
+  it("strips control sequences and CR/LF from appendToPrompt before writing to the PTY", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 12, cols: 80 });
+    const h = createPasteHarness({ agentId: "codex", terminal: term });
+    try {
+      await new Promise<void>((resolve) =>
+        term.write("› \r\n\r\n? for shortcuts\x1b[1;3H", resolve));
+
+      expect(await h.appendToPrompt("\r\n\x1b\x03\x9b", { requirePathInteractions: false })).toBe(false);
+      expect(h.writes).toEqual([]);
+
+      expect(await h.appendToPrompt("/repo/alpha\r\x1b[201~\x03\x9bbeta.txt", { requirePathInteractions: false })).toBe(true);
+      expect(h.writes.map((w) => w.data)).toEqual(["/repo/alpha[201~beta.txt"]);
+    } finally {
+      h.tracker.dispose();
+      term.dispose();
+    }
+  });
 });

@@ -1819,7 +1819,8 @@ async function appendToPrompt(
 ): Promise<boolean> {
   const requirePathInteractions = options?.requirePathInteractions ?? true;
   const initialAgentId = activeAgentId.value;
-  if (!text) return false;
+  const sanitizedText = text.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "");
+  if (!sanitizedText) return false;
   if ((requirePathInteractions || !initialAgentId) && !pathsInteractiveEnabled()) {
     return false;
   }
@@ -1962,7 +1963,7 @@ async function appendToPrompt(
     }
     const beforeCaret = currentDraft.slice(0, caretPos);
     const prefix = beforeCaret.length > 0 && !/\s$/.test(beforeCaret) ? " " : "";
-    const payload = prefix + text;
+    const payload = prefix + sanitizedText;
     const writeTerminal = terminal;
     const isSameWriteScope = () => terminal === writeTerminal &&
       isInputGenerationCurrent(originSessionId, originGeneration) &&

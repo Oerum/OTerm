@@ -9,7 +9,18 @@ export type SubmitStrategy =
 export const BRACKETED_PASTE_START = "\x1b[200~";
 export const BRACKETED_PASTE_END = "\x1b[201~";
 
+const BRACKETED_PASTE_SEQUENCE_RE = /(?:\x1b\[|\x9b)20[01]~/g;
+const COMPOSER_NEWLINE_RE = /\r\n?|\u2028|\u2029/g;
+const UNSAFE_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
+
 export type WriteTerminal = (sessionId: string, data: string) => Promise<void>;
+
+function sanitizeComposerText(text: string): string {
+  return text
+    .replace(BRACKETED_PASTE_SEQUENCE_RE, "")
+    .replace(COMPOSER_NEWLINE_RE, "\n")
+    .replace(UNSAFE_CONTROL_CHARS_RE, "");
+}
 
 function usesBracketedPasteForInsert(text: string): boolean {
   return /[\s\n\t]/.test(text);
@@ -72,7 +83,7 @@ export async function submitTerminalComposerText(
   text: string,
   write: (sessionId: string, data: string) => Promise<void>,
 ): Promise<void> {
-  const trimmed = text.trim();
+  const trimmed = sanitizeComposerText(text).trim();
   if (!trimmed) return;
 
   const strategy: SubmitStrategy = trimmed.includes("\n") ? "bracketedPaste" : "inline";
@@ -85,7 +96,7 @@ export async function submitAgentComposerText(
   text: string,
   write: WriteTerminal,
 ): Promise<void> {
-  const trimmed = text.trim();
+  const trimmed = sanitizeComposerText(text).trim();
   if (!trimmed) return;
 
   let strategy = submitStrategyForAgent(agentId);

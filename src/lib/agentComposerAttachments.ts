@@ -125,7 +125,9 @@ export async function pickMediaAttachmentPaths(): Promise<string[]> {
 
 export function formatAgentComposerMessage(text: string, paths: string[]): string {
   const trimmed = text.trim();
-  const validPaths = paths.map((path) => path.trim()).filter(Boolean);
+  const validPaths = paths
+    .map((path) => path.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "").trim())
+    .filter(Boolean);
   if (!trimmed && validPaths.length === 0) return "";
   if (!trimmed) return validPaths.join("\n");
   if (validPaths.length === 0) return trimmed;
