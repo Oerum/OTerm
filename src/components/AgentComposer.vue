@@ -420,6 +420,7 @@ async function fetchMentionSuggestions(query: string) {
         ...entry,
         relativePath: formatMentionPath(entry.path, props.cwd),
       }))
+      .filter((entry) => entry.relativePath.length > 0)
       .slice(0, 30);
 
     suggestions.value = items;
@@ -566,8 +567,10 @@ onBeforeUnmount(() => {
 });
 
 function insertText(text: string) {
+  const sanitized = text.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "");
+  if (!sanitized) return;
   const prefix = draft.value.length > 0 && !draft.value.endsWith(" ") ? " " : "";
-  draft.value += prefix + text;
+  draft.value += prefix + sanitized;
 }
 
 defineExpose({

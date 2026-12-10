@@ -51,13 +51,14 @@ describe("native terminal agent submission", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("rejects empty text, known pending input, dictation and another send without writes", async () => {
-    for (const reason of ["empty", "input", "dictation", "sending"]) {
+  it("rejects empty text, control-only text, known pending input, dictation and another send without writes", async () => {
+    for (const reason of ["empty", "control-only", "input", "dictation", "sending"]) {
       const view = fixture();
       if (reason === "input") view.setPending("unfinished native input");
       if (reason === "dictation") view.setBusy();
       if (reason === "sending") view.lock.sending = true;
-      await expect(sendTerminalAgentPrompt(reason === "empty" ? " " : "Feedback", target, view.context)).rejects.toThrow("Could not send");
+      const prompt = reason === "empty" ? " " : reason === "control-only" ? "\x1b[201~\x03\x9b201~" : "Feedback";
+      await expect(sendTerminalAgentPrompt(prompt, target, view.context)).rejects.toThrow("Could not send");
       expect(view.write, reason).not.toHaveBeenCalled();
       expect(view.detect, reason).not.toHaveBeenCalled();
       expect(view.lock.sending, reason).toBe(reason === "sending");

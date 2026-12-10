@@ -51,7 +51,7 @@ export function detectMentionQuery(
  * and making it relative to rootCwd if applicable.
  */
 export function formatMentionPath(path: string, rootCwd?: string): string {
-  let normalized = path.replace(/\\/g, "/");
+  let normalized = path.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "").replace(/\\/g, "/");
 
   if (rootCwd) {
     let normalizedRoot = rootCwd.replace(/\\/g, "/");
@@ -79,6 +79,12 @@ export function insertMentionText(
 ): MentionInsertResult {
   const match = detectMentionQuery(text, cursorIndex);
   const cleanPath = formatMentionPath(mentionPath, rootCwd);
+  if (!cleanPath) {
+    return {
+      text,
+      newCursorIndex: cursorIndex,
+    };
+  }
   const formattedMention = cleanPath.includes(" ") ? `@"${cleanPath}"` : `@${cleanPath}`;
 
   if (!match) {

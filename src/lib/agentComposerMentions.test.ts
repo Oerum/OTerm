@@ -99,5 +99,16 @@ describe("agentComposerMentions", () => {
       expect(result.text).toBe("inspect @src/components/Tile.vue ");
       expect(result.newCursorIndex).toBe(33);
     });
+
+    it("strips ASCII and C1 control characters from mention paths", () => {
+      expect(formatMentionPath("/repo/src/bad\r\n\x1b[201~\x03\x9bname.ts", "/repo")).toBe(
+        "src/bad[201~name.ts",
+      );
+      const inserted = insertMentionText("check @bad", 10, "dir/name\r\n\x03.txt");
+      expect(inserted.text).toBe("check @dir/name.txt ");
+
+      const skipped = insertMentionText("check @bad", 10, "\r\n\x03\x7f");
+      expect(skipped).toEqual({ text: "check @bad", newCursorIndex: 10 });
+    });
   });
 });
