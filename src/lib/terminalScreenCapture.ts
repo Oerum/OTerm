@@ -932,13 +932,40 @@ function isCellRedactedInvisible(
     : effectiveFg === effectiveBg;
 }
 
+function createRedactionContext(terminal: XtermTerminalLike, palette: ScreenCapturePaletteLike | null) {
+  const drawBoldTextInBrightColors = terminal.options?.drawBoldTextInBrightColors !== false;
+  // Hoist canvas backdrop blending and default-cell visibility once per capture frame.
+  const effectiveBackdrop = resolveTerminalCanvasBackdrop(terminal, palette) ?? (palette
+    ? { kind: "resolved" as const, canvasBgRgba: blendOverOpaque(TERMINAL_BACKDROP_RGBA, palette.background.rgba >>> 0) }
+    : null);
+  const defaultRedacted = effectiveBackdrop?.kind === "subtree_unresolvable" || (palette !== null && (
+    effectiveBackdrop?.kind !== "resolved" ||
+    blendOverOpaque(effectiveBackdrop.canvasBgRgba, palette.foreground.rgba >>> 0) === effectiveBackdrop.canvasBgRgba
+  ));
+  return { palette, drawBoldTextInBrightColors, backdrop: effectiveBackdrop, defaultRedacted };
+}
+
+type CellRedactionContext = ReturnType<typeof createRedactionContext>;
+
+function isUnpaintedCellRedacted(cell: XtermCellLike, ctx: CellRedactionContext): boolean {
+  if (cell.isInvisible() !== 0) return true;
+  if (cell.isFgDefault?.() === true && cell.isBgDefault?.() === true && !cell.isInverse?.() && !cell.isDim?.()) {
+    return ctx.defaultRedacted;
+  }
+  return isCellRedactedInvisible(cell, ctx.palette, ctx.drawBoldTextInBrightColors, ctx.backdrop);
+}
+
+function sanitizeCellChars(rawChars: string): string {
+  if (rawChars.length !== 1) return rawChars.replace(UNSAFE_C0_RE, "");
+  const code = rawChars.charCodeAt(0);
+  return (code >= 0x20 && code !== 0x7f) || code === 0x09 || code === 0x0a ? rawChars : "";
+}
+
 function readRowText(
   line: XtermBufferLineLike,
   colsClamp: number,
   reusableCell: XtermCellLike,
-  palette: ScreenCapturePaletteLike | null,
-  drawBoldTextInBrightColors: boolean,
-  backdrop: ResolvedCanvasBackdrop | null,
+  redaction: CellRedactionContext,
   rowPaint?: readonly (CellPaint | undefined)[],
   bodyPaint?: readonly BlockBodyPaint[],
 ): string {
@@ -958,10 +985,12 @@ function readRowText(
     if (width === 0) continue;
 
     const paint = rowPaint?.[x];
+    const hasPaintColor = paint?.foreground !== undefined || paint?.background !== undefined;
     if (
-      isCellRedactedInvisible(cell, palette, drawBoldTextInBrightColors, backdrop) ||
-      ((paint?.foreground !== undefined || paint?.background !== undefined || bodyPaint) &&
-        isCellRedactedInvisible(cell, palette, drawBoldTextInBrightColors, backdrop, paint, bodyPaint, x))
+      !hasPaintColor && !bodyPaint
+        ? isUnpaintedCellRedacted(cell, redaction)
+        : (hasPaintColor && isCellRedactedInvisible(cell, redaction.palette, redaction.drawBoldTextInBrightColors, redaction.backdrop)) ||
+          isCellRedactedInvisible(cell, redaction.palette, redaction.drawBoldTextInBrightColors, redaction.backdrop, paint, bodyPaint, x)
     ) {
       row += " ".repeat(Math.max(1, width));
       continue;
@@ -973,8 +1002,7 @@ function readRowText(
       continue;
     }
 
-    const sanitized = rawChars.replace(UNSAFE_C0_RE, "");
-    row += sanitized || " ";
+    row += sanitizeCellChars(rawChars) || " ";
   }
 
   return row.trimEnd();
@@ -1013,8 +1041,7 @@ export function captureXtermViewport(
   const endRow = Math.min(buffer.length, startRow + rowLimit);
   const reusableCell = buffer.getNullCell();
   const palette = readLiveTerminalPalette(terminal);
-  const backdrop = resolveTerminalCanvasBackdrop(terminal, palette);
-  const drawBoldTextInBrightColors = terminal.options?.drawBoldTextInBrightColors !== false;
+  const redaction = createRedactionContext(terminal, palette);
   const viewportPaint = readViewportPaint(terminal, palette, startRow, endRow, colLimit);
   const blockBodyPaint = readBlockBodyPaint(terminal, startRow, endRow, colLimit);
 
@@ -1023,10 +1050,7 @@ export function captureXtermViewport(
     const line = buffer.getLine(y);
     lines.push(
       line
-        ? readRowText(
-            line, colLimit, reusableCell, palette, drawBoldTextInBrightColors, backdrop,
-            viewportPaint.get(y), blockBodyPaint.get(y),
-          )
+        ? readRowText(line, colLimit, reusableCell, redaction, viewportPaint.get(y), blockBodyPaint.get(y))
         : "",
     );
   }
@@ -1045,9 +1069,7 @@ function readLiveRowText(
   line: XtermBufferLineLike,
   colsClamp: number,
   reusableCell: XtermCellLike,
-  palette: ScreenCapturePaletteLike | null,
-  drawBoldTextInBrightColors: boolean,
-  backdrop: ResolvedCanvasBackdrop | null,
+  redaction: CellRedactionContext,
   preserveTrailingWrittenSpaces: boolean,
   evidence?: {
     unobscured: boolean; writtenEnd: number; lastAsciiSpace: boolean;
@@ -1058,13 +1080,13 @@ function readLiveRowText(
   if (limit === 0) return "";
 
   let row = "";
-  let pendingUnwrittenSpaces = "";
+  let pendingUnwrittenCount = 0;
   let wideContinuation = false;
   for (let x = 0; x < limit; x += 1) {
     const cell = line.getCell(x, reusableCell);
     if (!cell) {
       if (evidence) evidence.unobscured = false;
-      pendingUnwrittenSpaces += " ";
+      pendingUnwrittenCount += 1;
       continue;
     }
 
@@ -1082,33 +1104,34 @@ function readLiveRowText(
       continue;
     }
 
-    if (isCellRedactedInvisible(cell, palette, drawBoldTextInBrightColors, backdrop)) {
+    if (isUnpaintedCellRedacted(cell, redaction)) {
       if (evidence) evidence.unobscured = false;
-      row += pendingUnwrittenSpaces + " ".repeat(Math.max(1, width));
-      pendingUnwrittenSpaces = "";
+      row += (pendingUnwrittenCount > 0 ? " ".repeat(pendingUnwrittenCount) : "") + (width > 1 ? " ".repeat(width) : " ");
+      pendingUnwrittenCount = 0;
       continue;
     }
 
     const rawChars = cell.getChars();
     if (!rawChars) {
-      pendingUnwrittenSpaces += " ";
+      pendingUnwrittenCount += 1;
       continue;
     }
 
-    const sanitized = rawChars.replace(UNSAFE_C0_RE, "");
+    const sanitized = sanitizeCellChars(rawChars);
     if (evidence) {
-      if (rawChars !== sanitized || /[\t\n]/.test(rawChars)) {
+      const code = rawChars.length === 1 ? rawChars.charCodeAt(0) : -1;
+      if (code >= 0 ? code < 0x20 || code === 0x7f : rawChars !== sanitized || /[\t\n]/.test(rawChars)) {
         evidence.unobscured = false;
       }
       evidence.writtenEnd = x + width;
-      evidence.lastAsciiSpace = rawChars === " " && width === 1;
-      if (width === 1 && rawChars.length === 1 && MENU_DISPLAY_EDGE_RE.test(rawChars)) {
+      evidence.lastAsciiSpace = code === 0x20 && width === 1;
+      if (width === 1 && code >= 0x2500 && code <= 0x257f && MENU_DISPLAY_EDGE_RE.test(rawChars)) {
         evidence.menuEdgeColumn = x;
-        evidence.menuEdgeOffset = row.length + pendingUnwrittenSpaces.length;
+        evidence.menuEdgeOffset = row.length + pendingUnwrittenCount;
       }
     }
-    row += pendingUnwrittenSpaces + (sanitized || " ");
-    pendingUnwrittenSpaces = "";
+    row += (pendingUnwrittenCount > 0 ? " ".repeat(pendingUnwrittenCount) : "") + (sanitized || " ");
+    pendingUnwrittenCount = 0;
   }
 
   return preserveTrailingWrittenSpaces ? row : row.trimEnd();
@@ -1124,13 +1147,9 @@ export function readXtermAnchorRow(terminal: XtermTerminalLike, row: number): {
   const line = buffer.getLine(row);
   if (!line || terminal.cols < 1 || terminal.cols > MAX_CAPTURE_COLS || line.length !== terminal.cols) return null;
   const continues = Boolean(buffer.getLine(row + 1)?.isWrapped);
-  const palette = readLiveTerminalPalette(terminal);
+  const redaction = createRedactionContext(terminal, readLiveTerminalPalette(terminal));
   return {
-    text: readLiveRowText(
-      line, terminal.cols, buffer.getNullCell(), palette,
-      terminal.options?.drawBoldTextInBrightColors !== false,
-      resolveTerminalCanvasBackdrop(terminal, palette), continues,
-    ),
+    text: readLiveRowText(line, terminal.cols, buffer.getNullCell(), redaction, continues),
     wrapped: Boolean(line.isWrapped),
     continues,
   };
@@ -1164,9 +1183,7 @@ export function captureXtermLiveBottomScreen(
   const startRow = Math.max(0, Math.floor(buffer.baseY));
   const endRow = Math.min(buffer.length, startRow + rowLimit);
   const reusableCell = buffer.getNullCell();
-  const palette = readLiveTerminalPalette(terminal);
-  const backdrop = resolveTerminalCanvasBackdrop(terminal, palette);
-  const drawBoldTextInBrightColors = terminal.options?.drawBoldTextInBrightColors !== false;
+  const redaction = createRedactionContext(terminal, readLiveTerminalPalette(terminal));
 
   const lines: string[] = [];
   const wrappedLines: boolean[] = [];
@@ -1210,9 +1227,7 @@ export function captureXtermLiveBottomScreen(
             line,
             colLimit,
             reusableCell,
-            palette,
-            drawBoldTextInBrightColors,
-            backdrop,
+            redaction,
             preserveTrailingWrittenSpaces || inspect,
             readEvidence ? scratch : undefined,
           )
