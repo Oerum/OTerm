@@ -8,7 +8,7 @@ use std::{
 };
 
 const MAX_HOOK_INPUT: usize = 64 * 1024;
-pub const HOOK_DEADLINE: Duration = Duration::from_millis(if cfg!(windows) { 800 } else { 500 });
+pub const HOOK_DEADLINE: Duration = Duration::from_millis(if cfg!(windows) { 1200 } else { 500 });
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -91,6 +91,49 @@ struct HookInput<'a> {
     agent_transcript_path: Option<serde::de::IgnoredAny>,
 }
 
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptionalU64Visitor;
+    impl<'de> serde::de::Visitor<'de> for OptionalU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional u64 or numeric string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            u64::try_from(value).map(Some).map_err(E::custom)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            value.parse::<u64>().map(Some).map_err(E::custom)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_option(OptionalU64Visitor)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgyHookInput<'a> {
@@ -98,12 +141,13 @@ struct AgyHookInput<'a> {
     hook_event_name: std::borrow::Cow<'a, str>,
     #[serde(borrow)]
     conversation_id: std::borrow::Cow<'a, str>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
     invocation_num: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
     initial_num_steps: Option<u64>,
     #[serde(borrow)]
     termination_reason: Option<std::borrow::Cow<'a, str>>,
     fully_idle: Option<bool>,
-    continuation_active: Option<bool>,
 }
 
 fn parse_agy_hook(bytes: &[u8]) -> Option<Request> {
@@ -124,13 +168,15 @@ fn parse_agy_hook(bytes: &[u8]) -> Option<Request> {
 
     match input.hook_event_name.as_ref() {
         "PreInvocation" => {
-            if input.invocation_num != Some(0) {
+            // Proto3 protojson may omit default zero values (invocationNum == 0, initialNumSteps == 0).
+            if input.invocation_num.unwrap_or(0) != 0 {
                 return None;
             }
-            let turn_key = input.initial_num_steps.map(|steps| {
-                let step_str = steps.to_string();
-                opaque_key(b"provider-turn", &[session, step_str.as_bytes()])
-            });
+            let step_str = input.initial_num_steps.unwrap_or(0).to_string();
+            let turn_key = Some(opaque_key(
+                b"provider-turn",
+                &[session, step_str.as_bytes()],
+            ));
             let occurrence_key = turn_key
                 .as_ref()
                 .map(|turn| opaque_key(b"submit", &[session, turn.as_bytes()]));
@@ -146,7 +192,6 @@ fn parse_agy_hook(bytes: &[u8]) -> Option<Request> {
         }
         "Stop" => {
             if input.fully_idle == Some(false)
-                || input.continuation_active == Some(true)
                 || input.termination_reason.as_deref() == Some("USER_CANCELED")
             {
                 return None;

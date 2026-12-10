@@ -1678,6 +1678,12 @@ describe("agentStructuralMenu", () => {
       "manual · Gemini 3.1 Pro · l",
       "auto · Claude Sonnet 4.6 · high",
       "auto · GPT-OSS 120B (Medium) · medium",
+      "? for shortcuts                                      accept-edits · Gemini 4 Hydrogen · xhigh",
+      "accept-edits · Gemini 4 Hydrogen · xhigh",
+      "? for shortcuts                                      accept-edits · Orchestrator (Neon) · high",
+      "auto · Orchestrator (Carbon) · medium",
+      "plan · Orchestrator (Argon) · low",
+      "auto · Claude Opus 5.5 · high",
     ]) {
       expect(isStandaloneIdleComposerFooter(validFooter), `valid: ${validFooter}`).toBe(true);
     }
@@ -1719,6 +1725,8 @@ describe("agentStructuralMenu", () => {
       "• See ? for shortcuts",
       "esc to cancel                                        auto · Gemini 4 Neon · xhigh",
       "esc to cancel · auto · Gemini 4 Neon · xhigh",
+      "esc to cancel                                        accept-edits · Gemini 4 Hydrogen · xhigh",
+      "esc to cancel · accept-edits · Orchestrator (Neon) · high",
       "  plan",
       "  Gemini 4 Neon",
       "  plan · Review Gemini 4 Neon notes",

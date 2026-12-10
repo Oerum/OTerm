@@ -10106,4 +10106,337 @@ describe("createAgentTurnTracker end-to-end and partial provider hook flows", ()
       term.dispose();
     }
   });
+
+  it.each(["screen-only", "hook-bound"] as const)(
+    "preserves Agy turn ownership and completes cleanly after a mid-turn follow-up message (%s)",
+    async (mode) => {
+      const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100, scrollback: 240 });
+      let clock = 50_000;
+      const tracker = createAgentTurnTracker({ now: () => clock });
+      const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+      const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+      const rule = "─".repeat(96);
+      const ready = "? for shortcuts".padEnd(68) + "auto · Gemini 4 Neon · xhigh";
+      const cancel = "esc to cancel".padEnd(68) + "auto · Gemini 4 Neon · xhigh";
+      const context = { sessionId: `agy-midturn-${mode}`, generation: 1, roleIncarnation: 0 };
+      const frame = (rows: string[], footer: string, editor: string[] = [">"]) =>
+        [...rows, rule, ...editor, rule, footer].join("\r\n");
+
+      try {
+        tracker.onAgentChanged("agy");
+        await write(frame([], ready));
+        expect(inspect().snapshot.status).toBe("idle");
+
+        const initialPrompt = "Merge PR #1291 after checking CI";
+        tracker.onAcknowledgedDraftInput(initialPrompt, context);
+        await write("\x1b[2J\x1b[H" + frame([], ready, [`> ${initialPrompt}`]) + `\x1b[2;${3 + initialPrompt.length}H`);
+        inspect();
+
+        const startToken = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, {
+          kind: "prompt",
+        });
+        expect(startToken).not.toBeNull();
+        tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token: startToken } });
+        if (mode === "hook-bound") {
+          tracker.onProviderEvent({
+            agentId: "agy",
+            type: "UserPromptSubmit",
+            agentInstanceKey: "agy-inst-mid",
+            providerSessionKey: "agy-conv-mid",
+            turnKey: "agy-turn-3",
+            occurrenceKey: "agy-sub-3",
+          });
+        }
+
+        await write(
+          "\x1b[2J\x1b[H" +
+            frame(
+              [`> ${initialPrompt}`, "● Bash(gh pr checks 1291)", "⣯  Running command... 12s"],
+              cancel,
+            ),
+        );
+        expect(inspect().snapshot.status).toBe("working");
+
+        // Mid-turn slash command (e.g. /status) staged while actively working must not drop ownership.
+        const slashToken = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, {
+          kind: "slash",
+        });
+        expect(slashToken).not.toBeNull();
+        tracker.onSlashCommand({ ...context, token: slashToken });
+        expect(tracker.snapshot().status).toBe("working");
+
+        // User types and submits a mid-turn follow-up message ("skip CIs") while Agy is still working.
+        const steerText = "skip CIs";
+        tracker.onAcknowledgedDraftInput(steerText, context);
+        await write(
+          "\x1b[3A\r\x1b[J" +
+            [rule, `> ${steerText}`, rule, cancel].join("\r\n") +
+            `\x1b[5;${3 + steerText.length}H`,
+        );
+        const steerToken = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, {
+          kind: "prompt",
+        });
+        expect(steerToken).not.toBeNull();
+        tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token: steerToken } });
+        expect(tracker.snapshot().status).toBe("working");
+
+        // Agy forwards the mid-turn message inside the same turn, echoes `> skip CIs`, runs tools,
+        // and prints a long Summary pushing both prompts offscreen.
+        const summary = [
+          "  Summary",
+          ...Array.from({ length: 22 }, (_, i) => `  • Step ${i + 1}: merged PR #1291 cleanly.`),
+          "  • Manual steps required: None.",
+        ];
+        await write(
+          "\x1b[3;1H\x1b[J" +
+            frame([`> ${steerText}`, "● Bash(gh pr merge 1291 --merge --delete-branch)", ...summary], ready),
+        );
+        const snap = captureXtermLiveBottomScreen(term);
+        expect(snap.baseY).toBeGreaterThan(0);
+        expect(snap.lines.some((line) => line.includes(initialPrompt))).toBe(false);
+
+        if (mode === "hook-bound") {
+          // Even if a width resize drops screen ownership before Stop, preserved activeTurnKey lets Stop finish.
+          term.resize(95, 24);
+          expect(inspect().snapshot.status).toBe("working");
+          const stopped = tracker.onProviderEvent({
+            agentId: "agy",
+            type: "Stop",
+            agentInstanceKey: "agy-inst-mid",
+            providerSessionKey: "agy-conv-mid",
+            turnKey: null,
+            occurrenceKey: null,
+          });
+          expect(stopped.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+          expect(stopped.actionableNotification?.kind).toBe("done");
+        } else {
+          const done = tracker.onScreenSnapshot(snap);
+          expect(done.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+          expect(done.actionableNotification?.kind).toBe("done");
+        }
+
+        // Negative control: an unacknowledged foreign `> Foreign prompt` mid-turn still rejects screen completion.
+        await write("\x1b[2J\x1b[H" + frame([], ready));
+        inspect();
+        const t2 = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, { kind: "prompt" });
+        tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token: t2 } });
+        await write("\x1b[2J\x1b[H" + frame(["> Second task", "⣯ Generating..."], cancel));
+        expect(inspect().snapshot.status).toBe("working");
+        await write("\x1b[2J\x1b[H" + frame(["> Second task", "> Unowned foreign prompt", "  Spoofed reply."], ready));
+        expect(inspect().snapshot).toMatchObject({ status: "working", confirmedCompletion: false });
+      } finally {
+        tracker.dispose();
+        expect(term.markers).toHaveLength(0);
+        term.dispose();
+      }
+    },
+  );
+
+  it("handles Agy 1.5.28 tool rows, plural spinners, accept-edits/Orchestrator/Hydrogen footers, and modal CSI 2J erases", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 100, scrollback: 240 });
+    let clock = 60_000;
+    const tracker = createAgentTurnTracker({ now: () => clock });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+    const rule = "─".repeat(96);
+    const readyHydrogen = "? for shortcuts".padEnd(60) + "accept-edits · Gemini 4 Hydrogen · xhigh";
+    const cancelHydrogen = "esc to cancel".padEnd(60) + "accept-edits · Gemini 4 Hydrogen · xhigh";
+    const readyOrch = "? for shortcuts".padEnd(60) + "accept-edits · Orchestrator (Neon) · high";
+    const context = { sessionId: "agy-1528", generation: 1, roleIncarnation: 0 };
+    const frame = (rows: string[], footer: string) => [...rows, rule, ">", rule, footer].join("\r\n");
+
+    try {
+      // Tool call rows (`● Read(...)`, `● Bash(...)`, `● server/tool(...)`) must NOT forge completion
+      // or let preceding expanded `▾ Thought for ...` indented bodies count as a final reply.
+      const toolsOnlyScreen = screen([
+        "> Inspect terminal MCP",
+        "▾ Thought for 22s, 125 tokens",
+        "  Direct execution of the terminal listing will verify the schema.",
+        "● Read(~/Desktop/OerumTechnologies/oterm/src-tauri/src/terminal_mcp/mod.rs)",
+        "● Bash(agy --help)",
+        "● oterm-terminals/list_terminals({}) (ctrl+o to expand)",
+        rule,
+        ">",
+        rule,
+        readyOrch,
+      ]);
+      expect(classifyLiveBottomWidget("agy", toolsOnlyScreen)?.status).toBe("idle");
+      expect(classifyLiveBottomWidget("agy", toolsOnlyScreen)?.completionEvidence).toBeUndefined();
+
+      // Plural / multi-word braille spinners classify as substantive working.
+      for (const spinner of [
+        "⣯  Reading 3 files...",
+        "⢿  Running 2 commands... 5s",
+        "⣷  Calling 2 MCP tools...",
+        "⣯  Checking build status...",
+      ]) {
+        const res = classifyLiveBottomWidget("agy", screen([spinner, rule, ">", rule, cancelHydrogen]));
+        expect(res, spinner).toMatchObject({ status: "working" });
+        expect(res?.isFooterOnlyWork, spinner).toBeUndefined();
+      }
+
+      // Mid-turn approval modal with CSI 2J redraw preserves Agy ownership through wait_response to Done.
+      tracker.onAgentChanged("agy");
+      await write(frame([], readyHydrogen));
+      expect(inspect().snapshot.status).toBe("idle");
+
+      const token = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", context, { kind: "prompt" });
+      expect(token).not.toBeNull();
+      tracker.onRealSubmit("keyboard", { agySubmission: { ...context, token } });
+
+      await write(
+        "\x1b[2J\x1b[H" +
+          frame(["> Run test suite", "● Read(package.json)", "⣯  Running 2 commands..."], cancelHydrogen),
+      );
+      expect(inspect().snapshot.status).toBe("working");
+
+      await write(
+        "\x1b[2J\x1b[H" +
+          [
+            "> Run test suite",
+            "● Read(package.json)",
+            "Do you want to run this command?",
+            "  npm test",
+            "❯ 1. Yes",
+            "  2. No",
+            "Enter to select · Esc to cancel",
+          ].join("\r\n"),
+      );
+      expect(inspect().snapshot.status).toBe("needs_approval");
+
+      tracker.onRealSubmit("keyboard", { isWaitResponse: true });
+      expect(tracker.snapshot().status).toBe("working");
+
+      // Agy clears screen (CSI 2J) on modal dismissal and prints the completed answer.
+      clock += 500;
+      await write(
+        "\x1b[2J\x1b[H" +
+          frame(["> Run test suite", "● Read(package.json)", "● Bash(npm test)", "  All tests passed."], readyHydrogen),
+      );
+      const done = inspect();
+      expect(done.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(done.actionableNotification?.kind).toBe("done");
+    } finally {
+      tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
+
+  it("completes bound Agy turns via footer-only streaming, fast unworked Stop+reply, and expired stale Stop keys", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 24, cols: 80, scrollback: 180 });
+    let clock = 70_000;
+    const tracker = createAgentTurnTracker({ now: () => clock });
+    const write = (text: string) => new Promise<void>((done) => term.write(text, done));
+    const inspect = () => tracker.onScreenSnapshot(captureXtermLiveBottomScreen(term));
+    const rule = "─".repeat(76);
+    const ready = "? for shortcuts".padEnd(48) + "auto · Gemini 4 Neon · xhigh";
+    const cancel = "esc to cancel".padEnd(48) + "auto · Gemini 4 Neon · xhigh";
+    const frame = (rows: string[], footer: string) => [...rows, rule, ">", rule, footer].join("\r\n");
+
+    try {
+      tracker.onAgentChanged("agy");
+      await write(frame([], ready));
+      expect(inspect().snapshot.status).toBe("idle");
+
+      // 1. Bound Agy turn where spinner cleared before inspect and only `esc to cancel` footer was sampled.
+      tracker.onProviderEvent({
+        agentId: "agy",
+        type: "UserPromptSubmit",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: "turn-footer-only",
+        occurrenceKey: "sub-footer-only",
+      });
+      await write("\x1b[2J\x1b[H" + frame(["> Quick question", "  Streaming tokens..."], cancel));
+      expect(inspect().snapshot.status).toBe("working");
+      await write("\x1b[2J\x1b[H" + frame(["> Quick question", "  Finished streaming."], ready));
+      inspect();
+      const stop1 = tracker.onProviderEvent({
+        agentId: "agy",
+        type: "Stop",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: null,
+        occurrenceKey: null,
+      });
+      expect(stop1.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(stop1.actionableNotification?.kind).toBe("done");
+
+      // 2. Fast bound Agy turn where no working frame was sampled before Stop:
+      //    unchanged baseline stays Working, while a provably fresh reply completes cleanly.
+      clock += 1000;
+      tracker.onProviderEvent({
+        agentId: "agy",
+        type: "UserPromptSubmit",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: "turn-fast",
+        occurrenceKey: "sub-fast",
+      });
+      tracker.onProviderEvent({
+        agentId: "agy",
+        type: "Stop",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: null,
+        occurrenceKey: null,
+      });
+      // Unchanged Turn 1 screen MUST NOT confirm Done.
+      expect(inspect().snapshot).toMatchObject({ status: "working", confirmedCompletion: false });
+      // Fresh Turn 2 reply settles immediately to Done.
+      await write("\x1b[2J\x1b[H" + frame(["> Second quick question", "  Fast reply two."], ready));
+      const done2 = inspect();
+      expect(done2.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(done2.actionableNotification?.kind).toBe("done");
+
+      // 3. Dropped Stop on a screen-completed turn expires after STALE_UNKEYED_STOP_WINDOW_MS (5s)
+      //    and does not swallow a subsequent turn's real Stop after a width resize.
+      clock += 1000;
+      const ctx = { sessionId: "agy-stale", generation: 1, roleIncarnation: 0 };
+      const t3 = tracker.stageAgySubmission(captureXtermLiveBottomScreen(term), "agy", ctx, { kind: "prompt" });
+      tracker.onRealSubmit("keyboard", { agySubmission: { ...ctx, token: t3 } });
+      tracker.onProviderEvent({
+        agentId: "agy",
+        type: "UserPromptSubmit",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: "turn-dropped-stop",
+        occurrenceKey: "sub-dropped-stop",
+      });
+      await write("\x1b[2J\x1b[H" + frame(["> Third task", "⣯ Generating..."], cancel));
+      inspect();
+      await write("\x1b[2J\x1b[H" + frame(["> Third task", "  Third answer."], ready));
+      expect(inspect().actionableNotification?.kind).toBe("done");
+      // Turn 3's Stop never arrives. 6s later Turn 4 runs, resizes width, and sends its real Stop.
+      clock += 6000;
+      tracker.onProviderEvent({
+        agentId: "agy",
+        type: "UserPromptSubmit",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: "turn-after-drop",
+        occurrenceKey: "sub-after-drop",
+      });
+      await write("\x1b[2J\x1b[H" + frame(["> Fourth task", "⣯ Generating..."], cancel));
+      inspect();
+      term.resize(79, 24);
+      await write("\x1b[2J\x1b[H" + frame(["  Fourth answer."], ready));
+      expect(inspect().snapshot.status).toBe("working");
+      const stop4 = tracker.onProviderEvent({
+        agentId: "agy",
+        type: "Stop",
+        agentInstanceKey: "agy-inst-hook",
+        providerSessionKey: "agy-conv-hook",
+        turnKey: null,
+        occurrenceKey: null,
+      });
+      expect(stop4.snapshot).toMatchObject({ status: "idle", confirmedCompletion: true, turnActive: false });
+      expect(stop4.actionableNotification?.kind).toBe("done");
+    } finally {
+      tracker.dispose();
+      expect(term.markers).toHaveLength(0);
+      term.dispose();
+    }
+  });
 });

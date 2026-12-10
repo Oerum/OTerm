@@ -180,7 +180,7 @@ const CLAUDE_WHIMSICAL_WORKING_RE =
 // Agy braille spinner lines include `⣷ Generating...`, `⣯ Running command...`, `⣷  Calling MCP tool...`,
 // and `⢿  Running command... 5s`. Narrowly anchored to start-of-line braille glyph + status verb so prose never matches.
 const AGY_BRAILLE_WORKING_RE =
-  /^\s*[│┃]?\s*[\u282f\u287f\u28bf\u28df\u28ef\u28f7\u28fb\u28fd\u28fe]\s+(?:generating|working|thinking|planning|reasoning|running(?:\s+(?:command|tool|hook))?|executing|streaming|searching(?:\s+\S+)?|reading(?:\s+\S+)?|writing(?:\s+\S+)?|editing(?:\s+\S+)?|updating(?:\s+\S+)?|creating(?:\s+\S+)?|deleting(?:\s+\S+)?|listing(?:\s+\S+)?|exploring(?:\s+\S+)?|fetching(?:\s+\S+)?|analyzing|compacting|calling(?:\s+(?:mcp\s+)?tools?)?|waiting(?:\s+for\s+[\w\s-]{1,32})?|loading(?:\s+\S+)?|connecting(?:\s+\S+)?|preparing(?:\s+\S+)?|synthesizing)(?:…|\.{3})?(?:\s*(?:\([^)\n]{1,60}\)|(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s))?\s*[│┃]?\s*$/i;
+  /^\s*[│┃]?\s*[\u282f\u287f\u28bf\u28df\u28ef\u28f7\u28fb\u28fd\u28fe]\s+(?:generating|working|thinking|planning|reasoning|running(?:\s+(?:\d+\s+)?(?:commands?|tools?|hooks?))?|executing|streaming|(?:searching|reading|writing|editing|updating|creating|deleting|listing|exploring|fetching|loading|connecting|preparing|checking|verifying|building|testing|invoking|resuming|retrying)(?:\s+(?:\d+\s+)?\S+(?:\s+\S+)?)?|analyzing|compacting|calling(?:\s+(?:\d+\s+)?(?:mcp\s+)?tools?)?|waiting(?:\s+for\s+[\w\s-]{1,32})?|synthesizing)(?:…|\.{3})?(?:\s*(?:\([^)\n]{1,60}\)|(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s))?\s*[│┃]?\s*$/i;
 // Agy/Gemini active cancel footer anchored at col 0 directly beneath a bordered `>` composer
 // (e.g. `esc to cancel          plan · Gemini 3.1 Pro · l`). Never matches picker/approval hints.
 const AGY_BORDERED_CANCEL_FOOTER_RE =
@@ -191,6 +191,9 @@ const AGY_EXPAND_HINT_SUFFIX_RE = /\s+\(ctrl\+o to expand\)$/i;
 const AGY_COMMAND_BODY_RE = /^[●○]\s+(running|ran)\s+\((.+)\)$/i;
 const AGY_TOOL_SUMMARY_RE =
   /^[●○]\s+(?:(exploring|calling|editing|creating|deleting|reading|searching|listing|fetching|updating|writing)|(explored|called|edited|created|deleted|read|searched|listed|fetched|updated|wrote))\s+\S/i;
+// Agy 1.5.28 tool call rows (`● Read(path)`, `● Bash(cmd)`, `● server/tool({}) (ctrl+o to expand)`).
+const AGY_TOOL_CALL_RE =
+  /^[●○]\s+(?:(?:Read|Edit|MultiEdit|Write|Bash|Shell|Command|Grep|Glob|List|Search|Find|Fetch|WebFetch|WebSearch|Update|Delete|Create|Task|Agent|Subagent|Skill|Schedule|Todo|Ask|NotebookEdit|Run|Exec)\(.+\)|[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}\(.*\))$/;
 const AGY_TIP_LINE_RE = /^└\s+Tip:\s+\S/i;
 const AGY_THOUGHT_HEADER_RE = /^(?:[▾▸○●]\s+)?Thought\s+for\s+\d+(?:\.\d+)?\s*[smh]\b/i;
 const AGY_REASONING_SPINNER_RE =
@@ -200,6 +203,10 @@ const AGY_CANCELLED_REPLY_RE =
 
 function isAgyCommandRow(text: string): boolean {
   return AGY_COMMAND_BODY_RE.test(text.replace(AGY_EXPAND_HINT_SUFFIX_RE, ""));
+}
+
+function isAgyToolCallRow(text: string): boolean {
+  return AGY_TOOL_CALL_RE.test(text.replace(AGY_EXPAND_HINT_SUFFIX_RE, ""));
 }
 
 function readAgyToolSummaryRow(text: string): { running: boolean } | null {
@@ -218,11 +225,12 @@ function isAgySpinnerRow(text: string): boolean {
 function isAgyReplyChrome(text: string): boolean {
   const unwrapped = unwrapBoxedRow(text).replace(/\s*[│┃]$/, "");
   return isAgySpinnerRow(text) || isWorkingFooterChromeLine(text) ||
-    isAgyCommandRow(unwrapped) || AGY_TOOL_SUMMARY_RE.test(unwrapped) ||
+    isAgyCommandRow(unwrapped) || isAgyToolCallRow(unwrapped) ||
+    AGY_TOOL_SUMMARY_RE.test(unwrapped) ||
     AGY_TIP_LINE_RE.test(unwrapped) || AGY_THOUGHT_HEADER_RE.test(unwrapped);
 }
 const WORKING_CHROME_SEGMENT_RE =
-  /^(?:esc\s+to\s+(?:interrupt|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop)|tab\s+to\s+queue|press\s+esc\s+to\s+(?:interrupt|stop)|(?:(?:[⏵⏸▸▶][\ufe0e\ufe0f]?)+\s*)?(?:manual|plan|auto(?:-accept)?|normal|vim|insert|default|yolo|accept\s+edits?|bypass\s+permissions?)(?:\s+mode)?(?:\s+(?:on|off))?(?:\s*\([^)\n]{1,32}\))?|(?:[←→↑↓]|shift\+tab|ctrl\+[a-z]|alt\+[a-z]|esc|tab|\?)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{1,28}|(?:[↑↓]\s*)?\d+(?:\.\d+)?k?\s*tokens?|\d+%\s*context\s+left|\d+\s*[smh](?:\s+\d+\s*[sm])?|thought\s+for\s+\d+\s*[smh](?:\s+\d+\s*[sm])?|working|thinking|planning|reasoning|running|executing|generating|streaming|searching|reading|editing|analyzing|compacting|calling\s+tool|waiting\s+for\s+tool)$/i;
+  /^(?:esc\s+to\s+(?:interrupt|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop)|tab\s+to\s+queue|press\s+esc\s+to\s+(?:interrupt|stop)|(?:(?:[⏵⏸▸▶][\ufe0e\ufe0f]?)+\s*)?(?:manual|plan|auto(?:-accept)?|normal|vim|insert|default|yolo|accept[- ]edits?|bypass\s+permissions?)(?:\s+mode)?(?:\s+(?:on|off))?(?:\s*\([^)\n]{1,32}\))?|(?:[←→↑↓]|shift\+tab|ctrl\+[a-z]|alt\+[a-z]|esc|tab|\?)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{1,28}|(?:[↑↓]\s*)?\d+(?:\.\d+)?k?\s*tokens?|\d+%\s*context\s+left|\d+\s*[smh](?:\s+\d+\s*[sm])?|thought\s+for\s+\d+\s*[smh](?:\s+\d+\s*[sm])?|working|thinking|planning|reasoning|running|executing|generating|streaming|searching|reading|editing|analyzing|compacting|calling\s+tool|waiting\s+for\s+tool)$/i;
 
 const WORKSPACE_TRUST_PROMPT_RE =
   /\b(?:accessing\s+workspace|quick\s+safety\s+check|is\s+this\s+a\s+project\s+you\s+created\s+or\s+one\s+you\s+trust|do\s+you\s+trust\s+(?:the\s+files\s+in\s+)?this\s+(?:folder|workspace|directory|project)|trust\s+this\s+(?:folder|workspace|project))\b/i;
@@ -1608,9 +1616,15 @@ export function observeAgyTurnRows(prepared: PreparedLiveScreenAnalysis): AgyTur
   const frameTop = framed ? upper!.startRawIdx : null;
   const readyTop = ready && analysis.menu === null ? frameTop : null;
   const baseY = prepared.screen.baseY ?? 0;
+  const unframedEnd = span?.startIdx ?? entries.length;
+  const aboveEndIdx = framed
+    ? input - 1
+    : analysis.menu !== null
+      ? Math.min(unframedEnd, analysis.menu.startIdx)
+      : unframedEnd;
   return {
     entries,
-    aboveEndIdx: framed ? input - 1 : span?.startIdx ?? entries.length,
+    aboveEndIdx,
     frameTop,
     readyFooter: Boolean(ready),
     readyTop,
@@ -1715,6 +1729,9 @@ function extractAnchoredCompletionEvidenceAbove(
           isAgyNonReplyChrome = true;
           if (lastAgyCommandIdx === -1) lastAgyCommandIdx = i;
           hasRunningAgyTool ||= toolSummary.running;
+        } else if (isAgyToolCallRow(entry.text)) {
+          isAgyNonReplyChrome = true;
+          if (lastAgyCommandIdx === -1) lastAgyCommandIdx = i;
         } else if (AGY_THOUGHT_HEADER_RE.test(entry.text) || AGY_TIP_LINE_RE.test(entry.text)) {
           isAgyNonReplyChrome = true;
         }
