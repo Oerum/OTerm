@@ -1096,6 +1096,91 @@ describe("captureXtermViewport", () => {
 
 });
 
+describe("cell redaction and single-char fast-path edge cases", () => {
+  it("redacts all default-styled cells when resolved theme foreground equals background while preserving contrasting cells", async () => {
+    const term = new Terminal({ allowProposedApi: true, rows: 4, cols: 60 });
+    const sameFgBgPalette = {
+      foreground: { css: "#223344", rgba: 0x223344ff },
+      background: { css: "#223344", rgba: 0x223344ff },
+      ansi: Array.from({ length: 256 }, (_, i) => ({
+        css: i === 2 ? "#00ff88" : "#223344",
+        rgba: i === 2 ? 0x00ff88ff : 0x223344ff,
+      })),
+    };
+    (term as unknown as { _core: { _themeService?: { colors?: unknown } } })._core._themeService = {
+      colors: sameFgBgPalette,
+    };
+    try {
+      await new Promise<void>((resolve) =>
+        term.write("DEFAULT_HIDDEN \x1b[32mGREEN_VISIBLE\x1b[0m DEF_TWO\r\n   ╭──\x1b[32mOK\x1b[0m──╮", resolve),
+      );
+      const viewport = captureXtermViewport(term).text;
+      const live = captureXtermLiveBottomScreen(term).lines.join("\n");
+      for (const text of [viewport, live]) {
+        expect(text).not.toContain("DEFAULT_HIDDEN");
+        expect(text).not.toContain("DEF_TWO");
+        expect(text).toContain("GREEN_VISIBLE");
+        expect(text).toContain("OK");
+        expect(text).not.toContain("╭");
+      }
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("handles minimal mock cells lacking isFgDefault/isBgDefault, control chars, clusters, and unwritten gaps identically", () => {
+    const mockRow = [
+      { ch: "", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "╭", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "a", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "\x00", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "\x7f", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "\t", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "e\u0301", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+      { ch: "SECRET", w: 1, inv: 0, fgM: 2, fgC: 42, bgM: 2, bgC: 42 },
+      { ch: "", w: 1, inv: 0, fgM: 0, fgC: 0, bgM: 0, bgC: 0 },
+    ];
+    const line = {
+      length: mockRow.length,
+      isWrapped: false,
+      getCell: (x: number) => {
+        const entry = mockRow[x];
+        if (!entry) return undefined;
+        return {
+          getChars: () => entry.ch,
+          getWidth: () => entry.w,
+          isInvisible: () => entry.inv,
+          getFgColorMode: () => entry.fgM,
+          getFgColor: () => entry.fgC,
+          getBgColorMode: () => entry.bgM,
+          getBgColor: () => entry.bgC,
+        };
+      },
+    };
+    const mockTerm = {
+      rows: 2,
+      cols: mockRow.length,
+      buffer: {
+        active: {
+          type: "normal" as const,
+          viewportY: 0,
+          baseY: 0,
+          cursorY: 1,
+          cursorX: 0,
+          length: 2,
+          getNullCell: () => ({ getChars: () => "", getWidth: () => 1, isInvisible: () => 0 }),
+          getLine: (y: number) => (y === 0 ? line : { length: mockRow.length, isWrapped: false, getCell: () => undefined }),
+        },
+      },
+    };
+
+    const viewport = captureXtermViewport(mockTerm).text;
+    const live = captureXtermLiveBottomScreen(mockTerm);
+    expect(viewport).toBe(" ╭a  \te\u0301");
+    expect(live.lines).toEqual([" ╭a  \te\u0301", ""]);
+  });
+});
+
 describe("createCoalescedMaxWaitScheduler (R1-11)", () => {
   it("samples continuously changing output at a bounded rate without waiting for quiescence", () => {
     vi.useFakeTimers();
