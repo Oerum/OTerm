@@ -200,6 +200,7 @@ const POST_PROVIDER_WAIT_GRACE_MS = 450;
 const POST_STOP_CONTINUE_MS = 300;
 const CROSS_SOURCE_WAIT_COINCIDENCE_MS = 1500;
 const SLASH_WORK_CORROBORATE_WINDOW_MS = 5000;
+const STALE_UNKEYED_STOP_WINDOW_MS = 5000;
 const MAX_ACKNOWLEDGED_DRAFT_LINES = 64;
 const MAX_ACKNOWLEDGED_DRAFT_CHARS = 4096;
 
@@ -697,6 +698,10 @@ type AgyProofScan = {
   authored: AgyAuthored | null;
   authoredCount: number;
   authoredEnd: number;
+  midTurnIdx: number;
+  midTurnActive: AgyAuthored | null;
+  midTurnCount: number;
+  midTurnEnd: number;
 };
 type AgyOutgoing = { retired: AgyProofScan; prefix: AgyToolPrefix; reprint: AgyRedraw | null; preceding: AgyPreceding | null };
 type AgyTurnMarkers = {
@@ -711,6 +716,7 @@ type AgyTurnMarkers = {
   awaitingFullRedraw: boolean;
   authored: AgyAuthored | null;
   preceding: AgyPreceding | null;
+  midTurnPrompts: AgyAuthored[];
 };
 type AgyReady = {
   row: number;
@@ -743,6 +749,7 @@ type AgyAcquisition = AgyReady & {
   preWorkErase?: AgyRedraw;
   replayPrefix?: AgyReplayPrefix;
   observed?: AgyObservedFacts;
+  midTurnPrompts: AgyAuthored[];
 };
 type AgyOwnership = { acquisition: AgyAcquisition | null; turn: AgyTurnMarkers | null; scope?: AgySubmissionContext };
 export interface AgySubmissionContext {
@@ -766,8 +773,17 @@ type StagedAgySubmission = {
   ownership: AgyOwnership;
   working: boolean;
 };
+type StagedAgySteer = {
+  token: symbol;
+  context: AgySubmissionContext;
+  terminal: XtermTerminalLike;
+  agent: CliAgentId;
+  kind: "prompt" | "slash";
+  authored: AgyAuthored | null;
+};
 const AGY_EXTRA_PROOF_ROWS = 64;
 const MAX_AGY_PREFIX_ITEMS = 64;
+const MAX_AGY_MID_TURN_PROMPTS = 8;
 
 function matchesWrappedAgyLine(
   entries: readonly StructuralMenuRow[],
@@ -877,6 +893,10 @@ function newAgyScan(
     earlierToolRunning: false, fence: null, cancelled: false, recovering, authored,
     authoredCount: prompt ? authored?.tail.length ?? 0 : 0,
     authoredEnd: prompt ? nextRow - 1 : -1,
+    midTurnIdx: 0,
+    midTurnActive: null,
+    midTurnCount: 0,
+    midTurnEnd: -1,
   };
 }
 
@@ -894,6 +914,7 @@ function shiftAgyScan(scan: AgyProofScan, markedPrompt?: AgyTurnRow, markedTool?
   scan.nextRow -= 1;
   if (scan.pending) scan.pending.start -= 1;
   if (scan.authoredEnd >= 0) scan.authoredEnd -= 1;
+  if (scan.midTurnEnd >= 0) scan.midTurnEnd -= 1;
   if (scan.prompt !== markedPrompt) shiftAgyRow(scan.prompt);
   if (scan.latest !== markedTool) shiftAgyRow(scan.latest);
 }
@@ -1193,6 +1214,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   const activeAgy: AgyOwnership = { acquisition: null, turn: null };
   let agyReady: AgyReady | null = null;
   let stagedAgy: StagedAgySubmission | null = null;
+  let stagedAgySteer: StagedAgySteer | null = null;
   let paneAgyPreparation: {
     prepared: PreparedLiveScreenAnalysis;
     target: CliAgentId | null;
@@ -1220,6 +1242,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   let lastProviderWaitAt = 0;
   let pendingStopObserved = false;
   let pendingStopCorrelated = false;
+  let pendingUnworkedAgyStop = false;
+  let readyFreshReplyBeforeStop = false;
   let stopObservedAt = 0;
   let waitingForSetupConsent = false;
   let acknowledgedDraft: AcknowledgedDraftRef | null = null;
@@ -1232,9 +1256,29 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   let activeTurnKey: string | null = null;
   const retiredIncarnations = new Set<string>();
   const completedTurnKeys = new Set<string>();
-  const staleCompletedBoundTurnKeys = new Set<string>();
+  const staleCompletedBoundTurnKeys = new Map<string, number>();
   const seenSubmitKeys = new Set<string>();
   const seenPermissionKeys = new Set<string>();
+
+  function addStaleCompletedBoundTurnKey(key: string, at: number): void {
+    if (staleCompletedBoundTurnKeys.has(key)) {
+      staleCompletedBoundTurnKeys.delete(key);
+    } else if (staleCompletedBoundTurnKeys.size >= MAX_TRACKED_KEYS) {
+      const oldest = staleCompletedBoundTurnKeys.keys().next().value;
+      if (oldest !== undefined) staleCompletedBoundTurnKeys.delete(oldest);
+    }
+    staleCompletedBoundTurnKeys.set(key, at);
+  }
+
+  function consumeFreshStaleBoundTurnKey(t: number): boolean {
+    for (const [key, completedAt] of staleCompletedBoundTurnKeys) {
+      staleCompletedBoundTurnKeys.delete(key);
+      if (t - completedAt < STALE_UNKEYED_STOP_WINDOW_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function snapshot(): AgentTurnSnapshot {
     return {
@@ -1369,10 +1413,40 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   }
 
   function cancelAgySubmission(token?: symbol | null) {
+    if (stagedAgySteer && (token === undefined || token === stagedAgySteer.token)) {
+      stagedAgySteer = null;
+    }
     if (!stagedAgy || (token !== undefined && token !== stagedAgy.token)) return;
     clearAgyTurn(stagedAgy.ownership);
     stagedAgy = null;
     releaseAgyScrollIfUnused();
+  }
+
+  function consumeAgySteer(
+    evidence: AgySubmissionCommit | undefined,
+    expectedKind: "prompt" | "slash",
+  ): StagedAgySteer | null {
+    const pending = stagedAgySteer;
+    if (!pending || !evidence || pending.token !== evidence.token) return null;
+    stagedAgySteer = null;
+    if (
+      pending.kind !== expectedKind ||
+      pending.agent !== agentId ||
+      pending.terminal !== attachedTerminal ||
+      pending.context.sessionId !== evidence.sessionId ||
+      pending.context.generation !== evidence.generation ||
+      pending.context.roleIncarnation !== evidence.roleIncarnation
+    ) {
+      return null;
+    }
+    return pending;
+  }
+
+  function appendAgyMidTurnPrompt(authored: AgyAuthored | null): void {
+    if (!authored) return;
+    const target = activeAgy.turn ?? activeAgy.acquisition;
+    if (!target || target.midTurnPrompts.length >= MAX_AGY_MID_TURN_PROMPTS) return;
+    target.midTurnPrompts.push(authored);
   }
 
   function invalidateAgyMarkers() {
@@ -1518,6 +1592,57 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (!projected?.exactCaret || projected.uncertainEdit || projected.screenMatchLost || projected.unretained ||
         !projected.lines.some((line) => line.trim())) return null;
     return hashAgyAuthoredLines(projected.lines);
+  }
+
+  function buildAgyAuthoredFromWorkingFrame(
+    prepared: ReturnType<typeof prepareLiveScreenAnalysis>,
+    rows: AgyTurnRows,
+    draft: AcknowledgedDraftRef | null,
+    pendingInput: Parameters<typeof projectAgyAuthored>[0] | undefined,
+    context: AgySubmissionContext,
+  ): AgyAuthored | null {
+    if (pendingInput) {
+      const projected = projectAgyAuthored(pendingInput, draft, context, false);
+      if (projected) return projected;
+      const body = pendingInput.startingBody;
+      if (
+        body &&
+        (!draft || (draft.exactCaret && !draft.uncertainEdit && !draft.unretained && draft.lines.join("\n") === body.text))
+      ) {
+        const base = createAcknowledgedDraft(body.text, body.caretOffset, context);
+        const next = applyAcknowledgedDraftChunk(base, pendingInput.bytes, false, false, true);
+        if (next?.exactCaret && !next.uncertainEdit && !next.unretained && next.lines.some((line) => line.trim())) {
+          return hashAgyAuthoredLines(next.lines);
+        }
+      }
+      return null;
+    }
+    if (draft && draft.exactCaret && !draft.uncertainEdit && !draft.unretained && draft.lines.some((line) => line.trim())) {
+      return hashAgyAuthoredLines(draft.lines);
+    }
+    const span = prepared.analysis.editableSpan;
+    if (rows.frameTop !== null && span && prepared.analysis.menu === null && !prepared.analysis.hasAmbiguousClippedMenu) {
+      const entries = prepared.logicalEntries;
+      const first = entries[span.startIdx];
+      const last = entries[span.endIdx];
+      if (
+        first &&
+        last &&
+        /^[❯›>]\s+\S/.test(first.text) &&
+        last.endRawIdx - first.startRawIdx < AGY_EXTRA_PROOF_ROWS
+      ) {
+        const tail: { hash: string; blanks: number }[] = [];
+        for (let i = span.startIdx + 1; i <= span.endIdx; i += 1) {
+          const row = entries[i]!;
+          tail.push({ hash: hashAgyAnchor(row.text), blanks: row.startRawIdx - entries[i - 1]!.endRawIdx - 1 });
+        }
+        return { head: hashAgyAnchor(first.text), tail, trailingBlanks: 0 };
+      }
+    }
+    if (draft && !draft.uncertainEdit && !draft.unretained && draft.lines.some((line) => line.trim())) {
+      return hashAgyAuthoredLines(draft.lines);
+    }
+    return null;
   }
 
   function hashAgyAuthoredLines(lines: readonly string[]): AgyAuthored {
@@ -1688,6 +1813,24 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         const restored = recoverClippedAgyDraft(screen, term, draft, physical, context);
         if (restored) origin = claimClippedAgyOrigin(term, restored);
       }
+      if (
+        !origin &&
+        (opts.kind === "prompt" || opts.kind === "slash") &&
+        turnActive &&
+        status === "working" &&
+        !interruptedByUser &&
+        !waitingForSetupConsent &&
+        rows.readyTop === null &&
+        (activeAgy.turn || activeAgy.acquisition || activeTurnKey !== null)
+      ) {
+        const authored =
+          opts.kind === "prompt"
+            ? buildAgyAuthoredFromWorkingFrame(prepared, rows, draft, opts.pendingInput, context)
+            : null;
+        const token = Symbol();
+        stagedAgySteer = { token, context, terminal: term, agent: intended, kind: opts.kind, authored };
+        return token;
+      }
     }
     if (!origin) return null;
     const token = Symbol();
@@ -1741,7 +1884,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   function beginAgyAcquisition(ready: AgyReady, launchHash?: string): AgyAcquisition {
     return {
       ...ready, scanned: newAgyScan(ready.row, null, false, ready.authored),
-      afterErase: false, sawWorking: false, launchHash,
+      afterErase: false, sawWorking: false, launchHash, midTurnPrompts: [],
     };
   }
 
@@ -1961,7 +2104,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function foldAgyProof(
     scan: AgyProofScan, text: string, start: number, end: number, expected?: AgyToolPrefix,
-    recoveredTools?: Set<string>,
+    recoveredTools?: Set<string>, midTurnPrompts?: readonly AgyAuthored[],
   ): "eligible" | "excluded" | null {
     if (!text.trim()) return "excluded";
     if (scan.prompt && scan.authored) {
@@ -1975,6 +2118,19 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       }
       if (start <= scan.authoredEnd) return null;
     }
+    if (scan.midTurnActive) {
+      const continuation = scan.midTurnActive.tail[scan.midTurnCount];
+      if (continuation) {
+        if (start - scan.midTurnEnd - 1 !== continuation.blanks ||
+            hashAgyAuthoredRow(scan.midTurnActive, text, false) !== continuation.hash) return null;
+        scan.midTurnCount += 1;
+        scan.midTurnEnd = end + (scan.midTurnCount === scan.midTurnActive.tail.length ? scan.midTurnActive.trailingBlanks : 0);
+        if (scan.midTurnCount === scan.midTurnActive.tail.length) scan.midTurnActive = null;
+        return "excluded";
+      }
+      scan.midTurnActive = null;
+    }
+    if (scan.midTurnEnd >= 0 && start <= scan.midTurnEnd) return null;
     const row = readAgyRowEligibility(scan.fence, text);
     scan.fence = row.fence;
     if (scan.recovering && !scan.prompt && row.fence) return null;
@@ -1983,7 +2139,17 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     const ownedBlankHead = !scan.prompt && scan.authored && /^[❯›>]$/.test(text) &&
       hashAgyAuthoredRow(scan.authored, text, true) === scan.authored.head;
     if (boundary === "prompt" || ownedBlankHead) {
-      if (scan.prompt) return null;
+      if (scan.prompt) {
+        const nextMidTurn = midTurnPrompts?.[scan.midTurnIdx];
+        if (nextMidTurn && hashAgyAuthoredRow(nextMidTurn, text, true) === nextMidTurn.head) {
+          scan.midTurnIdx += 1;
+          scan.midTurnActive = nextMidTurn.tail.length > 0 ? nextMidTurn : null;
+          scan.midTurnCount = 0;
+          scan.midTurnEnd = end + (nextMidTurn.tail.length === 0 ? nextMidTurn.trailingBlanks : 0);
+          return "excluded";
+        }
+        return null;
+      }
       if (end - start >= AGY_EXTRA_PROOF_ROWS || text.length > AGY_EXTRA_PROOF_ROWS * 1000) return null;
       const prompt = readAgyPrompt(text, start, end);
       if (scan.authored && hashAgyAuthoredRow(scan.authored, text, true) !== scan.authored.head) return null;
@@ -2033,6 +2199,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     row: NonNullable<ReturnType<typeof readXtermAnchorRow>>,
     expected?: AgyToolPrefix,
     recoveredTools?: Set<string>,
+    midTurnPrompts?: readonly AgyAuthored[],
   ): boolean {
     const at = scan.nextRow;
     if (Boolean(scan.pending) !== row.wrapped) return false;
@@ -2040,7 +2207,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (at - pending.start >= AGY_EXTRA_PROOF_ROWS || pending.text.length > AGY_EXTRA_PROOF_ROWS * 1000) return false;
     scan.nextRow += 1;
     scan.pending = row.continues ? pending : null;
-    return row.continues || foldAgyProof(scan, pending.text.trimEnd(), pending.start, at, expected, recoveredTools) !== null;
+    return row.continues || foldAgyProof(scan, pending.text.trimEnd(), pending.start, at, expected, recoveredTools, midTurnPrompts) !== null;
   }
 
   function releaseAgyScrollIfUnused() {
@@ -2115,7 +2282,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         }
         if (!advanced || scan.nextRow !== retired) continue;
         if (row === undefined) row = readXtermAnchorRow(term, retired);
-        if (!row || !crossAgyRow(scan, row, turn?.expected ?? acquisition?.observed?.expected)) {
+        if (!row || !crossAgyRow(scan, row, turn?.expected ?? acquisition?.observed?.expected, undefined, turn?.midTurnPrompts ?? acquisition?.midTurnPrompts)) {
           invalidateAgyOwnership(owner);
           continue;
         }
@@ -2339,6 +2506,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
     if (repaintAt === null && scan.prompt && scan.authoredEnd < baseY && scan.authoredCount === scan.authored?.tail.length) return null;
     const expected = previous?.expected ?? acquiring?.observed?.expected;
+    const midTurnPrompts = previous?.midTurnPrompts ?? acquiring?.midTurnPrompts;
     const recoveredTools = previous ? new Set<string>() : undefined;
     while (scan.nextRow < baseY || scan.pending) {
       if (scan.nextRow >= cutoff) return null;
@@ -2348,7 +2516,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         scan = repaint;
       }
       const row = physical(scan.nextRow);
-      if (!row || !crossAgyRow(scan, row, expected, recoveredTools)) return null;
+      if (!row || !crossAgyRow(scan, row, expected, recoveredTools, midTurnPrompts)) return null;
     }
     for (const entry of baseEntries) {
       const start = baseY + entry.startRawIdx;
@@ -2361,7 +2529,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         if (!repaint) return null;
         scan = repaint;
       }
-      if (foldAgyProof(scan, entry.text, start, end, expected, recoveredTools) === null) return null;
+      if (foldAgyProof(scan, entry.text, start, end, expected, recoveredTools, midTurnPrompts) === null) return null;
     }
     if (repaintAt !== null && (scan.prompt?.absRow !== repaintAt || scan.cancelled || scan.fence ||
         scan.prefix.count < (expected?.count ?? 0))) return null;
@@ -2496,6 +2664,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
     const repaintAt = reprint?.baseY ?? null;
     const expected = previous?.expected ?? acquiring?.observed?.expected;
+    const midTurnPrompts = previous?.midTurnPrompts ?? acquiring?.midTurnPrompts;
     const recoveredTools = previous && (!reused || repaintAt !== null) ? new Set<string>() : undefined;
     function rememberObserved(scan: AgyProofScan) {
       if ((scan.cancelled || scan.prefix.count > (expected?.count ?? 0)) && ownsAgyPrompt(scan, owner, reads, baseY, frameTop, observeBefore)) {
@@ -2510,7 +2679,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         scanned = repaint;
       }
       const row = physical(scanned.nextRow);
-      if (!row || !crossAgyRow(scanned, row, expected, recoveredTools)) {
+      if (!row || !crossAgyRow(scanned, row, expected, recoveredTools, midTurnPrompts)) {
         rememberObserved(scanned);
         if (!observeOnly) invalidateAgyOwnership(owner);
         return null;
@@ -2525,14 +2694,14 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     const continuedStart = visible.pending?.start;
     while (visible.pending && visible.nextRow <= end) {
       const row = physical(visible.nextRow);
-      if (!row || !crossAgyRow(visible, row, expected, recoveredTools)) {
+      if (!row || !crossAgyRow(visible, row, expected, recoveredTools, midTurnPrompts)) {
         return rememberObserved(visible);
       }
     }
     if (visible.pending && visible.nextRow === frameTop) {
       const rule = physical(visible.nextRow);
       if (rule?.wrapped &&
-          foldAgyProof(visible, visible.pending.text.trimEnd(), visible.pending.start, visible.nextRow - 1, expected, recoveredTools)) {
+          foldAgyProof(visible, visible.pending.text.trimEnd(), visible.pending.start, visible.nextRow - 1, expected, recoveredTools, midTurnPrompts)) {
         visible.pending = null;
       }
     }
@@ -2552,7 +2721,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         if (!repaint) return rememberObserved(visible);
         visible = repaint;
       }
-      const eligibility = foldAgyProof(visible, entry.text, at, last, expected, recoveredTools);
+      const eligibility = foldAgyProof(visible, entry.text, at, last, expected, recoveredTools, midTurnPrompts);
       if (eligibility === null) return rememberObserved(visible);
       if (eligibility === "excluded") excludedRows.add(at);
     }
@@ -2588,7 +2757,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     if (tool && (!command || !command.matchesPrior(tool))) return null;
 
     const boundary = {
-      promptHash: prompt.promptHash, promptAbsRow: prompt.absRow, promptEndAbsRow: visible.authoredEnd,
+      promptHash: prompt.promptHash, promptAbsRow: prompt.absRow,
+      promptEndAbsRow: Math.max(visible.authoredEnd, visible.midTurnEnd),
       toolEndAbsRow: renderedTool?.end ?? null,
       hasRunningTool: visible.earlierToolRunning || command?.running === true,
       canComplete: !visible.cancelled && !previous?.cancelled && !acquiring?.observed?.cancelled && visible.fence === null,
@@ -2602,7 +2772,10 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       visible.prefix.count === 0 && boundary.canComplete && last && !last.startsWrapped &&
       last.startRawIdx === last.endRawIdx && baseY + last.startRawIdx === visible.authoredEnd + 1 &&
       !excludedRows.has(baseY + last.startRawIdx) && isSubstantiveAgyStatusRow(last.text);
-    const verifiedOutgoing = beforeErase && (frameTop !== null || (!observeOnly && splitWorkingRow)) &&
+    const modalOutgoing = beforeErase && !observeOnly && owner === activeAgy && frameTop === null &&
+      prepared.analysis.menu !== null && !prepared.analysis.hasAmbiguousClippedMenu &&
+      (status === "needs_approval" || status === "needs_input" || (sawMidTurnWait && status === "working"));
+    const verifiedOutgoing = beforeErase && (frameTop !== null || (!observeOnly && splitWorkingRow) || modalOutgoing) &&
       (observeBefore === undefined || (frameTop !== null && frameTop <= observeBefore));
     const replay = previous?.redraw?.replay;
     const candidatePreceding = previous
@@ -2647,6 +2820,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         // Never re-process the prompt when it was acquired from a clipped first burst.
         const retired = scanned.nextRow >= start ? scanned : newAgyScan(start, prompt, false, visible.authored);
         const scope = owner.scope;
+        const retainedMidTurnPrompts = previous?.midTurnPrompts ?? acquiring?.midTurnPrompts ?? [];
         clearAgyTurn(owner);
         owner.scope = scope;
         owner.turn = {
@@ -2655,6 +2829,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
           redraw: null, awaitingFullRedraw: false,
           authored: visible.authored,
           preceding,
+          midTurnPrompts: retainedMidTurnPrompts,
         };
         mountAgyScroll(term);
         return true;
@@ -3295,6 +3470,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     chooserDisplay = null;
     clearAgyTurn();
     clearAgyReady();
+    stagedAgySteer = null;
     releaseAgyScrollIfUnused();
     clearAcknowledgedDraft();
     interruptedByUser = false;
@@ -3317,6 +3493,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     lastProviderWaitAt = 0;
     pendingStopObserved = false;
     pendingStopCorrelated = false;
+    pendingUnworkedAgyStop = false;
+    readyFreshReplyBeforeStop = false;
     stopObservedAt = 0;
     waitingForSetupConsent = false;
   }
@@ -3380,6 +3558,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
   ): AgentTurnTransition {
     const prevAgent = agentId;
     if (prevAgent === nextAgentId) return unchanged();
+    stagedAgySteer = null;
     if (stagedAgy && (prevAgent !== null || stagedAgy.originAgent !== null || stagedAgy.agent !== nextAgentId)) {
       cancelAgySubmission();
     }
@@ -3525,6 +3704,19 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     incarnationHadLifecycleActivity = true;
     pendingSlashActionAt = now();
     if (isAgyAgent(agentId)) {
+      const steerSlash = evidence ? consumeAgySteer(evidence, "slash") : null;
+      const hasFreshReadySubmission = Boolean(
+        !steerSlash && ((evidence?.token && stagedAgy?.token === evidence.token) || (!evidence && agyReady)),
+      );
+      const isSeparateMidTurnSlash =
+        turnActive &&
+        status === "working" &&
+        !interruptedByUser &&
+        !hasFreshReadySubmission &&
+        Boolean(steerSlash || (!evidence && sawWorkingDuringTurn && (activeAgy.turn || activeTurnKey !== null)));
+      if (isSeparateMidTurnSlash) {
+        return unchanged();
+      }
       clearAgyTurn();
       if (adoptAgySubmission(evidence, true, "slash")) {
         promotePendingSlashIfRecent(now());
@@ -3552,7 +3744,13 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function startDeliberateWork(
     nextSource: AgentTurnSource,
-    opts?: { isWaitResponse?: boolean; nextTurnKey?: string | null; agySubmission?: AgySubmissionCommit },
+    opts?: {
+      isWaitResponse?: boolean;
+      nextTurnKey?: string | null;
+      agySubmission?: AgySubmissionCommit;
+      midTurnFallback?: AgyAuthored | null;
+      explicitMidTurnText?: boolean;
+    },
   ): AgentTurnTransition {
     const t = now();
     const isWaitResponse = Boolean(opts?.isWaitResponse);
@@ -3560,12 +3758,46 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       isWaitResponse &&
       (status === "needs_approval" || status === "needs_input") &&
       !waitingForSetupConsent;
+    const steerCommit =
+      nextSource === "lifecycle" && !wasMidTurnWait && opts?.agySubmission
+        ? consumeAgySteer(opts.agySubmission, "prompt")
+        : null;
+    const hasFreshAgyReadyOrigin = Boolean(
+      isAgyAgent(agentId) &&
+        !steerCommit &&
+        ((opts?.agySubmission?.token && stagedAgy?.token === opts.agySubmission.token) ||
+          (!opts?.agySubmission && agyReady)),
+    );
+    // Reject unstaged later segments of a single multi-CR physical write (agySubmission.token === null
+    // without an explicit mid-turn composer/programmatic text or staged steer).
+    const isUnstagedLaterSegment = Boolean(
+      opts?.agySubmission && opts.agySubmission.token === null && !opts.explicitMidTurnText,
+    );
+    const isMidTurnFollowUp =
+      nextSource === "lifecycle" &&
+      !wasMidTurnWait &&
+      !isUnstagedLaterSegment &&
+      turnActive &&
+      status === "working" &&
+      !interruptedByUser &&
+      !waitingForSetupConsent &&
+      !hasFreshAgyReadyOrigin &&
+      Boolean(
+        steerCommit ||
+          (sawWorkingDuringTurn && (activeAgy.turn || activeTurnKey !== null)),
+      );
 
     const wasWaiting = isWaitResponse || status === "needs_approval" || status === "needs_input" || status === "blocked";
     updateWaitSuppression(t, wasWaiting ? waitFingerprint : null, isWaitResponse, nextSource);
 
     let observedWork = false;
-    if (!wasMidTurnWait) {
+    if (isMidTurnFollowUp) {
+      if (isAgyAgent(agentId)) {
+        appendAgyMidTurnPrompt(steerCommit?.authored ?? opts?.midTurnFallback ?? null);
+      }
+      observedWork = sawRenderedWorkingSinceSubmit;
+      prepPendingPostPrepWork = false;
+    } else if (!wasMidTurnWait) {
       clearAgyTurn();
       observedWork = adoptAgySubmission(opts?.agySubmission);
       retireCurrentTurnKey();
@@ -3600,6 +3832,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     lastProviderWaitAt = 0;
     pendingStopObserved = false;
     pendingStopCorrelated = false;
+    pendingUnworkedAgyStop = false;
+    readyFreshReplyBeforeStop = false;
     stopObservedAt = 0;
 
     return applyState({
@@ -3614,8 +3848,9 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
   function onRealSubmit(
     _kind: RealSubmitKind,
-    opts?: { isWaitResponse?: boolean; agySubmission?: AgySubmissionCommit },
+    opts?: { isWaitResponse?: boolean; agySubmission?: AgySubmissionCommit; midTurnText?: string },
   ): AgentTurnTransition {
+    const preClearDraft = acknowledgedDraft;
     clearAcknowledgedDraft();
     if (!agentId) return unchanged();
     incarnationHadLifecycleActivity = true;
@@ -3642,7 +3877,22 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       });
     }
     waitingForSetupConsent = false;
-    return startDeliberateWork("lifecycle", { isWaitResponse: Boolean(opts?.isWaitResponse), agySubmission: opts?.agySubmission });
+    const explicitMidTurnText = Boolean(opts?.midTurnText?.trim());
+    const midTurnFallback =
+      explicitMidTurnText
+        ? hashAgyAuthoredLines(opts!.midTurnText!.split("\n"))
+        : preClearDraft &&
+            !preClearDraft.uncertainEdit &&
+            !preClearDraft.unretained &&
+            preClearDraft.lines.some((line) => line.trim())
+          ? hashAgyAuthoredLines(preClearDraft.lines)
+          : null;
+    return startDeliberateWork("lifecycle", {
+      isWaitResponse: Boolean(opts?.isWaitResponse),
+      agySubmission: opts?.agySubmission,
+      midTurnFallback,
+      explicitMidTurnText,
+    });
   }
 
   function onInterrupt(): AgentTurnTransition {
@@ -3657,6 +3907,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     pendingSlashActionAt = 0;
     pendingStopObserved = false;
     pendingStopCorrelated = false;
+    pendingUnworkedAgyStop = false;
+    readyFreshReplyBeforeStop = false;
     stopObservedAt = 0;
     lastProviderWaitAt = 0;
     waitingForSetupConsent = false;
@@ -3780,6 +4032,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
     pendingStopObserved = false;
     pendingStopCorrelated = false;
+    pendingUnworkedAgyStop = false;
+    readyFreshReplyBeforeStop = false;
     stopObservedAt = 0;
     prepPendingPostPrepWork = false;
     readyAfterWorkWhileBound = false;
@@ -3892,8 +4146,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         staleCompletedBoundTurnKeys.delete(activeTurnKey);
       } else {
         // Bound turn completed from verified fresh screen result/summary without a matching Stop;
-        // track its key so a later delayed unkeyed Stop cannot release a subsequent turn.
-        addBoundedKey(staleCompletedBoundTurnKeys, activeTurnKey);
+        // track its key briefly so a later delayed unkeyed Stop cannot release a subsequent turn.
+        addStaleCompletedBoundTurnKey(activeTurnKey, now());
       }
     }
 
@@ -3932,6 +4186,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     lastProviderWaitAt = 0;
     pendingStopObserved = false;
     pendingStopCorrelated = false;
+    pendingUnworkedAgyStop = false;
+    readyFreshReplyBeforeStop = false;
     stopObservedAt = 0;
     waitingForSetupConsent = false;
 
@@ -4047,10 +4303,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       if (
         !turnKey &&
         (!hasDeliberateAction || !turnActive || interruptedByUser || waitingForSetupConsent) &&
-        staleCompletedBoundTurnKeys.size > 0
+        consumeFreshStaleBoundTurnKey(t)
       ) {
-        const oldest = staleCompletedBoundTurnKeys.values().next().value;
-        if (oldest !== undefined) staleCompletedBoundTurnKeys.delete(oldest);
         return unchanged();
       }
     }
@@ -4090,17 +4344,29 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
     // omits prompt_id) is strictly bounded by post-bind screen work-to-ready evidence and must
     // never let a stale unkeyed Stop from a prior turn release the current turn.
     if (!turnKey) {
-      if (staleCompletedBoundTurnKeys.size > 0) {
-        const oldest = staleCompletedBoundTurnKeys.values().next().value;
-        if (oldest !== undefined) staleCompletedBoundTurnKeys.delete(oldest);
+      if (consumeFreshStaleBoundTurnKey(t)) {
         return unchanged();
       }
-      if (agentId !== "codex" && activeTurnKey !== null && sawWorkingAfterProviderBind) {
-        pendingStopObserved = true;
-        pendingStopCorrelated = true;
-        stopObservedAt = t;
-        if (readyAfterWorkWhileBound) {
-          return applyIdleOrCompletion("screen", true);
+      if (agentId !== "codex" && activeTurnKey !== null) {
+        if (sawWorkingAfterProviderBind) {
+          pendingStopObserved = true;
+          pendingStopCorrelated = true;
+          stopObservedAt = t;
+          if (readyAfterWorkWhileBound) {
+            return applyIdleOrCompletion("screen", true);
+          }
+        } else if (isAgyAgent(agentId)) {
+          // Fast Agy turn or background pane whose working spinner cleared between screen
+          // inspections: require a provably fresh reply (never an unchanged pre-submit composer).
+          pendingUnworkedAgyStop = true;
+          if (readyFreshReplyBeforeStop) {
+            sawWorkingDuringTurn = true;
+            sawWorkingAfterProviderBind = true;
+            pendingStopObserved = true;
+            pendingStopCorrelated = true;
+            stopObservedAt = t;
+            return applyIdleOrCompletion("screen", true);
+          }
         }
       }
       return unchanged();
@@ -4279,6 +4545,14 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
 
     if (classified.status === "working") {
       const substantiveWork = !classified.isPreparationWork && !classified.isFooterOnlyWork;
+      const boundAgyFooterWork = Boolean(
+        classified.isFooterOnlyWork &&
+          isAgyAgent(agentId) &&
+          activeTurnKey !== null &&
+          turnActive &&
+          hasDeliberateAction &&
+          !interruptedByUser,
+      );
       if (substantiveWork) agyProof?.commit(true);
       // Preserve fresh provider PermissionRequest briefly while TUI finishes drawing modal chrome.
       if (
@@ -4297,8 +4571,8 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         if (activeTurnKey === null && !sawMidTurnWait && !classified.hasReplyBeforePrep) {
           prepPendingPostPrepWork = true;
         }
-      } else if (substantiveWork) {
-        if (pendingStopObserved && t - stopObservedAt >= POST_STOP_CONTINUE_MS) {
+      } else if (substantiveWork || boundAgyFooterWork) {
+        if (substantiveWork && pendingStopObserved && t - stopObservedAt >= POST_STOP_CONTINUE_MS) {
           pendingStopObserved = false;
           pendingStopCorrelated = false;
           stopObservedAt = 0;
@@ -4312,6 +4586,7 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
         }
       }
       readyAfterWorkWhileBound = false;
+      readyFreshReplyBeforeStop = false;
       suppressedWaitFingerprint = null;
       return applyState({
         status: "working",
@@ -4376,6 +4651,36 @@ export function createAgentTurnTracker(options: AgentTurnTrackerOptions = {}) {
       turnBaselineAnchor,
       incomingTerminal,
     );
+
+    if (
+      hasDeliberateAction &&
+      turnActive &&
+      !interruptedByUser &&
+      !pendingStopCorrelated &&
+      isAgyAgent(agentId) &&
+      activeTurnKey !== null &&
+      agyRows?.readyTop != null &&
+      !(agyProof?.boundary && (agyProof.boundary.hasRunningTool || !agyProof.boundary.canComplete))
+    ) {
+      const hasBoundFreshReply =
+        hasFreshAnchoredResult ||
+        isFreshAnchoredCompletion(
+          classified.completionEvidence ?? null,
+          turnBaselineAnchor,
+          incomingTerminal,
+        );
+      if (hasBoundFreshReply) {
+        if (pendingUnworkedAgyStop) {
+          sawWorkingDuringTurn = true;
+          sawWorkingAfterProviderBind = true;
+          pendingStopObserved = true;
+          pendingStopCorrelated = true;
+          stopObservedAt = t;
+        } else if (!sawWorkingAfterProviderBind) {
+          readyFreshReplyBeforeStop = true;
+        }
+      }
+    }
 
     // Keep a genuine submitted turn Working across bare, unchanged, or stale ready composer
     // frames until credible current-turn completion evidence arrives (fresh anchored reply or

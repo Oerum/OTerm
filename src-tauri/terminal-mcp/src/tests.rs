@@ -87,6 +87,14 @@ fn hook_schema_preserves_only_opaque_stable_correlation() {
         Provider::Agy,
         r#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":0,"initialNumSteps":4,"lastUserInput":"private-marker"}"#,
     );
+    let (_, agy_str_int) = request(
+        Provider::Agy,
+        r#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":"0","initialNumSteps":"4"}"#,
+    );
+    let (_, agy_proto_defaults) = request(
+        Provider::Agy,
+        r#"{"hookEventName":"PreInvocation","conversationId":"raw-session"}"#,
+    );
     let (_, agy_next) = request(
         Provider::Agy,
         r#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":0,"initialNumSteps":9}"#,
@@ -95,8 +103,18 @@ fn hook_schema_preserves_only_opaque_stable_correlation() {
         Provider::Agy,
         r#"{"hookEventName":"Stop","conversationId":"raw-session","executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#,
     );
+    let (agy_cont_stop_event, agy_cont_stop) = request(
+        Provider::Agy,
+        r#"{"hookEventName":"Stop","conversationId":"raw-session","executionNum":2,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#,
+    );
     assert_eq!(agy_submit_event, ProviderEventKind::UserPromptSubmit);
+    assert_eq!(agy_first, agy_str_int);
+    assert!(agy_proto_defaults.turn_key.is_some());
+    assert!(agy_proto_defaults.occurrence_key.is_some());
+    assert_ne!(agy_proto_defaults.turn_key, agy_first.turn_key);
     assert_eq!(agy_stop_event, ProviderEventKind::Stop);
+    assert_eq!(agy_cont_stop_event, ProviderEventKind::Stop);
+    assert_eq!(agy_stop, agy_cont_stop);
     assert_eq!(
         agy_first.provider_session_key,
         agy_next.provider_session_key
@@ -112,10 +130,10 @@ fn hook_schema_preserves_only_opaque_stable_correlation() {
 
     for rejected in [
         br#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":1,"initialNumSteps":4}"#.as_slice(),
+        br#"{"hookEventName":"PreInvocation","conversationId":"raw-session","invocationNum":"1","initialNumSteps":"4"}"#.as_slice(),
         br#"{"hookEventName":"PreInvocation","conversationId":"   ","invocationNum":0,"initialNumSteps":4}"#,
         br#"{"hookEventName":"Stop","conversationId":"raw-session","terminationReason":"USER_CANCELED","fullyIdle":true}"#,
         br#"{"hookEventName":"Stop","conversationId":"raw-session","terminationReason":"NO_TOOL_CALL","fullyIdle":false}"#,
-        br#"{"hookEventName":"Stop","conversationId":"raw-session","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#,
         br#"{"hookEventName":"PostToolUse","conversationId":"raw-session"}"#,
     ] {
         assert!(parse_hook(Provider::Agy, rejected).is_none());

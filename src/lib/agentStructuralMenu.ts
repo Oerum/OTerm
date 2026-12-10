@@ -111,11 +111,11 @@ const STANDALONE_IDLE_FOOTER_BARE_MODE_RE =
 const STANDALONE_IDLE_SHORTCUTS_SEGMENT_RE =
   /^(?:press\s+)?\?\s*for\s+shortcuts(?:\s*\([^)\n]{1,32}\))?$/i;
 const STANDALONE_IDLE_FOOTER_MODE_CHIP_RE =
-  /^(?:plan|manual|auto(?:-accept)?|normal|vim|default|yolo|ask)$/i;
+  /^(?:plan|manual|auto(?:-accept)?|accept[- ]edits|normal|vim|default|yolo|ask)$/i;
 const STANDALONE_IDLE_FOOTER_COMPANION_RE =
-  /^(?:←\s*for\s+agents|(?:↑\/↓|▲\/▼)\s+(?:(?:for|to\s+browse|to\s+cycle|to\s+recall)\s+)?history|(?:f\d+|tab|esc|enter|space|(?:ctrl|alt|shift|cmd|meta)\+[a-z0-9]+)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{0,27}|⚠[\ufe0e\ufe0f]?\s*\d+\s+(?:warnings?|errors?)|plan|manual|auto(?:-accept)?|normal|vim|default|yolo|ask|fast|off|minimal|none|low|medium|high|xhigh|max|[lmh])$/i;
+  /^(?:←\s*for\s+agents|(?:↑\/↓|▲\/▼)\s+(?:(?:for|to\s+browse|to\s+cycle|to\s+recall)\s+)?history|(?:f\d+|tab|esc|enter|space|(?:ctrl|alt|shift|cmd|meta)\+[a-z0-9]+)\s+(?:for|to)\s+[a-z0-9][a-z0-9\s-]{0,27}|⚠[\ufe0e\ufe0f]?\s*\d+\s+(?:warnings?|errors?)|plan|manual|auto(?:-accept)?|accept[- ]edits|normal|vim|default|yolo|ask|fast|off|minimal|none|low|medium|high|xhigh|max|[lmh])$/i;
 const STANDALONE_IDLE_FOOTER_MODEL_SEGMENT_RE =
-  /^(?:(?:gemini|claude|gpt|codex|o[134]|sonnet|opus|haiku|deepseek|qwen|llama)(?:(?:[-.\s](?:v?\d+(?:[.-]\d+)*\.?|\d+b|pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|exp|oss|neon|carbon|ultra|low|medium|high|xhigh|fast|default|latest|auto|off|minimal|none))|\s*\((?:low|medium|high|xhigh|max|fast|default|auto|thinking|off|minimal|none)\)){0,4}|[a-z][a-z0-9._-]{1,20}[\s-]\d+(?:\.\d+)+(?:[\s-](?:pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|oss|neon|carbon|ultra|low|medium|high|xhigh|fast)){0,2})$/i;
+  /^(?:(?:gemini|claude|gpt|codex|o[134]|sonnet|opus|haiku|deepseek|qwen|llama|orchestrator)(?:(?:[-.\s](?:v?\d+(?:[.-]\d+)*\.?|\d+b|pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|exp|oss|neon|carbon|hydrogen|argon|ultra|low|medium|high|xhigh|fast|default|latest|auto|off|minimal|none))|\s*\((?:low|medium|high|xhigh|max|fast|default|auto|thinking|off|minimal|none|neon|carbon|hydrogen|argon)\)){0,4}|[a-z][a-z0-9._-]{1,20}[\s-]\d+(?:\.\d+)+(?:[\s-](?:pro|flash|mini|nano|max|lite|turbo|thinking|sonnet|opus|haiku|codex|preview|oss|neon|carbon|hydrogen|argon|ultra|low|medium|high|xhigh|fast)){0,2})$/i;
 const PASSIVE_STATUS_GROUP_RE =
   /^[a-z0-9][a-z0-9._\s/-]{1,40}\s+[·•|]\s+(?:[^·•|\r\n]{1,32}\s+[·•|]\s+)?(?:[~./\\]|\S*(?:\/|\\)\S*)$/i;
 const MAX_EXTERNAL_FOOTER_SEMANTIC_CHARS = 220;

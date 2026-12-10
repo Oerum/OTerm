@@ -996,7 +996,12 @@ function commitActiveAgentTextSubmit(
   if (isSlashAgentCommand(trimmed)) {
     applyTurnTransition(turnTracker.onSlashCommand(agySubmission));
   } else {
-    applyTurnTransition(turnTracker.onRealSubmit(submitKind, { agySubmission }));
+    applyTurnTransition(
+      turnTracker.onRealSubmit(submitKind, {
+        agySubmission,
+        midTurnText: preWriteStatus === "working" ? trimmed : undefined,
+      }),
+    );
   }
   if (agySubmission?.token) scheduleLiveScreenInspect();
 }
