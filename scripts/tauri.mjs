@@ -10,6 +10,7 @@ import {
 } from "./whisper-backend.mjs";
 import { updaterEndpointForBackend, usesAlternateUpdaterChannel } from "./updater-manifest.mjs";
 import { ensureWindowsLibClang } from "./windows-bindgen.mjs";
+import { ensureWhisperVulkanCmakeFix } from "./whisper-vulkan-cmake.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -103,6 +104,7 @@ try {
 
 const env = { ...process.env };
 ensureWindowsNativeEnv(env, whisperBackend);
+ensureWhisperVulkanCmakeFix(env, whisperBackend);
 args = injectWhisperFeature(args, whisperCargoFeature(whisperBackend));
 
 function readConfigArg(args) {

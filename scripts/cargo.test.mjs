@@ -78,3 +78,13 @@ it("reports a missing Cargo executable as a failed check", async () => {
   expect(process.exitCode).toBe(1);
   expect(error).toHaveBeenCalledWith("spawn cargo ENOENT");
 });
+
+it("injects the Vulkan CMake shader hook when --features whisper-vulkan is requested", async () => {
+  process.platform = "linux";
+  process.env = {};
+  process.argv.push("--features", "whisper-vulkan");
+  await import("./cargo.mjs");
+  expect(spawn.mock.calls[0][2].env.CMAKE_PROJECT_INCLUDE).toMatch(
+    /\/src-tauri\/cmake\/whisper-vulkan-fix\.cmake$/,
+  );
+});
