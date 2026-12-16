@@ -81,7 +81,8 @@ use terminal::commands::{
 use terminal::manager::PtyManager;
 use terminal_mcp::{
     terminal_mcp_codex_launch, terminal_mcp_epoch, terminal_mcp_helper_path,
-    terminal_mcp_invalidate, terminal_mcp_reply, terminal_mcp_set_enabled, TerminalMcp,
+    terminal_mcp_invalidate, terminal_mcp_reply, terminal_mcp_set_allow_control,
+    terminal_mcp_set_enabled, terminal_mcp_spawn, TerminalMcp,
 };
 
 use std::sync::Arc;
@@ -205,7 +206,9 @@ pub fn run() {
             terminal_mcp_helper_path,
             terminal_mcp_invalidate,
             terminal_mcp_reply,
+            terminal_mcp_set_allow_control,
             terminal_mcp_set_enabled,
+            terminal_mcp_spawn,
             fs_list_directory,
             fs_user_home,
             fs_read_file,

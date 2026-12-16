@@ -1,6 +1,6 @@
 import { parse } from "@vue/compiler-sfc";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import appSource from "./App.vue?raw";
 import { buildTerminalCdCommand } from "./lib/terminalCdCommand";
 
@@ -17,6 +17,7 @@ const EXTRACTED_FUNCTIONS = [
   "onSwitchBranch",
   "cdFromExplorer",
   "onSessionCreated",
+  "onSessionEnded",
 ] as const;
 
 function compileAppHandlers(): string {
@@ -65,12 +66,16 @@ function createAppRoutingHarness(opts: {
   pendingCommand?: string;
   agentLaunchPending?: boolean;
   agentLaunchPendingPaneId?: string | null;
+  tabs?: Array<{ id: string; kind: "terminal"; panes: Array<{ id: string }> }>;
+  runBarrier?: <T>(fn: () => T | Promise<T>) => Promise<T>;
 }) {
   const localWrites: Array<{ sessionId: string; data: string }> = [];
   const sshWrites: Array<{ sessionId: string; data: string }> = [];
   const historyRecorded: string[] = [];
   const programmaticNotes: string[] = [];
   const toasts: Array<{ message: string; variant: string }> = [];
+  const closedTabs: string[] = [];
+  const removedPanes: Array<{ tabId: string; paneId: string }> = [];
   const terminalPaneRefs = new Map<string, FakePaneRef>();
   if (opts.paneRef) {
     terminalPaneRefs.set(opts.pane.id, opts.paneRef);
@@ -79,6 +84,12 @@ function createAppRoutingHarness(opts: {
   if (opts.pendingCommand) {
     pendingTerminalCommands.set(opts.pane.id, opts.pendingCommand);
   }
+  const tabs = {
+    value: opts.tabs ?? [{ id: "tab-1", kind: "terminal" as const, panes: [{ id: opts.pane.id }] }],
+  };
+  const closingTabIds = new Set<string>();
+  const pendingMcpPaneReady = new Map<string, (ok: boolean) => void>();
+  const paneInitialSizes = new Map<string, { cols: number; rows: number }>();
   const gitBranchSwitchBusy = { value: false };
   const sourceControlStatus = { value: { repoRoot: "/repo", branch: "main" } };
   const agentLaunchPending = { value: Boolean(opts.agentLaunchPending) };
@@ -90,6 +101,31 @@ function createAppRoutingHarness(opts: {
   let workspacePaneExists = true;
   const bindings: Record<string, unknown> = {
     activePane,
+    tabs,
+    closingTabIds,
+    pendingMcpPaneReady,
+    paneInitialSizes,
+    isTerminalTab: (t: { kind?: string }) => t.kind === "terminal",
+    notificationGuard: { clearPane: () => {} },
+    clearPaneSession: () => {},
+    mcpBridge: {
+      runWithMutationBarrier: async <T,>(fn: () => T | Promise<T>) =>
+        opts.runBarrier ? opts.runBarrier(fn) : fn(),
+    },
+    removePane: (tabId: string, paneId: string) => {
+      const tab = tabs.value.find((t) => t.id === tabId);
+      if (!tab || tab.panes.length <= 1) return false;
+      const idx = tab.panes.findIndex((p) => p.id === paneId);
+      if (idx < 0) return false;
+      tab.panes.splice(idx, 1);
+      removedPanes.push({ tabId, paneId });
+      return true;
+    },
+    closeTab: async (tabId: string) => {
+      closedTabs.push(tabId);
+      const idx = tabs.value.findIndex((t) => t.id === tabId);
+      if (idx >= 0) tabs.value.splice(idx, 1);
+    },
     terminalPaneRefs,
     pendingTerminalCommands,
     gitBranchSwitchBusy,
@@ -112,6 +148,12 @@ function createAppRoutingHarness(opts: {
     clearPaneBootstrappingSession: () => {},
     setPaneSession: (_paneId: string, sessionId: string) => {
       opts.pane.sessionId = sessionId;
+    },
+    settleMcpPaneReady: (paneId: string, ok: boolean) => {
+      const resolve = pendingMcpPaneReady.get(paneId);
+      if (!resolve) return;
+      pendingMcpPaneReady.delete(paneId);
+      resolve(ok);
     },
     clearPendingSshTerminalLaunch: () => {},
     pushAppToast: (message: string, variant: string) => {
@@ -144,6 +186,7 @@ return {
   onSwitchBranch,
   cdFromExplorer,
   onSessionCreated,
+  onSessionEnded,
 };`,
   );
 
@@ -154,11 +197,15 @@ return {
     onSwitchBranch: (branch: string, isRemote: boolean, repoRootOverride?: string) => Promise<void>;
     cdFromExplorer: (path: string, isDir: boolean) => void;
     onSessionCreated: (paneId: string, sessionId: string) => Promise<void>;
+    onSessionEnded: (paneId: string) => void;
   };
 
   return {
     ...api,
     activePane,
+    tabs,
+    closedTabs,
+    removedPanes,
     setSwitchGate: (fn: (() => Promise<void>) | null) => {
       switchGate = fn;
     },
@@ -597,5 +644,42 @@ describe("App.vue sibling GUI auto-Enter transport guards (P10 §4)", () => {
     expect(hClosed.agentLaunchPending.value).toBe(false);
     expect(hClosed.agentLaunchError.value).toBeNull();
     expect(hClosed.toasts).toEqual([]);
+  });
+
+  it("closes a split tab cleanly when both panes exit concurrently while awaiting mutation barriers", async () => {
+    const barrierResolvers: Array<() => void> = [];
+    const h = createAppRoutingHarness({
+      pane: {
+        id: "p1",
+        sessionId: "s1",
+        shellId: "bash",
+        cwd: "/repo",
+        activeAgentId: null,
+        sshEndpointId: null,
+      },
+      tabs: [{ id: "tab-split", kind: "terminal", panes: [{ id: "p1" }, { id: "p2" }] }],
+      runBarrier: async (fn) => {
+        await new Promise<void>((resolve) => {
+          barrierResolvers.push(resolve);
+        });
+        return await fn();
+      },
+    });
+
+    // Both panes exit while tab still has 2 panes.
+    h.onSessionEnded("p1");
+    h.onSessionEnded("p2");
+    expect(barrierResolvers).toHaveLength(2);
+
+    // First barrier removes p1; second barrier re-checks liveTab.panes.length === 1 and closes tab.
+    barrierResolvers[0]!();
+    await vi.waitFor(() =>
+      expect(h.removedPanes).toEqual([{ tabId: "tab-split", paneId: "p1" }]),
+    );
+    expect(h.closedTabs).toEqual([]);
+
+    barrierResolvers[1]!();
+    await vi.waitFor(() => expect(h.closedTabs).toEqual(["tab-split"]));
+    expect(h.tabs.value).toEqual([]);
   });
 });

@@ -154,4 +154,64 @@ describe("terminal groups", () => {
     expect(isTerminalTab(moved!) && moved.groupId).toBeNull();
     expect(isTerminalTab(moved!) && moved.groupScope).toBe("ungrouped");
   });
+
+  it("creates background tabs, splits any tab, removes one split pane, and reorders strictly within group scope", () => {
+    const ws = setup();
+    const g1 = ws.createGroup("Alpha");
+    const g2 = ws.createGroup("Beta");
+    const a1 = ws.createTab("cmd", "C:\\a1", g1.id, "group");
+    const b1 = ws.createTab("cmd", "C:\\b1", g2.id, "group");
+    const a2 = ws.createTerminalTab({
+      shellId: "cmd",
+      cwd: "C:\\a2",
+      groupId: g1.id,
+      groupScope: "group",
+      title: "Worker",
+      initialSessionId: "sess-a2",
+      activate: false,
+    });
+    const a3 = ws.createTerminalTab({
+      shellId: "cmd",
+      cwd: "C:\\a3",
+      groupId: g1.id,
+      groupScope: "group",
+      activate: false,
+    });
+
+    // Background tab did not steal focus from b1.
+    expect(ws.activeTabId.value).toBe(b1.id);
+    expect(a2.title).toBe("Worker");
+    expect(a2.panes[0]?.sessionId).toBe("sess-a2");
+
+    // Reordering a3 up within g1 skips over b1 (which is in g2) and leaves b1's slot untouched.
+    expect(ws.reorderTerminalTabWithinScope(a3.id, { kind: "direction", direction: "up" })).toBe(1);
+    expect(terminalTabIds(ws)).toEqual([a1.id, b1.id, a3.id, a2.id]);
+    expect(ws.reorderTerminalTabWithinScope(a2.id, { kind: "before", anchorTabId: a1.id })).toBe(0);
+    expect(terminalTabIds(ws)).toEqual([a2.id, b1.id, a1.id, a3.id]);
+    expect(ws.reorderTerminalTabWithinScope(a2.id, { kind: "after", anchorTabId: a3.id })).toBe(2);
+    expect(terminalTabIds(ws)).toEqual([a1.id, b1.id, a3.id, a2.id]);
+    // Cross-group anchor fails cleanly without mutating.
+    expect(ws.reorderTerminalTabWithinScope(a2.id, { kind: "before", anchorTabId: b1.id })).toBeNull();
+    expect(ws.getTerminalTabPositionWithinScope(a2.id)).toBe(2);
+
+    // Split a non-active tab, flip orientation, swap panes, then remove one pane without closing the tab.
+    const splitPane = ws.splitTab(a1.id, "horizontal", {
+      shellId: "cmd",
+      cwd: "C:\\a1",
+      customTitle: "Split",
+      initialSessionId: "sess-split",
+      activate: false,
+    });
+    expect(splitPane).not.toBeNull();
+    expect(ws.activeTabId.value).toBe(b1.id);
+    expect(ws.splitTab(a1.id, "vertical")).toBeNull();
+    expect(ws.updateTabSplitLayout(a1.id, { split: "vertical", swapPanes: true })).toBe(true);
+    expect(a1.split).toBe("vertical");
+    expect(a1.panes[0]?.id).toBe(splitPane!.id);
+
+    expect(ws.removePane(a1.id, splitPane!.id)).toBe(true);
+    expect(a1.split).toBe("none");
+    expect(a1.panes).toHaveLength(1);
+    expect(ws.updateTabSplitLayout(a1.id, { split: "horizontal" })).toBe(false);
+  });
 });

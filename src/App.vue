@@ -156,7 +156,7 @@ import type {
   WorkspacePane,
   WorkspaceTerminalTab,
 } from "./types/terminal";
-import type { AgentStatusUpdate } from "./lib/agentStatus";
+import { toMcpTerminalStatus, type AgentStatusUpdate } from "./lib/agentStatus";
 import { parseTerminalAgentProviderEvent } from "./lib/agentTurnTracker";
 import {
   createNotificationDispatchGuard,
@@ -170,13 +170,27 @@ import {
   resolveTabGroupScope,
 } from "./lib/terminalGroupScope";
 import {
+  isTerminalMcpControlDesired,
   isTerminalMcpDesired,
+  registerTerminalMcpAllowControlSync,
   registerTerminalMcpSync,
   reportTerminalMcpOperationalState,
   useTerminalMcpSettings,
 } from "./lib/terminalMcpSettings";
-import { createTerminalMcpBridge } from "./lib/terminalMcpBridge";
-import { queryCodexMcpLaunch } from "./lib/terminalMcpApi";
+import {
+  buildSafeMcpTerminalTitle,
+  createTerminalMcpBridge,
+  MCP_CONTROL_ERRORS,
+  type TerminalMcpCreateHandlerContext,
+  type TerminalMcpMoveHandlerContext,
+} from "./lib/terminalMcpBridge";
+import {
+  queryCodexMcpLaunch,
+  spawnTerminalMcpBackend,
+  type TerminalMcpCreateResult,
+  type TerminalMcpMoveResult,
+  type TerminalMcpSpawnResult,
+} from "./lib/terminalMcpApi";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -500,7 +514,11 @@ const {
   activePane,
   activeTerminalTab,
   createTab,
+  createTerminalTab,
   closeTab: removeTab,
+  splitTab,
+  removePane,
+  updateTabSplitLayout,
   splitActiveTabHorizontal,
   splitActiveTabVertical,
   selectTab,
@@ -528,9 +546,280 @@ const {
   moveTabToGroup,
   moveTab,
   reorderTerminalTab,
+  reorderTerminalTabWithinScope,
+  getTerminalTabPositionWithinScope,
   serializeTerminalWorkspace,
   hydrateTerminalWorkspace,
 } = useWorkspace(() => defaultShellId.value);
+
+const paneInitialSizes = new Map<string, { cols: number; rows: number }>();
+const pendingMcpPaneReady = new Map<string, (ok: boolean) => void>();
+
+function settleMcpPaneReady(paneId: string, ok: boolean) {
+  const resolve = pendingMcpPaneReady.get(paneId);
+  if (!resolve) return;
+  pendingMcpPaneReady.delete(paneId);
+  resolve(ok);
+}
+
+function waitForMcpPaneReady(paneId: string, timeoutMs = 6000): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pendingMcpPaneReady.delete(paneId);
+      resolve(ok);
+    };
+    const timer = window.setTimeout(() => finish(false), timeoutMs);
+    pendingMcpPaneReady.set(paneId, finish);
+  });
+}
+
+function resolveMcpSpawnSize(
+  callerSize: { cols: number; rows: number } | null,
+  split: "horizontal" | "vertical" | null,
+): { cols: number; rows: number } {
+  const baseCols = callerSize && callerSize.cols >= 2 ? callerSize.cols : 120;
+  const baseRows = callerSize && callerSize.rows >= 2 ? callerSize.rows : 30;
+  if (split === "horizontal") {
+    return { cols: Math.max(20, Math.floor(baseCols / 2)), rows: baseRows };
+  }
+  if (split === "vertical") {
+    return { cols: baseCols, rows: Math.max(8, Math.floor(baseRows / 2)) };
+  }
+  return { cols: baseCols, rows: baseRows };
+}
+
+async function createMcpTerminal(
+  ctx: TerminalMcpCreateHandlerContext,
+): Promise<TerminalMcpCreateResult | null> {
+  const shellId = ctx.create.shell ?? resolveDefaultShellId();
+  const { cols, rows } = resolveMcpSpawnSize(ctx.callerSize, ctx.create.split);
+
+  let spawned: TerminalMcpSpawnResult;
+  try {
+    spawned = await spawnTerminalMcpBackend({
+      epoch: ctx.epoch,
+      requestId: ctx.requestId,
+      revision: ctx.revision,
+      shellId,
+      cols,
+      rows,
+      cwd: ctx.create.cwd,
+      callerCwd: ctx.callerPane.cwd || null,
+    });
+  } catch (err) {
+    const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "";
+    if (msg === MCP_CONTROL_ERRORS.UNKNOWN_SHELL) {
+      return { error: MCP_CONTROL_ERRORS.UNKNOWN_SHELL };
+    }
+    if (msg === MCP_CONTROL_ERRORS.INVALID_CWD) {
+      return { error: MCP_CONTROL_ERRORS.INVALID_CWD };
+    }
+    if (msg === "Terminal unavailable") {
+      return null;
+    }
+    return { error: MCP_CONTROL_ERRORS.CREATE_FAILED };
+  }
+
+  if (!ctx.canCommit()) {
+    await killTerminal(spawned.sessionId).catch(() => {});
+    return null;
+  }
+
+  let createdTab: WorkspaceTerminalTab;
+  let createdPane: WorkspacePane;
+  let isSplit = false;
+
+  if (ctx.create.split) {
+    const splitPane = splitTab(ctx.callerTab.id, ctx.create.split, {
+      shellId: spawned.shellId,
+      cwd: spawned.cwd,
+      customTitle: ctx.create.title,
+      initialSessionId: spawned.sessionId,
+      activate: ctx.create.focus,
+    });
+    if (!splitPane) {
+      await killTerminal(spawned.sessionId).catch(() => {});
+      return { error: MCP_CONTROL_ERRORS.TAB_ALREADY_SPLIT };
+    }
+    createdTab = ctx.callerTab;
+    createdPane = splitPane;
+    isSplit = true;
+  } else {
+    const groupId = ctx.callerScope.kind === "group" ? ctx.callerScope.groupId : null;
+    const groupScope = ctx.callerScope.kind === "group" ? "group" : "ungrouped";
+    createdTab = createTerminalTab({
+      shellId: spawned.shellId,
+      cwd: spawned.cwd,
+      groupId,
+      groupScope,
+      title: ctx.create.title,
+      initialSessionId: spawned.sessionId,
+      activate: ctx.create.focus,
+    });
+    const firstPane = createdTab.panes[0];
+    if (!firstPane) {
+      removeTab(createdTab.id);
+      await killTerminal(spawned.sessionId).catch(() => {});
+      return { error: MCP_CONTROL_ERRORS.CREATE_FAILED };
+    }
+    createdPane = firstPane;
+  }
+
+  let rolledBack = false;
+  const rollback = async () => {
+    if (rolledBack) return;
+    rolledBack = true;
+    paneInitialSizes.delete(createdPane.id);
+    settleMcpPaneReady(createdPane.id, false);
+    if (isSplit) {
+      const removed = removePane(createdTab.id, createdPane.id);
+      if (!removed) {
+        const liveTab = tabs.value.find(
+          (t) =>
+            isTerminalTab(t) &&
+            t.id === createdTab.id &&
+            t.panes.some((p) => p.id === createdPane.id),
+        );
+        if (liveTab && isTerminalTab(liveTab) && liveTab.panes.length === 1) {
+          removeTab(liveTab.id);
+          unmountTerminalTab(liveTab.id);
+        }
+      }
+    } else {
+      removeTab(createdTab.id);
+      unmountTerminalTab(createdTab.id);
+    }
+    await killTerminal(spawned.sessionId).catch(() => {});
+  };
+  ctx.registerRollback(rollback);
+
+  paneInitialSizes.set(createdPane.id, { cols, rows });
+  const readyPromise = waitForMcpPaneReady(createdPane.id);
+  ensureTerminalMounted(createdTab.id);
+  if (ctx.create.focus) {
+    agentsViewOpen.value = false;
+    dismissToolWindow();
+  }
+
+  const ready = await readyPromise;
+  const paneRef = terminalPaneRefs.get(createdPane.id);
+  if (!ready || !paneRef || paneRef.getLiveSessionId() !== spawned.sessionId) {
+    await rollback();
+    return { error: MCP_CONTROL_ERRORS.CREATE_FAILED };
+  }
+  if (!ctx.canFinalize(createdTab.id, spawned.sessionId)) {
+    await rollback();
+    return null;
+  }
+
+  if (ctx.create.command) {
+    let delivered = false;
+    try {
+      delivered = await paneRef.runProgrammaticCommand(
+        ctx.create.command,
+        "launcher",
+        () => ctx.canFinalize(createdTab.id, spawned.sessionId),
+      );
+    } catch {
+      delivered = false;
+    }
+    if (!ctx.canFinalize(createdTab.id, spawned.sessionId)) {
+      await rollback();
+      return null;
+    }
+    if (!delivered || paneRef.getLiveSessionId() !== spawned.sessionId) {
+      await rollback();
+      return { error: MCP_CONTROL_ERRORS.CREATE_FAILED };
+    }
+  }
+
+  if (!ctx.canFinalize(createdTab.id, spawned.sessionId)) {
+    await rollback();
+    return null;
+  }
+
+  const paneIndex = Math.max(
+    0,
+    createdTab.panes.findIndex((pane) => pane.id === createdPane.id),
+  );
+  return {
+    handle: spawned.sessionId,
+    title: buildSafeMcpTerminalTitle(createdTab, createdPane, paneIndex, shells.value),
+    agent: createdPane.activeAgentId ?? null,
+    status: toMcpTerminalStatus(createdPane),
+    isSelf: false,
+    shell: spawned.shellId,
+  };
+}
+
+function moveMcpTerminal(
+  ctx: TerminalMcpMoveHandlerContext,
+): TerminalMcpMoveResult | null {
+  let position: number | null = null;
+  if (ctx.move.position !== null) {
+    position = reorderTerminalTabWithinScope(ctx.targetTab.id, {
+      kind: "position",
+      position: ctx.move.position,
+    });
+    if (position === null) return null;
+  } else if (ctx.move.direction !== null) {
+    position = reorderTerminalTabWithinScope(ctx.targetTab.id, {
+      kind: "direction",
+      direction: ctx.move.direction,
+    });
+    if (position === null) return null;
+  } else if (ctx.move.before !== null) {
+    if (!ctx.anchorTab) return null;
+    position = reorderTerminalTabWithinScope(ctx.targetTab.id, {
+      kind: "before",
+      anchorTabId: ctx.anchorTab.id,
+    });
+    if (position === null) return null;
+  } else if (ctx.move.after !== null) {
+    if (!ctx.anchorTab) return null;
+    position = reorderTerminalTabWithinScope(ctx.targetTab.id, {
+      kind: "after",
+      anchorTabId: ctx.anchorTab.id,
+    });
+    if (position === null) return null;
+  }
+
+  if (ctx.move.split !== null || ctx.move.swapPanes) {
+    const updated = updateTabSplitLayout(ctx.targetTab.id, {
+      split: ctx.move.split ?? undefined,
+      swapPanes: ctx.move.swapPanes,
+    });
+    if (!updated) {
+      return { error: MCP_CONTROL_ERRORS.NOT_SPLIT_TAB };
+    }
+    void nextTick(() => {
+      void refitTerminals();
+    });
+  }
+
+  if (position === null) {
+    position = getTerminalTabPositionWithinScope(ctx.targetTab.id);
+    if (position === null) return null;
+  }
+
+  const paneIndex = Math.max(
+    0,
+    ctx.targetTab.panes.findIndex((pane) => pane.id === ctx.targetPane.id),
+  );
+  return {
+    handle: ctx.targetSessionId,
+    title: buildSafeMcpTerminalTitle(ctx.targetTab, ctx.targetPane, paneIndex, shells.value),
+    agent: ctx.targetPane.activeAgentId ?? null,
+    status: toMcpTerminalStatus(ctx.targetPane),
+    isSelf: ctx.targetSessionId === ctx.callerSessionId,
+    position,
+    split: ctx.targetTab.split,
+  };
+}
 
 watch(
   () => tabs.value.flatMap((tab) => isTerminalTab(tab) ? tab.panes.map((pane) => pane.id) : []),
@@ -540,6 +829,8 @@ watch(
       if (!current.has(paneId)) {
         clearAgentComposerDraft(paneId);
         notificationGuard.clearPane(paneId);
+        paneInitialSizes.delete(paneId);
+        settleMcpPaneReady(paneId, false);
       }
     }
   },
@@ -549,6 +840,7 @@ const mountedTerminalTabIds = ref(new Set<string>());
 
 const mcpBridge = createTerminalMcpBridge({
   isEnabled: () => isTerminalMcpDesired(),
+  isControlAllowed: () => isTerminalMcpControlDesired(),
   getWorkspace: () => ({
     tabs: tabs.value,
     groups: terminalGroups.value,
@@ -561,14 +853,20 @@ const mcpBridge = createTerminalMcpBridge({
     return {
       getLiveSessionId: () => paneRef.getLiveSessionId(),
       readViewportScreen: () => paneRef.readMcpViewportScreen(),
+      getSize: () => paneRef.getTerminalSize(),
+      writeInput: (expectedSessionId, input, canWrite) =>
+        paneRef.writeMcpInput(expectedSessionId, input, canWrite),
     };
   },
+  createTerminal: createMcpTerminal,
+  moveTerminal: moveMcpTerminal,
   onOperationalStateChange: (state, error) => {
     reportTerminalMcpOperationalState(state, error);
   },
 });
 
 registerTerminalMcpSync((enabled) => mcpBridge.syncEnabled(enabled));
+registerTerminalMcpAllowControlSync((allowControl) => mcpBridge.syncAllowControl(allowControl));
 provide("runTerminalMcpMutationBarrier", mcpBridge.runWithMutationBarrier);
 
 const mcpTopologySignature = computed(() => {
@@ -2084,6 +2382,7 @@ async function onSessionCreated(paneId: string, sessionId: string) {
   if (!sessionId) return;
   clearPaneBootstrappingSession(paneId);
   setPaneSession(paneId, sessionId);
+  settleMcpPaneReady(paneId, true);
   const pane = findWorkspacePane(paneId);
   if (pane?.sshEndpointId) {
     clearPendingSshTerminalLaunch(paneId);
@@ -2132,6 +2431,9 @@ async function onSessionCreated(paneId: string, sessionId: string) {
 }
 
 function onSessionLaunchFailed(paneId: string, message: string) {
+  const wasPendingMcp = pendingMcpPaneReady.has(paneId);
+  settleMcpPaneReady(paneId, false);
+  if (wasPendingMcp) return;
   if (agentLaunchPendingPaneId.value === paneId) {
     agentLaunchPending.value = false;
     agentLaunchPendingPaneId.value = null;
@@ -2141,12 +2443,16 @@ function onSessionLaunchFailed(paneId: string, message: string) {
 }
 
 function onSessionReleased(paneId: string) {
+  settleMcpPaneReady(paneId, false);
   clearPaneBootstrappingSession(paneId);
   clearPaneSession(paneId);
   notificationGuard.clearPane(paneId);
 }
 
 function onSessionEnded(paneId: string) {
+  const wasPendingMcp = pendingMcpPaneReady.has(paneId);
+  settleMcpPaneReady(paneId, false);
+  if (wasPendingMcp) return;
   notificationGuard.clearPane(paneId);
   if (agentLaunchPendingPaneId.value === paneId) {
     agentLaunchPending.value = false;
@@ -2161,6 +2467,29 @@ function onSessionEnded(paneId: string) {
     return;
   }
   if (closingTabIds.has(tab.id)) return;
+  if (tab.panes.length > 1) {
+    void mcpBridge
+      .runWithMutationBarrier(() => {
+        paneInitialSizes.delete(paneId);
+        const liveTab = tabs.value.find(
+          (t) => isTerminalTab(t) && t.id === tab.id && t.panes.some((p) => p.id === paneId),
+        );
+        if (!liveTab || !isTerminalTab(liveTab) || closingTabIds.has(liveTab.id)) {
+          return false;
+        }
+        if (liveTab.panes.length > 1) {
+          removePane(liveTab.id, paneId);
+          return false;
+        }
+        return true;
+      })
+      .then((shouldClose) => {
+        if (shouldClose) {
+          void closeTab(tab.id);
+        }
+      });
+    return;
+  }
   void closeTab(tab.id);
 }
 
@@ -2650,6 +2979,11 @@ onUnmounted(() => {
   worktreeListRefresh.dispose();
   appUnmounted = true;
   registerTerminalMcpSync(null);
+  registerTerminalMcpAllowControlSync(null);
+  for (const paneId of [...pendingMcpPaneReady.keys()]) {
+    settleMcpPaneReady(paneId, false);
+  }
+  paneInitialSizes.clear();
   mcpBridge.dispose();
   window.removeEventListener("keydown", onKeyDown, true);
   window.removeEventListener("focus", onWindowFocus);
@@ -2888,6 +3222,8 @@ onUnmounted(() => {
                   :session-id="pane.sessionId"
                   :shell-id="pane.shellId"
                   :initial-cwd="pane.cwd"
+                  :initial-cols="paneInitialSizes.get(pane.id)?.cols"
+                  :initial-rows="paneInitialSizes.get(pane.id)?.rows"
                   :active="pane.id === activePaneId && !agentsViewOpen && !toolWindowOpen"
                   :tab-active="tab.id === activeTabId && !agentsViewOpen && !toolWindowOpen"
                   :window-focused="windowFocused"

@@ -45,6 +45,22 @@ describe("shouldBootstrapTerminalAfterListenerSetup", () => {
     ).toBe(false);
     expect(
       shouldBootstrapTerminalAfterListenerSetup({
+        tabActive: false,
+        outputListenerReady: true,
+        exitListenerReady: true,
+        hasRestoredSession: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldBootstrapTerminalAfterListenerSetup({
+        tabActive: false,
+        outputListenerReady: true,
+        exitListenerReady: false,
+        hasRestoredSession: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldBootstrapTerminalAfterListenerSetup({
         tabActive: true,
         outputListenerReady: true,
         exitListenerReady: false,

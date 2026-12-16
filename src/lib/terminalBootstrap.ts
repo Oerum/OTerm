@@ -9,6 +9,10 @@ export function shouldBootstrapTerminalAfterListenerSetup(input: {
   tabActive: boolean;
   outputListenerReady: boolean;
   exitListenerReady: boolean;
+  hasRestoredSession?: boolean;
 }): boolean {
-  return input.tabActive && areTerminalEventListenersReady(input);
+  return (
+    (input.tabActive || Boolean(input.hasRestoredSession)) &&
+    areTerminalEventListenersReady(input)
+  );
 }
