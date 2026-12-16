@@ -44,11 +44,14 @@ watch(promptDefaultBranchPush, (val) => {
 
 const {
   enabled: terminalMcpEnabled,
+  allowControl: terminalMcpAllowControl,
   operationalState: terminalMcpState,
   error: terminalMcpError,
   setEnabled: setTerminalMcpEnabled,
+  setAllowControl: setTerminalMcpAllowControl,
 } = useTerminalMcpSettings();
 const togglingTerminalMcp = ref(false);
+const togglingTerminalMcpControl = ref(false);
 
 const terminalMcpBusy = computed(
   () => togglingTerminalMcp.value || terminalMcpState.value === "enabling",
@@ -106,6 +109,24 @@ async function onToggleTerminalMcp(event: Event) {
 async function onRetryTerminalMcp() {
   if (terminalMcpBusy.value) return;
   await applyTerminalMcpToggle(true);
+}
+
+async function onToggleTerminalMcpAllowControl(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const checked = input.checked;
+  input.checked = terminalMcpAllowControl.value;
+  togglingTerminalMcpControl.value = true;
+  try {
+    const ok = await setTerminalMcpAllowControl(checked);
+    if (checked && !ok) {
+      pushAppToast(
+        terminalMcpError.value ?? "Could not enable Terminal MCP controls.",
+        "error",
+      );
+    }
+  } finally {
+    togglingTerminalMcpControl.value = false;
+  }
 }
 
 const statusTone = computed(() => {
@@ -370,7 +391,7 @@ async function openExternal(url: string) {
             Terminal MCP
           </p>
           <p class="mt-1 text-[10px] leading-relaxed text-[var(--oterm-faint)]">
-            Allow connected local CLI agents running in OTerm to read live terminal screens (read-only). Off by default.
+            Allow connected local CLI agents running in OTerm to inspect live terminal screens and control local terminals in their group. Off by default.
           </p>
         </div>
         <span
@@ -396,11 +417,33 @@ async function openExternal(url: string) {
             Enable Terminal MCP
           </span>
           <span class="block text-[11px] leading-relaxed text-[var(--oterm-muted)]">
-            Grouped agents can read terminals in their own group and Ungrouped terminals. Ungrouped agents can only read Ungrouped terminals.
+            Grouped agents can access terminals in their own group and Ungrouped terminals. Ungrouped agents can only access Ungrouped terminals.
             <strong class="font-medium text-amber-300">
               Eligible ungrouped terminal screens are publicly readable by connected local agents
             </strong>
             when enabled. Place sensitive or SSH terminals in a group to isolate them.
+          </span>
+        </label>
+      </div>
+
+      <div
+        class="flex items-start gap-3 pl-7 transition-opacity"
+        :class="{ 'opacity-65': !terminalMcpEnabled }"
+      >
+        <input
+          id="terminal-mcp-allow-control"
+          :checked="terminalMcpAllowControl"
+          :disabled="terminalMcpBusy || togglingTerminalMcpControl"
+          type="checkbox"
+          class="mt-0.5 h-4 w-4 rounded border-[var(--oterm-border)] bg-transparent text-[var(--oterm-accent)] focus:ring-[var(--oterm-accent)] disabled:cursor-not-allowed disabled:opacity-60"
+          @change="onToggleTerminalMcpAllowControl"
+        />
+        <label for="terminal-mcp-allow-control" class="space-y-1 text-xs text-[var(--oterm-text)]">
+          <span class="block font-medium">
+            Allow agents to control terminals
+          </span>
+          <span class="block text-[11px] leading-relaxed text-[var(--oterm-muted)]">
+            Lets connected agents create new local terminals in their group, reorder or flip/swap split layouts within the same group, and write commands or control keys to other local terminals (never self or SSH). Uncheck to restrict Terminal MCP to read-only access.
           </span>
         </label>
       </div>

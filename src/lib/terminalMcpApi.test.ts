@@ -28,7 +28,9 @@ import {
   listenTerminalMcpQuery,
   queryCodexMcpLaunch,
   replyTerminalMcp,
+  setTerminalMcpAllowControlBackend,
   setTerminalMcpEnabledBackend,
+  spawnTerminalMcpBackend,
   TERMINAL_MCP_QUERY_EVENT,
   type CodexMcpLaunchInfo,
 } from "./terminalMcpApi";
@@ -51,10 +53,52 @@ describe("terminalMcpApi native contract bindings", () => {
       enabled: true,
     });
 
+    await setTerminalMcpAllowControlBackend("epoch-uuid-123", false);
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("terminal_mcp_set_allow_control", {
+      epoch: "epoch-uuid-123",
+      allowControl: false,
+    });
+
+    tauriMocks.invoke.mockResolvedValueOnce({
+      sessionId: "sess-1",
+      cwd: "C:\\repo",
+      shellId: "pwsh",
+    });
+    const spawned = await spawnTerminalMcpBackend({
+      epoch: "epoch-uuid-123",
+      requestId: "req-1",
+      revision: 7,
+      shellId: "pwsh",
+      cols: 120,
+      rows: 30,
+      cwd: "C:\\repo",
+      callerCwd: "C:\\repo",
+    });
+    expect(spawned).toEqual({ sessionId: "sess-1", cwd: "C:\\repo", shellId: "pwsh" });
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("terminal_mcp_spawn", {
+      request: {
+        epoch: "epoch-uuid-123",
+        requestId: "req-1",
+        revision: 7,
+        shellId: "pwsh",
+        cols: 120,
+        rows: 30,
+        cwd: "C:\\repo",
+        callerCwd: "C:\\repo",
+      },
+    });
+
     await invalidateTerminalMcpBackend("epoch-uuid-123", 7);
     expect(tauriMocks.invoke).toHaveBeenCalledWith("terminal_mcp_invalidate", {
       epoch: "epoch-uuid-123",
       revision: 7,
+    });
+
+    await invalidateTerminalMcpBackend("epoch-uuid-123", 8, true);
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("terminal_mcp_invalidate", {
+      epoch: "epoch-uuid-123",
+      revision: 8,
+      barrier: true,
     });
 
     await replyTerminalMcp({ requestId: "req-1", revision: 7, result: null });

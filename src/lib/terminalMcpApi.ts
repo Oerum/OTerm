@@ -6,13 +6,49 @@ import type { CliAgentId } from "./terminalAgentMode";
 
 export const TERMINAL_MCP_QUERY_EVENT = "terminal-mcp-query";
 
-export type TerminalMcpOperation = "list_terminals" | "read_terminal";
+export type TerminalMcpOperation =
+  | "list_terminals"
+  | "read_terminal"
+  | "create_terminal"
+  | "move_terminal"
+  | "write_terminal";
+
+export type TerminalMcpSplitDirection = "horizontal" | "vertical";
+export type TerminalMcpMoveDirection = "up" | "down" | "top" | "bottom";
+export type TerminalMcpControlKey = "ctrl+c" | "ctrl+d" | "ctrl+z" | "enter" | "escape";
+
+export interface TerminalMcpCreateParams {
+  cwd: string | null;
+  shell: string | null;
+  title: string | null;
+  command: string | null;
+  focus: boolean;
+  split: TerminalMcpSplitDirection | null;
+}
+
+export interface TerminalMcpMoveParams {
+  position: number | null;
+  direction: TerminalMcpMoveDirection | null;
+  before: string | null;
+  after: string | null;
+  split: TerminalMcpSplitDirection | null;
+  swapPanes: boolean;
+}
+
+export interface TerminalMcpWriteParams {
+  text: string | null;
+  submit: boolean | null;
+  key: TerminalMcpControlKey | null;
+}
 
 export interface TerminalMcpQueryEvent {
   requestId: string;
   callerSessionId: string;
   operation: TerminalMcpOperation;
   handle: string | null;
+  create?: TerminalMcpCreateParams | null;
+  move?: TerminalMcpMoveParams | null;
+  write?: TerminalMcpWriteParams | null;
   revision: number;
 }
 
@@ -33,15 +69,60 @@ export interface TerminalMcpReadResult extends TerminalMcpTerminalSummary {
   truncated: boolean;
 }
 
+export interface TerminalMcpControlErrorResult {
+  error: string;
+}
+
+export interface TerminalMcpCreateSuccessResult extends TerminalMcpTerminalSummary {
+  shell: string;
+}
+
+export type TerminalMcpCreateResult =
+  | TerminalMcpCreateSuccessResult
+  | TerminalMcpControlErrorResult;
+
+export interface TerminalMcpMoveSuccessResult extends TerminalMcpTerminalSummary {
+  position: number;
+  split: "none" | TerminalMcpSplitDirection;
+}
+
+export type TerminalMcpMoveResult =
+  | TerminalMcpMoveSuccessResult
+  | TerminalMcpControlErrorResult;
+
+export type TerminalMcpWriteResult =
+  | TerminalMcpTerminalSummary
+  | TerminalMcpControlErrorResult;
+
 export type TerminalMcpReplyResult =
   | TerminalMcpListResult
   | TerminalMcpReadResult
+  | TerminalMcpCreateResult
+  | TerminalMcpMoveResult
+  | TerminalMcpWriteResult
   | null;
 
 export interface TerminalMcpReplyPayload {
   requestId: string;
   revision: number;
   result: TerminalMcpReplyResult;
+}
+
+export interface TerminalMcpSpawnRequest {
+  epoch: string;
+  requestId: string;
+  revision: number;
+  shellId: string;
+  cols: number;
+  rows: number;
+  cwd: string | null;
+  callerCwd: string | null;
+}
+
+export interface TerminalMcpSpawnResult {
+  sessionId: string;
+  cwd: string;
+  shellId: string;
 }
 
 export async function getTerminalMcpEpoch(): Promise<string | null> {
@@ -90,12 +171,30 @@ export async function setTerminalMcpEnabledBackend(
   await invoke("terminal_mcp_set_enabled", { epoch, enabled });
 }
 
+export async function setTerminalMcpAllowControlBackend(
+  epoch: string,
+  allowControl: boolean,
+): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("terminal_mcp_set_allow_control", { epoch, allowControl });
+}
+
+export async function spawnTerminalMcpBackend(
+  request: TerminalMcpSpawnRequest,
+): Promise<TerminalMcpSpawnResult> {
+  return invoke<TerminalMcpSpawnResult>("terminal_mcp_spawn", { request });
+}
+
 export async function invalidateTerminalMcpBackend(
   epoch: string,
   revision: number,
+  barrier = false,
 ): Promise<void> {
   if (!isTauri()) return;
-  await invoke("terminal_mcp_invalidate", { epoch, revision });
+  await invoke(
+    "terminal_mcp_invalidate",
+    barrier ? { epoch, revision, barrier: true } : { epoch, revision },
+  );
 }
 
 export interface CodexMcpLaunchInfo {

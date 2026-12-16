@@ -6,14 +6,15 @@ mod platform;
 mod platform;
 
 use crate::process::{installed_peer, same_executable, Process, ProcessTable, APP_EXE};
-use crate::{read_frame, write_frame, Request, ACK, DEADLINE, MAX_RESPONSE, RELEASE};
+use crate::{read_frame, write_frame, Request, ACK, MAX_RESPONSE, RELEASE};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use platform::{client_pid, Listener};
 
 pub async fn query(request: Request) -> Option<Value> {
-    tokio::time::timeout(DEADLINE, exchange(request))
+    let deadline = request.deadline();
+    tokio::time::timeout(deadline, exchange(request))
         .await
         .ok()?
 }
@@ -80,6 +81,7 @@ async fn receive_response(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) ->
 mod tests {
     use super::*;
     use crate::provider::{HookIdentity, Provider, ProviderEventKind};
+    use crate::DEADLINE;
 
     #[tokio::test]
     async fn local_endpoint_authenticates_both_peers_and_survives_reconnection() {

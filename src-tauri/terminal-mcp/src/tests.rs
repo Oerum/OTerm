@@ -154,11 +154,18 @@ async fn oversized_frame_is_refused_before_waiting_for_body() {
 
 #[test]
 fn caller_cannot_submit_session_group_or_revision() {
+    let handle = Uuid::from_u128(1);
     for spoof in [
-        r#"{"operation":"list_terminals","sessionId":"fake"}"#,
-        r#"{"operation":"list_terminals","groupId":"fake"}"#,
-        r#"{"operation":"list_terminals","revision":0}"#,
-        r#"{"operation":"read_terminal","handle":"fake"}"#,
+        r#"{"operation":"list_terminals","sessionId":"fake"}"#.to_owned(),
+        r#"{"operation":"list_terminals","groupId":"fake"}"#.to_owned(),
+        r#"{"operation":"list_terminals","revision":0}"#.to_owned(),
+        r#"{"operation":"read_terminal","handle":"fake"}"#.to_owned(),
+        r#"{"operation":"create_terminal","groupId":"fake"}"#.to_owned(),
+        r#"{"operation":"create_terminal","sshEndpointId":"fake"}"#.to_owned(),
+        r#"{"operation":"move_terminal","groupId":"fake","direction":"up"}"#.to_owned(),
+        format!(
+            r#"{{"operation":"write_terminal","handle":"{handle}","text":"hi","groupId":"fake"}}"#
+        ),
     ] {
         assert!(Request::parse(spoof.as_bytes()).is_none(), "{spoof}");
     }
@@ -166,6 +173,21 @@ fn caller_cannot_submit_session_group_or_revision() {
         Request::parse(br#"{"operation":"read_terminal"}"#),
         Some(Request::ReadTerminal { handle: None })
     );
+    let create =
+        Request::parse(br#"{"operation":"create_terminal","title":"Work","focus":true}"#).unwrap();
+    assert!(create.is_control());
+    assert_eq!(create.deadline(), CREATE_DEADLINE);
+    let mv = Request::parse(br#"{"operation":"move_terminal","direction":"top"}"#).unwrap();
+    assert!(mv.is_control());
+    assert_eq!(mv.deadline(), DEADLINE);
+    let write = Request::parse(
+        format!(r#"{{"operation":"write_terminal","handle":"{handle}","key":"ctrl+c"}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(write.is_control());
+    assert_eq!(write.deadline(), WRITE_DEADLINE);
+    assert_eq!(write.handle(), Some(handle));
 }
 
 #[test]

@@ -20,12 +20,17 @@ import {
   getTerminalMcpError,
   getTerminalMcpOperationalState,
   initTerminalMcpSettings,
+  isTerminalMcpControlAllowed,
   isTerminalMcpEnabled,
+  parseTerminalMcpAllowControlSetting,
   parseTerminalMcpEnabledSetting,
+  registerTerminalMcpAllowControlSync,
   registerTerminalMcpSync,
   reportTerminalMcpOperationalState,
   resetTerminalMcpSettingsForTests,
+  setTerminalMcpAllowControl,
   setTerminalMcpEnabled,
+  TERMINAL_MCP_ALLOW_CONTROL_SETTING_KEY,
   TERMINAL_MCP_ENABLED_SETTING_KEY,
   useTerminalMcpSettings,
 } from "./terminalMcpSettings";
@@ -171,5 +176,43 @@ describe("terminalMcpSettings", () => {
     expect(getTerminalMcpOperationalState()).toBe("enabled");
     expect(getTerminalMcpError()).toBeNull();
     expect(settingsMock.store.get(TERMINAL_MCP_ENABLED_SETTING_KEY)).toBe("true");
+  });
+
+  it("defaults allowControl to true when unset, fails closed on malformed values, and awaits revocation sync", async () => {
+    expect(parseTerminalMcpAllowControlSetting(null)).toBe(true);
+    expect(parseTerminalMcpAllowControlSetting(undefined)).toBe(true);
+    expect(parseTerminalMcpAllowControlSetting("true")).toBe(true);
+    expect(parseTerminalMcpAllowControlSetting("false")).toBe(false);
+    expect(parseTerminalMcpAllowControlSetting("1")).toBe(false);
+    expect(parseTerminalMcpAllowControlSetting("corrupt")).toBe(false);
+
+    await initTerminalMcpSettings();
+    expect(isTerminalMcpControlAllowed()).toBe(true);
+    expect(useTerminalMcpSettings().allowControl.value).toBe(true);
+
+    let resolveRevoke!: () => void;
+    registerTerminalMcpAllowControlSync(async (allow) => {
+      if (!allow) {
+        await new Promise<void>((resolve) => {
+          resolveRevoke = resolve;
+        });
+      }
+      return true;
+    });
+
+    const revoke = setTerminalMcpAllowControl(false);
+    expect(isTerminalMcpControlAllowed()).toBe(true);
+    resolveRevoke();
+    expect(await revoke).toBe(true);
+    expect(isTerminalMcpControlAllowed()).toBe(false);
+    expect(settingsMock.store.get(TERMINAL_MCP_ALLOW_CONTROL_SETTING_KEY)).toBe("false");
+
+    resetTerminalMcpSettingsForTests();
+    await initTerminalMcpSettings();
+    expect(isTerminalMcpControlAllowed()).toBe(false);
+
+    expect(await setTerminalMcpAllowControl(true)).toBe(true);
+    expect(isTerminalMcpControlAllowed()).toBe(true);
+    expect(settingsMock.store.get(TERMINAL_MCP_ALLOW_CONTROL_SETTING_KEY)).toBe("true");
   });
 });

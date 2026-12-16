@@ -185,6 +185,8 @@ import {
   areTerminalEventListenersReady,
   shouldBootstrapTerminalAfterListenerSetup,
 } from "../lib/terminalBootstrap";
+import type { TerminalMcpControlKey } from "../lib/terminalMcpApi";
+import type { TerminalMcpPaneWriteInput } from "../lib/terminalMcpBridge";
 import type { TerminalExitEvent, TerminalOutputEvent } from "../types/terminal";
 import {
   isTerminalAutocompleteConfigured,
@@ -203,6 +205,8 @@ const props = defineProps<{
   sessionId: string | null;
   shellId: string;
   initialCwd: string;
+  initialCols?: number;
+  initialRows?: number;
   active: boolean;
   tabActive: boolean;
   windowFocused?: boolean;
@@ -217,6 +221,7 @@ const isSshSession = computed(() => Boolean(props.sshEndpointId));
 
 async function writeSession(sessionId: string, data: string) {
   if (!sessionLifecycle.canSend(sessionId, bootstrapGeneration)) return;
+  cancelPromptKick();
   if (isSshSession.value) return sshTerminalWrite(sessionId, data);
   return writeTerminal(sessionId, data);
 }
@@ -2539,6 +2544,7 @@ function bootstrapReadyAfterListenerSetup(): boolean {
     tabActive: props.tabActive,
     outputListenerReady: Boolean(unlistenOutput),
     exitListenerReady: Boolean(unlistenExit),
+    hasRestoredSession: Boolean(restoredSessionId),
   });
 }
 
@@ -2704,7 +2710,7 @@ async function bootstrapSession() {
   if (
     disposed ||
     sessionEndedLocally.value ||
-    !props.tabActive ||
+    (!props.tabActive && !restoredSessionId) ||
     localSessionId.value ||
     isBootstrapBlocked() ||
     !terminal ||
@@ -2725,14 +2731,24 @@ async function bootstrapSession() {
       bootstrapComplete.value = false;
       launchError.value = null;
       await nextTick();
-      fitAddon!.fit();
+      if (props.tabActive) {
+        fitAddon!.fit();
+      }
       if (restoredSessionId) {
         const sessionId = restoredSessionId;
         restoredSessionId = null;
-        bindSessionId(sessionId);
+        bindSessionId(
+          sessionId,
+          isValidPtySize(props.initialCols ?? 0, props.initialRows ?? 0)
+            ? { cols: props.initialCols!, rows: props.initialRows! }
+            : undefined,
+        );
         if (!await attachSessionOutput(sessionId, generation)) return;
         bootstrapComplete.value = true;
         emit("sessionCreated", props.paneId, sessionId);
+        if (!isSshSession.value) {
+          schedulePromptKick(sessionId);
+        }
       } else if (isSshSession.value) {
         await ensureSshSession();
         if (localSessionId.value && sessionLifecycle.canSend(localSessionId.value, generation)) {
@@ -2804,7 +2820,7 @@ async function bootstrapSession() {
           break;
         }
       }
-      if (bootstrapComplete.value && terminal && fitAddon) {
+      if (bootstrapComplete.value && terminal && fitAddon && props.tabActive) {
         fitAddon.fit();
         void syncPtyResize();
       }
@@ -2828,7 +2844,7 @@ async function bootstrapSession() {
       if (generation === bootstrapGeneration) sessionBootstrap = null;
       const shouldRetry =
         !disposed &&
-        props.tabActive &&
+        (props.tabActive || Boolean(restoredSessionId)) &&
         generation === bootstrapGeneration &&
         !localSessionId.value &&
         !sessionEndedLocally.value &&
@@ -4372,7 +4388,12 @@ async function mountTerminal() {
   if (!containerRef.value) return;
 
   const useWindowsConPty = isWindowsConPtySession({ isSshSession: isSshSession.value });
+  const initialSize =
+    isValidPtySize(props.initialCols ?? 0, props.initialRows ?? 0)
+      ? { cols: props.initialCols!, rows: props.initialRows! }
+      : {};
   terminal = new Terminal({
+    ...initialSize,
     cursorBlink: true,
     fontFamily: TERMINAL_FONT_FAMILY,
     fontSize: TERMINAL_FONT_SIZE,
@@ -4407,8 +4428,12 @@ async function mountTerminal() {
     )._core?._enableWindowsWrappingHeuristics?.();
   }
   blockRenderer?.installOverlay(containerRef.value);
-  fitAddon.fit();
-  terminal.focus();
+  if (props.tabActive) {
+    fitAddon.fit();
+    if (props.active) {
+      terminal.focus();
+    }
+  }
   registerPathLinkProvider();
   pathRefreshDisposables.push(
     terminal.buffer.onBufferChange((buffer) => {
@@ -4907,11 +4932,15 @@ async function sendAgentPrompt(text: string, expected: SourceControlAgentTarget)
 async function runProgrammaticCommand(
   rawCommand: string,
   source: "launcher" | "history" = "launcher",
+  canWrite?: () => boolean,
 ): Promise<boolean> {
   const trimmed = rawCommand.replace(/[\r\n]+$/, "").trim();
   const sessionId = localSessionId.value;
   const generation = bootstrapGeneration;
   if (!trimmed || !isInputGenerationCurrent(sessionId, generation, true)) {
+    return false;
+  }
+  if (canWrite && !canWrite()) {
     return false;
   }
 
@@ -4925,6 +4954,9 @@ async function runProgrammaticCommand(
       activeAgentId.value !== initialAgentId ||
       terminalInputQueue.roleIncarnation() !== originRoleIncarnation
     ) {
+      return false;
+    }
+    if (canWrite && !canWrite()) {
       return false;
     }
 
@@ -5111,6 +5143,318 @@ function getSelectedOrLastFailedCommand(): string | null {
   return command || null;
 }
 
+const MCP_CONTROL_KEY_BYTES: Record<TerminalMcpControlKey, string> = {
+  "ctrl+c": "\x03",
+  "ctrl+d": "\x04",
+  "ctrl+z": "\x1a",
+  enter: "\r",
+  escape: "\x1b",
+};
+
+function getTerminalSize(): { cols: number; rows: number } | null {
+  if (disposed || !terminal || !isValidPtySize(terminal.cols, terminal.rows)) return null;
+  return { cols: terminal.cols, rows: terminal.rows };
+}
+
+async function writeMcpInput(
+  expectedSessionId: string,
+  input: TerminalMcpPaneWriteInput,
+  canWrite?: () => boolean,
+): Promise<"ok" | "busy" | "aborted" | "failed"> {
+  const generation = bootstrapGeneration;
+  if (
+    disposed ||
+    isSshSession.value ||
+    !bootstrapComplete.value ||
+    localSessionId.value !== expectedSessionId ||
+    !isInputGenerationCurrent(expectedSessionId, generation, true)
+  ) {
+    return "failed";
+  }
+  if (canWrite && !canWrite()) {
+    return "aborted";
+  }
+
+  if (input.key !== undefined) {
+    const payload = MCP_CONTROL_KEY_BYTES[input.key];
+    const slot = terminalInputQueue.reserve(expectedSessionId, generation);
+    try {
+      if (
+        !(await waitForInputSlot(slot, true)) ||
+        isSshSession.value ||
+        localSessionId.value !== expectedSessionId
+      ) {
+        return "failed";
+      }
+      if (canWrite && !canWrite()) {
+        return "aborted";
+      }
+      await writeSession(expectedSessionId, payload);
+      clearDraftState();
+      if (activeAgentId.value) {
+        if (input.key === "ctrl+c") {
+          applyTurnTransition(turnTracker.onInterrupt());
+        }
+        if (
+          input.key === "ctrl+c" ||
+          input.key === "enter" ||
+          input.key === "escape" ||
+          input.key === "ctrl+d"
+        ) {
+          scheduleLiveScreenInspect();
+        }
+      }
+      return "ok";
+    } catch {
+      return "failed";
+    } finally {
+      slot.release();
+    }
+  }
+
+  if (!input.submit) {
+    const sanitized = sanitizeComposerText(input.text);
+    if (!sanitized) return "failed";
+    const slot = terminalInputQueue.reserve(expectedSessionId, generation);
+    try {
+      if (
+        !(await waitForInputSlot(slot, true)) ||
+        isSshSession.value ||
+        localSessionId.value !== expectedSessionId
+      ) {
+        return "failed";
+      }
+      if (canWrite && !canWrite()) {
+        return "aborted";
+      }
+      await writeSession(expectedSessionId, sanitized);
+      rememberDraftInput(sanitized, sanitized, false);
+      return "ok";
+    } catch {
+      return "failed";
+    } finally {
+      slot.release();
+    }
+  }
+
+  if (!activeAgentId.value) {
+    try {
+      const delivered = await runProgrammaticCommand(input.text, "launcher", canWrite);
+      if (delivered) return "ok";
+      return canWrite && !canWrite() ? "aborted" : "failed";
+    } catch {
+      return canWrite && !canWrite() ? "aborted" : "failed";
+    }
+  }
+
+  const trimmed = sanitizeComposerText(input.text).trim();
+  if (!trimmed) return "failed";
+  const initialAgentId = activeAgentId.value;
+  const draftHost = rememberDraftInput as DraftInputHost;
+  const slot = terminalInputQueue.reserve(expectedSessionId, generation);
+  const originRoleIncarnation = slot.originRoleIncarnation;
+  let agySubmission: AgySubmissionCommit | undefined;
+  let writeTerminal: typeof terminal | undefined;
+  let writeAbortOutcome: "busy" | "aborted" | "failed" | null = null;
+  try {
+    if (
+      !(await waitForInputSlot(slot, true)) ||
+      isSshSession.value ||
+      localSessionId.value !== expectedSessionId ||
+      activeAgentId.value !== initialAgentId ||
+      terminalInputQueue.roleIncarnation() !== originRoleIncarnation
+    ) {
+      return "failed";
+    }
+    if (canWrite && !canWrite()) {
+      return "aborted";
+    }
+
+    let expectedMutationSeq = draftHost._mutationSeq ?? 0;
+    const preWriteStatus = turnTracker.snapshot().status;
+    const requireObservedEcho = initialAgentId === "codex";
+    let ownPayloadWritten = false;
+    let writeSurface: ReturnType<typeof inspectLiveAgentWriteSurface> | null = null;
+
+    const isStillValidTarget = (): boolean =>
+      !isSshSession.value &&
+      isInputGenerationCurrent(expectedSessionId, generation, true) &&
+      (writeTerminal === undefined || terminal === writeTerminal) &&
+      activeAgentId.value === initialAgentId &&
+      terminalInputQueue.roleIncarnation() === originRoleIncarnation;
+
+    const verifyWriteSurface = (): "ok" | "busy" | "aborted" | "failed" => {
+      if (!isStillValidTarget()) return "failed";
+      if (canWrite && !canWrite()) return "aborted";
+      if (
+        (typeof pendingBootstrapInput !== "undefined" && pendingBootstrapInput.length > 0) ||
+        (agentComposerRef.value?.isBusy() ?? false)
+      ) {
+        return "busy";
+      }
+      const surface = inspectLiveAgentWriteSurface(
+        initialAgentId,
+        false,
+        ownPayloadWritten ? trimmed : null,
+      );
+      if (surface.hasBlockingModal) {
+        return "busy";
+      }
+      if (ownPayloadWritten) {
+        if ((draftHost._mutationSeq ?? 0) !== expectedMutationSeq) {
+          return "busy";
+        }
+        writeSurface = surface;
+        const ok = requireObservedEcho
+          ? surface.hasConfirmedExactExpectedField
+          : surface.hasConfirmedExpectedOrEmptyField;
+        return ok ? "ok" : "busy";
+      }
+      if ((draftHost._mutationSeq ?? 0) !== expectedMutationSeq || surface.hasForeignLocalDraft) {
+        return "busy";
+      }
+      writeSurface = surface;
+      return surface.hasConfirmedEmptyField ? "ok" : "busy";
+    };
+
+    const initialCheck = verifyWriteSurface();
+    if (initialCheck !== "ok") {
+      return initialCheck;
+    }
+
+    await submitAgentComposerText(
+      expectedSessionId,
+      initialAgentId,
+      trimmed,
+      async (sid, data) => {
+        if (sid !== expectedSessionId) {
+          writeAbortOutcome = "failed";
+          throw new Error("Target terminal changed");
+        }
+        const preCheck = verifyWriteSurface();
+        if (preCheck !== "ok") {
+          writeAbortOutcome = preCheck;
+          throw new Error("Target terminal changed");
+        }
+        if (
+          data.endsWith("\r") &&
+          preWriteStatus !== "needs_approval" &&
+          preWriteStatus !== "needs_input"
+        ) {
+          agySubmission = stageAgyWrite(
+            initialAgentId,
+            sid,
+            generation,
+            originRoleIncarnation,
+            isSlashAgentCommand(trimmed) ? "slash" : "prompt",
+            undefined,
+            writeSurface?.preparedForSubmission,
+            writeSurface?.clippedDraftProof,
+            undefined,
+            data === "\r"
+              ? { completeEmptyField: writeSurface?.liveDetail?.hasCompleteEmptyField === true }
+              : undefined,
+          );
+        }
+        const draftScreen = writeSurface?.preparedForSubmission?.screen;
+        const agyProof =
+          !ownPayloadWritten &&
+          !data.endsWith("\r") &&
+          draftScreen &&
+          writeSurface?.preparedScreen === writeSurface?.preparedForSubmission &&
+          writeSurface?.hasConfirmedEmptyField &&
+          writeSurface.liveDetail?.hasCompleteEmptyField
+            ? turnTracker.prepareAgyDraftInput(
+                initialAgentId,
+                { sessionId: sid, generation, roleIncarnation: originRoleIncarnation },
+                { screen: draftScreen, completeEmpty: true },
+              )
+            : undefined;
+        writeTerminal = terminal;
+        writeSurface = null;
+        await writeSession(sid, data);
+        if (terminal !== writeTerminal) {
+          writeAbortOutcome = "failed";
+          throw new Error("Target terminal changed");
+        }
+        if (!ownPayloadWritten && !data.endsWith("\r")) {
+          if (!isStillValidTarget()) {
+            writeAbortOutcome = "failed";
+            throw new Error("Target terminal changed");
+          }
+          if (canWrite && !canWrite()) {
+            writeAbortOutcome = "aborted";
+            throw new Error("Target terminal access revoked");
+          }
+          clearDraftState(false, Boolean(agyProof));
+          rememberDraftInput(data, data, false, agyProof);
+          expectedMutationSeq = draftHost._mutationSeq ?? 0;
+          ownPayloadWritten = true;
+          if (requireObservedEcho) {
+            await waitForObservedCodexPayloadEcho(terminal, () => {
+              if (!isStillValidTarget()) {
+                writeAbortOutcome = "failed";
+                return { state: "abort", reason: "Target terminal changed" };
+              }
+              if (canWrite && !canWrite()) {
+                writeAbortOutcome = "aborted";
+                return { state: "abort", reason: "Target terminal access revoked" };
+              }
+              if (
+                (typeof pendingBootstrapInput !== "undefined" &&
+                  pendingBootstrapInput.length > 0) ||
+                (draftHost._mutationSeq ?? 0) !== expectedMutationSeq
+              ) {
+                writeAbortOutcome = "busy";
+                return { state: "abort", reason: "Target terminal busy" };
+              }
+              const observed = inspectLiveAgentWriteSurface("codex", false, trimmed);
+              if (observed.hasBlockingModal) {
+                writeAbortOutcome = "busy";
+                return { state: "abort", reason: "Target terminal busy" };
+              }
+              if (observed.hasConfirmedExactExpectedField) {
+                return { state: "ready" };
+              }
+              if (
+                observed.fieldMatch === "foreign_occupied" &&
+                !observed.liveDetail?.isPartialExpectedPrefix
+              ) {
+                writeAbortOutcome = "busy";
+                return { state: "abort", reason: "Target terminal busy" };
+              }
+              return { state: "wait" };
+            });
+          }
+        }
+      },
+    );
+    if (
+      isInputGenerationCurrent(expectedSessionId, generation) &&
+      terminal === writeTerminal &&
+      activeAgentId.value === initialAgentId &&
+      terminalInputQueue.roleIncarnation() === originRoleIncarnation
+    ) {
+      commitActiveAgentTextSubmit(trimmed, "programmatic", preWriteStatus, agySubmission);
+    }
+    return "ok";
+  } catch {
+    return writeAbortOutcome ?? "failed";
+  } finally {
+    if (
+      writeTerminal !== undefined &&
+      terminal === writeTerminal &&
+      isInputGenerationCurrent(expectedSessionId, generation) &&
+      activeAgentId.value === initialAgentId &&
+      terminalInputQueue.roleIncarnation() === originRoleIncarnation
+    ) {
+      turnTracker.retireAgyDraftReceipt();
+    }
+    if (agySubmission?.token) turnTracker.cancelAgySubmission(agySubmission.token);
+    slot.release();
+  }
+}
+
 defineExpose({
   focusTerminal,
   toggleAgentComposer,
@@ -5119,10 +5463,12 @@ defineExpose({
   isAgentComposerOpen: () => agentComposerOpen.value,
   getRoleIncarnation: () => terminalInputQueue.roleIncarnation(),
   getTerminalPreviewText,
+  getTerminalSize,
   killSession,
   getBackendSessionId,
   getLiveSessionId,
   readMcpViewportScreen,
+  writeMcpInput,
   runProgrammaticCommand,
   noteProgrammaticSubmit,
   applyAgentProviderEvent,

@@ -29,6 +29,8 @@ import type { TerminalMcpQueryEvent, TerminalMcpReplyPayload } from "./terminalM
 import {
   buildSafeMcpTerminalTitle,
   createTerminalMcpBridge,
+  MCP_CONTROL_ERRORS,
+  MCP_CONTROL_FAIL_CLOSED_DRAIN_MS,
   MCP_FAIL_CLOSED_DRAIN_MS,
   MCP_MAX_TERMINALS,
   type MountedPaneMcpAccess,
@@ -853,5 +855,758 @@ describe("createTerminalMcpBridge pre-mutation privacy barrier, fail-closed drai
       bridge.dispose();
       resetTerminalMcpSettingsForTests();
     }
+  });
+});
+
+describe("createTerminalMcpBridge control tools (create_terminal, move_terminal, write_terminal)", () => {
+  it("enforces allowControl gating, group scope, self/SSH write guards, split checks, and queue flush before reply", async () => {
+    const groups: TerminalTabGroup[] = [
+      { id: "g1", name: "Alpha", order: 0, color: "none" },
+      { id: "g2", name: "Beta", order: 1, color: "none" },
+    ];
+    const tabG1 = makeTerminalTab({
+      id: "t-g1",
+      groupId: "g1",
+      groupScope: "group",
+      panes: [{ id: "p-g1", sessionId: "sess-g1" }],
+    });
+    const tabG1Ssh = makeTerminalTab({
+      id: "t-g1-ssh",
+      groupId: "g1",
+      groupScope: "group",
+      panes: [{ id: "p-g1-ssh", sessionId: "sess-g1-ssh", sshEndpointId: "ep-1" }],
+    });
+    const tabG2 = makeTerminalTab({
+      id: "t-g2",
+      groupId: "g2",
+      groupScope: "group",
+      panes: [{ id: "p-g2", sessionId: "sess-g2" }],
+    });
+    const tabUngrouped = makeTerminalTab({
+      id: "t-u",
+      groupId: null,
+      groupScope: "ungrouped",
+      panes: [{ id: "p-u", sessionId: "sess-u" }],
+    });
+    const tabs: WorkspaceTab[] = [tabG1, tabG1Ssh, tabG2, tabUngrouped];
+    const mountedTabIds = new Set(["t-g1", "t-g1-ssh", "t-g2", "t-u"]);
+
+    let enabled = true;
+    let allowControl = true;
+    const controlEvents: string[] = [];
+    const replies: TerminalMcpReplyPayload[] = [];
+    const writes: Array<{ sessionId: string; input: unknown }> = [];
+    let emitQuery!: (q: TerminalMcpQueryEvent) => void;
+
+    const createTerminal = vi.fn(async (ctx) => {
+      expect(ctx.callerScope).toEqual({ kind: "group", groupId: "g1" });
+      expect(ctx.canCommit()).toBe(true);
+      bridge.invalidateTopology();
+      return {
+        handle: "sess-new",
+        title: ctx.create.title ?? "Terminal",
+        agent: null,
+        status: "idle" as const,
+        isSelf: false,
+        shell: ctx.create.shell ?? "pwsh",
+      };
+    });
+
+    const moveTerminal = vi.fn((ctx) => ({
+      handle: ctx.targetSessionId,
+      title: "Moved",
+      agent: null,
+      status: "idle" as const,
+      isSelf: ctx.targetSessionId === ctx.callerSessionId,
+      position: ctx.move.position ?? 0,
+      split: ctx.targetTab.split,
+    }));
+
+    const bridge = createTerminalMcpBridge({
+      isEnabled: () => enabled,
+      isControlAllowed: () => allowControl,
+      getWorkspace: () => ({ tabs, groups, shells: SHELLS, mountedTabIds }),
+      getMountedPane: (paneId) => {
+        const pane = tabs
+          .filter(isTerminalTab)
+          .flatMap((t) => t.panes)
+          .find((p) => p.id === paneId);
+        if (!pane?.sessionId) return null;
+        return {
+          getLiveSessionId: () => pane.sessionId,
+          readViewportScreen: () => ({ text: "ok", truncated: false }),
+          getSize: () => ({ cols: 120, rows: 30 }),
+          writeInput: async (sessionId, input) => {
+            writes.push({ sessionId, input });
+            return "ok";
+          },
+        };
+      },
+      createTerminal,
+      moveTerminal,
+      getEpoch: async () => "epoch-ctrl",
+      listenQuery: async (handler) => {
+        emitQuery = handler;
+        return () => {};
+      },
+      setEnabledBackend: async (_ep, value) => {
+        controlEvents.push(`enabled:${value}`);
+      },
+      setAllowControlBackend: async (_ep, value) => {
+        controlEvents.push(`control:${value}`);
+      },
+      invalidateBackend: async (_ep, rev) => {
+        controlEvents.push(`invalidate:${rev}`);
+      },
+      reply: async (payload) => {
+        controlEvents.push(`reply:${payload.requestId}`);
+        replies.push(payload);
+      },
+    });
+
+    await bridge.start();
+    expect(controlEvents).toEqual(["invalidate:1", "control:true", "enabled:true"]);
+
+    // 1. create_terminal flushes queued topology invalidation BEFORE sending reply.
+    controlEvents.length = 0;
+    emitQuery({
+      requestId: "req-create",
+      callerSessionId: "sess-g1",
+      operation: "create_terminal",
+      handle: null,
+      create: { cwd: null, shell: "pwsh", title: "Dev", command: null, focus: false, split: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    expect(controlEvents).toEqual(["invalidate:2", "reply:req-create"]);
+    expect(replies[0]?.result).toMatchObject({ handle: "sess-new", shell: "pwsh", isSelf: false });
+
+    // 2. create_terminal rejects unknown shell profile.
+    emitQuery({
+      requestId: "req-bad-shell",
+      callerSessionId: "sess-g1",
+      operation: "create_terminal",
+      handle: null,
+      create: { cwd: null, shell: "zsh", title: null, command: null, focus: false, split: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    expect(replies[1]?.result).toEqual({ error: MCP_CONTROL_ERRORS.UNKNOWN_SHELL });
+
+    // 3. move_terminal rejects cross-group anchor and non-split tab flip, succeeds on valid reorder.
+    emitQuery({
+      requestId: "req-move-diff-group",
+      callerSessionId: "sess-g1",
+      operation: "move_terminal",
+      handle: "sess-g1",
+      move: { position: null, direction: null, before: "sess-u", after: null, split: null, swapPanes: false },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(3));
+    expect(replies[2]?.result).toEqual({ error: MCP_CONTROL_ERRORS.DIFFERENT_GROUP });
+
+    emitQuery({
+      requestId: "req-move-not-split",
+      callerSessionId: "sess-g1",
+      operation: "move_terminal",
+      handle: "sess-g1",
+      move: { position: null, direction: null, before: null, after: null, split: "vertical", swapPanes: false },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(4));
+    expect(replies[3]?.result).toEqual({ error: MCP_CONTROL_ERRORS.NOT_SPLIT_TAB });
+
+    emitQuery({
+      requestId: "req-move-ok",
+      callerSessionId: "sess-g1",
+      operation: "move_terminal",
+      handle: "sess-g1",
+      move: { position: 0, direction: null, before: null, after: null, split: null, swapPanes: false },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(5));
+    expect(replies[4]?.result).toMatchObject({ handle: "sess-g1", position: 0, isSelf: true });
+
+    // 4. write_terminal enforces scope first (out-of-scope -> null), then rejects self & SSH, allows in-scope local.
+    emitQuery({
+      requestId: "req-write-g2",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-g2",
+      write: { text: "echo nope", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(6));
+    expect(replies[5]?.result).toBeNull();
+
+    emitQuery({
+      requestId: "req-write-self",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-g1",
+      write: { text: "echo self", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(7));
+    expect(replies[6]?.result).toEqual({ error: MCP_CONTROL_ERRORS.WRITE_SELF });
+
+    emitQuery({
+      requestId: "req-write-ssh",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-g1-ssh",
+      write: { text: "ls", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(8));
+    expect(replies[7]?.result).toEqual({ error: MCP_CONTROL_ERRORS.WRITE_SSH });
+
+    emitQuery({
+      requestId: "req-write-ok",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-u",
+      write: { text: null, submit: null, key: "ctrl+c" },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(9));
+    expect(writes).toEqual([{ sessionId: "sess-u", input: { key: "ctrl+c" } }]);
+    expect(replies[8]?.result).toMatchObject({ handle: "sess-u", isSelf: false });
+
+    // 5. Turning allowControl off fails control tools closed while keeping reads operational.
+    allowControl = false;
+    await bridge.syncAllowControl(false);
+    emitQuery({
+      requestId: "req-write-disabled",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-u",
+      write: { text: "echo blocked", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(replies).toHaveLength(10));
+    expect(replies[9]?.result).toBeNull();
+    expect(
+      bridge.evaluateQuerySync(
+        makeQuery({
+          requestId: "read-still-works",
+          callerSessionId: "sess-g1",
+          operation: "list_terminals",
+          revision: bridge.getRevision(),
+        }),
+      ),
+    ).not.toBeNull();
+
+    bridge.dispose();
+  });
+
+  it("passes barrier=true on runWithMutationBarrier, uses the 10.25s control drain window, and syncAllowControl(false) awaits init and drain", async () => {
+    vi.useFakeTimers();
+    try {
+      const tabG1 = makeTerminalTab({
+        id: "t-g1",
+        groupId: "g1",
+        groupScope: "group",
+        panes: [{ id: "p-g1", sessionId: "sess-g1" }],
+      });
+      const groups: TerminalTabGroup[] = [{ id: "g1", name: "Alpha", color: "blue", order: 0 }];
+      const mountedTabIds = new Set(["t-g1"]);
+
+      const invalidations: Array<{ rev: number; barrier: boolean | undefined }> = [];
+      let failAllowControlDisable = false;
+      let allowControl = true;
+
+      const bridge = createTerminalMcpBridge({
+        isEnabled: () => true,
+        isControlAllowed: () => allowControl,
+        getWorkspace: () => ({ tabs: [tabG1], groups, shells: SHELLS, mountedTabIds }),
+        getMountedPane: () => ({
+          getLiveSessionId: () => "sess-g1",
+          readViewportScreen: () => ({ text: "ok", truncated: false }),
+        }),
+        getEpoch: async () => "epoch-drain",
+        listenQuery: async () => () => {},
+        setEnabledBackend: async () => {},
+        setAllowControlBackend: async (_ep, value) => {
+          if (!value && failAllowControlDisable) {
+            throw new Error("control revoke failed");
+          }
+        },
+        invalidateBackend: async (_ep, rev, barrier) => {
+          invalidations.push({ rev, barrier });
+        },
+        reply: async () => {},
+      });
+
+      await bridge.start();
+      invalidations.length = 0;
+
+      // runWithMutationBarrier must send barrier=true so native aborts Create/Control tickets too.
+      await bridge.runWithMutationBarrier(() => {});
+      expect(invalidations).toEqual([{ rev: bridge.getRevision(), barrier: true }]);
+
+      // Losing native on syncAllowControl(false) while control was active must drain past CREATE_DEADLINE (10s).
+      failAllowControlDisable = true;
+      allowControl = false;
+      let disableResolved = false;
+      const disablePromise = bridge.syncAllowControl(false).then(() => {
+        disableResolved = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(MCP_FAIL_CLOSED_DRAIN_MS);
+      expect(disableResolved).toBe(false);
+      await vi.advanceTimersByTimeAsync(
+        MCP_CONTROL_FAIL_CLOSED_DRAIN_MS - MCP_FAIL_CLOSED_DRAIN_MS - 1,
+      );
+      expect(disableResolved).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await disablePromise;
+      expect(disableResolved).toBe(true);
+      bridge.dispose();
+
+      // Calling syncAllowControl(false) while initPromise is still pending awaits init and revokes on native.
+      const epochGate = deferred<string>();
+      const allowCalls: boolean[] = [];
+      let allowControl2 = true;
+      const bridge2 = createTerminalMcpBridge({
+        isEnabled: () => true,
+        isControlAllowed: () => allowControl2,
+        getWorkspace: () => ({ tabs: [tabG1], groups, shells: SHELLS, mountedTabIds }),
+        getMountedPane: () => null,
+        getEpoch: () => epochGate.promise,
+        listenQuery: async () => () => {},
+        setEnabledBackend: async () => {},
+        setAllowControlBackend: async (_ep, value) => {
+          allowCalls.push(value);
+        },
+        invalidateBackend: async () => {},
+        reply: async () => {},
+      });
+
+      const startP = bridge2.start();
+      await Promise.resolve();
+      allowControl2 = false;
+      const revokeP = bridge2.syncAllowControl(false);
+      epochGate.resolve("epoch-late");
+      await Promise.all([startP, revokeP]);
+      expect(allowCalls[allowCalls.length - 1]).toBe(false);
+      bridge2.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts write_terminal mid-flight if target leaves scope, a mutation barrier runs, or control is revoked", async () => {
+    const groups: TerminalTabGroup[] = [
+      { id: "g1", name: "Alpha", color: "blue", order: 0 },
+      { id: "g2", name: "Beta", color: "green", order: 1 },
+    ];
+    const tabG1 = makeTerminalTab({
+      id: "t-g1",
+      groupId: "g1",
+      groupScope: "group",
+      panes: [{ id: "p-g1", sessionId: "sess-g1" }],
+    });
+    const tabU = makeTerminalTab({
+      id: "t-u",
+      groupId: null,
+      groupScope: "ungrouped",
+      panes: [{ id: "p-u", sessionId: "sess-u" }],
+    });
+    const tabs: WorkspaceTab[] = [tabG1, tabU];
+    const mountedTabIds = new Set(["t-g1", "t-u"]);
+
+    let allowControl = true;
+    const replies: TerminalMcpReplyPayload[] = [];
+    let emitQuery!: (q: TerminalMcpQueryEvent) => void;
+    let pendingWriteGate: ReturnType<typeof deferred<void>> | null = null;
+    let lastCanWrite: (() => boolean) | undefined;
+    let ignoreCanWrite = false;
+
+    const bridge = createTerminalMcpBridge({
+      isEnabled: () => true,
+      isControlAllowed: () => allowControl,
+      getWorkspace: () => ({ tabs, groups, shells: SHELLS, mountedTabIds }),
+      getMountedPane: (paneId) => {
+        const pane = tabs
+          .filter(isTerminalTab)
+          .flatMap((t) => t.panes)
+          .find((p) => p.id === paneId);
+        if (!pane?.sessionId) return null;
+        return {
+          getLiveSessionId: () => pane.sessionId,
+          readViewportScreen: () => ({ text: "ok", truncated: false }),
+          writeInput: async (_sid, _input, canWrite) => {
+            lastCanWrite = canWrite;
+            if (pendingWriteGate) {
+              await pendingWriteGate.promise;
+            }
+            if (!ignoreCanWrite && canWrite && !canWrite()) {
+              return "aborted";
+            }
+            return "ok";
+          },
+        };
+      },
+      getEpoch: async () => "epoch-write-race",
+      listenQuery: async (handler) => {
+        emitQuery = handler;
+        return () => {};
+      },
+      setEnabledBackend: async () => {},
+      setAllowControlBackend: async () => {},
+      invalidateBackend: async () => {},
+      reply: async (payload) => {
+        replies.push(payload);
+      },
+    });
+
+    await bridge.start();
+
+    // A. Target moved to another group mid-write -> canWrite() flips false, reply is null.
+    pendingWriteGate = deferred<void>();
+    emitQuery({
+      requestId: "req-write-moved",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-u",
+      write: { text: "echo hi", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(lastCanWrite).toBeDefined());
+    expect(lastCanWrite!()).toBe(true);
+    tabU.groupId = "g2";
+    tabU.groupScope = "group";
+    expect(lastCanWrite!()).toBe(false);
+    pendingWriteGate.resolve();
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    expect(replies[0]?.result).toBeNull();
+
+    // Restore target back to ungrouped for next scenario.
+    tabU.groupId = null;
+    tabU.groupScope = "ungrouped";
+    lastCanWrite = undefined;
+
+    // B. A mutation barrier runs AND finishes mid-write -> barrierSeq changed so canWrite() stays false.
+    pendingWriteGate = deferred<void>();
+    emitQuery({
+      requestId: "req-write-barrier",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-u",
+      write: { text: "echo after-barrier", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(lastCanWrite).toBeDefined());
+    await bridge.runWithMutationBarrier(() => {});
+    expect(lastCanWrite!()).toBe(false);
+    pendingWriteGate.resolve();
+    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    expect(replies[1]?.result).toBeNull();
+
+    // C. Even if a writeInput implementation ignores canWrite and resolves "ok" after target leaves scope,
+    //    handleWriteQuery still re-verifies scope and replies null.
+    ignoreCanWrite = true;
+    lastCanWrite = undefined;
+    pendingWriteGate = deferred<void>();
+    emitQuery({
+      requestId: "req-write-postcheck",
+      callerSessionId: "sess-g1",
+      operation: "write_terminal",
+      handle: "sess-u",
+      write: { text: "echo leak", submit: true, key: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(lastCanWrite).toBeDefined());
+    allowControl = false;
+    await bridge.syncAllowControl(false);
+    pendingWriteGate.resolve();
+    await vi.waitFor(() => expect(replies).toHaveLength(3));
+    expect(replies[2]?.result).toBeNull();
+
+    bridge.dispose();
+  });
+
+  it("rolls back create_terminal when canFinalize fails after a barrier or when native reply rejects", async () => {
+    const groups: TerminalTabGroup[] = [{ id: "g1", name: "Alpha", color: "blue", order: 0 }];
+    const tabG1 = makeTerminalTab({
+      id: "t-g1",
+      groupId: "g1",
+      groupScope: "group",
+      panes: [{ id: "p-g1", sessionId: "sess-g1" }],
+    });
+    const tabs: WorkspaceTab[] = [tabG1];
+    const mountedTabIds = new Set(["t-g1"]);
+
+    const replies: TerminalMcpReplyPayload[] = [];
+    let emitQuery!: (q: TerminalMcpQueryEvent) => void;
+    let rejectNextReply = false;
+    let createGate: ReturnType<typeof deferred<void>> | null = null;
+    let rollbackCalls = 0;
+    let observedCanFinalizeAfterGate: boolean | null = null;
+
+    const bridge = createTerminalMcpBridge({
+      isEnabled: () => true,
+      isControlAllowed: () => true,
+      getWorkspace: () => ({ tabs, groups, shells: SHELLS, mountedTabIds }),
+      getMountedPane: (paneId) => {
+        const pane = tabs
+          .filter(isTerminalTab)
+          .flatMap((t) => t.panes)
+          .find((p) => p.id === paneId);
+        if (!pane?.sessionId) return null;
+        return {
+          getLiveSessionId: () => pane.sessionId,
+          readViewportScreen: () => ({ text: "ok", truncated: false }),
+        };
+      },
+      createTerminal: async (ctx) => {
+        const createdTab = makeTerminalTab({
+          id: "t-new",
+          groupId: "g1",
+          groupScope: "group",
+          panes: [{ id: "p-new", sessionId: "sess-new" }],
+        });
+        tabs.push(createdTab);
+        mountedTabIds.add("t-new");
+        let rolledBack = false;
+        const rollback = async () => {
+          if (rolledBack) return;
+          rolledBack = true;
+          rollbackCalls += 1;
+          const idx = tabs.findIndex((t) => t.id === "t-new");
+          if (idx >= 0) tabs.splice(idx, 1);
+          mountedTabIds.delete("t-new");
+        };
+        ctx.registerRollback(rollback);
+        if (createGate) {
+          await createGate.promise;
+        }
+        observedCanFinalizeAfterGate = ctx.canFinalize("t-new", "sess-new");
+        if (!observedCanFinalizeAfterGate) {
+          await rollback();
+          return null;
+        }
+        return {
+          handle: "sess-new",
+          title: "New",
+          agent: null,
+          status: "idle",
+          isSelf: false,
+          shell: "pwsh",
+        };
+      },
+      getEpoch: async () => "epoch-create-rollback",
+      listenQuery: async (handler) => {
+        emitQuery = handler;
+        return () => {};
+      },
+      setEnabledBackend: async () => {},
+      setAllowControlBackend: async () => {},
+      invalidateBackend: async () => {},
+      reply: async (payload) => {
+        if (rejectNextReply) {
+          rejectNextReply = false;
+          throw new Error("Terminal unavailable");
+        }
+        replies.push(payload);
+      },
+    });
+
+    await bridge.start();
+
+    // A. Barrier runs while createTerminal awaits pane mount -> canFinalize flips false and rolls back.
+    createGate = deferred<void>();
+    emitQuery({
+      requestId: "req-create-barrier",
+      callerSessionId: "sess-g1",
+      operation: "create_terminal",
+      handle: null,
+      create: { cwd: null, shell: "pwsh", title: "New", command: "echo hi", focus: false, split: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(tabs).toHaveLength(2));
+    await bridge.runWithMutationBarrier(() => {});
+    createGate.resolve();
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    expect(observedCanFinalizeAfterGate).toBe(false);
+    expect(rollbackCalls).toBe(1);
+    expect(tabs).toHaveLength(1);
+    expect(replies[0]?.result).toBeNull();
+
+    // B. createTerminal succeeds, then native reply rejects (e.g. deadline expired) -> bridge invokes rollback.
+    createGate = null;
+    rejectNextReply = true;
+    emitQuery({
+      requestId: "req-create-reply-reject",
+      callerSessionId: "sess-g1",
+      operation: "create_terminal",
+      handle: null,
+      create: { cwd: null, shell: "pwsh", title: "New", command: null, focus: false, split: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(rollbackCalls).toBe(2));
+    expect(observedCanFinalizeAfterGate).toBe(true);
+    expect(tabs).toHaveLength(1);
+
+    bridge.dispose();
+  });
+
+  it("drains newly chained barrier/revocation ops before reply, skips stale syncAllowControl(false) during init, and disables native on dispose during in-flight enable", async () => {
+    const groups: TerminalTabGroup[] = [{ id: "g1", name: "Alpha", color: "blue", order: 0 }];
+    const tabG1 = makeTerminalTab({
+      id: "t-g1",
+      groupId: "g1",
+      groupScope: "group",
+      panes: [{ id: "p-g1", sessionId: "sess-g1" }],
+    });
+    const tabs: WorkspaceTab[] = [tabG1];
+    const mountedTabIds = new Set(["t-g1"]);
+
+    // 1. Barrier chained while create_terminal's topology invalidation is in flight must drain
+    //    before reply, fail closed (null), and invoke rollback.
+    const events: string[] = [];
+    const replies: TerminalMcpReplyPayload[] = [];
+    let emitQuery!: (q: TerminalMcpQueryEvent) => void;
+    let topoGate: ReturnType<typeof deferred<void>> | null = null;
+    let rollbackCalls = 0;
+
+    const bridge = createTerminalMcpBridge({
+      isEnabled: () => true,
+      isControlAllowed: () => true,
+      getWorkspace: () => ({ tabs, groups, shells: SHELLS, mountedTabIds }),
+      getMountedPane: (paneId) => {
+        const pane = tabs
+          .filter(isTerminalTab)
+          .flatMap((t) => t.panes)
+          .find((p) => p.id === paneId);
+        if (!pane?.sessionId) return null;
+        return {
+          getLiveSessionId: () => pane.sessionId,
+          readViewportScreen: () => ({ text: "ok", truncated: false }),
+        };
+      },
+      createTerminal: async (ctx) => {
+        ctx.registerRollback(async () => {
+          rollbackCalls += 1;
+        });
+        bridge.invalidateTopology();
+        return {
+          handle: "sess-new",
+          title: "New",
+          agent: null,
+          status: "idle",
+          isSelf: false,
+          shell: "pwsh",
+        };
+      },
+      getEpoch: async () => "epoch-queue-race",
+      listenQuery: async (handler) => {
+        emitQuery = handler;
+        return () => {};
+      },
+      setEnabledBackend: async () => {},
+      setAllowControlBackend: async () => {},
+      invalidateBackend: async (_ep, _rev, barrier) => {
+        if (!barrier && topoGate) {
+          events.push("topo:start");
+          await topoGate.promise;
+          events.push("topo:end");
+          return;
+        }
+        if (barrier) {
+          events.push("barrier");
+        }
+      },
+      reply: async (payload) => {
+        events.push(`reply:${payload.result === null ? "null" : "ok"}`);
+        replies.push(payload);
+      },
+    });
+
+    await bridge.start();
+    topoGate = deferred<void>();
+    emitQuery({
+      requestId: "req-create-qrace",
+      callerSessionId: "sess-g1",
+      operation: "create_terminal",
+      handle: null,
+      create: { cwd: null, shell: "pwsh", title: "New", command: null, focus: false, split: null },
+      revision: bridge.getRevision(),
+    });
+    await vi.waitFor(() => expect(events).toEqual(["topo:start"]));
+
+    // Chain a mutation barrier while Q1 (topo invalidation) is still pending.
+    const barrierP = bridge.runWithMutationBarrier(() => {});
+    topoGate.resolve();
+    await barrierP;
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+
+    expect(events).toEqual(["topo:start", "topo:end", "barrier", "reply:null"]);
+    expect(replies[0]?.result).toBeNull();
+    expect(rollbackCalls).toBe(1);
+    bridge.dispose();
+
+    // 2. Stale syncAllowControl(false) awaiting initPromise must not overwrite a newer syncAllowControl(true).
+    const epochGate = deferred<string>();
+    const allowCalls: boolean[] = [];
+    let allowSetting = true;
+    const bridge2 = createTerminalMcpBridge({
+      isEnabled: () => true,
+      isControlAllowed: () => allowSetting,
+      getWorkspace: () => ({ tabs, groups, shells: SHELLS, mountedTabIds }),
+      getMountedPane: () => null,
+      getEpoch: () => epochGate.promise,
+      listenQuery: async () => () => {},
+      setEnabledBackend: async () => {},
+      setAllowControlBackend: async (_ep, value) => {
+        allowCalls.push(value);
+      },
+      invalidateBackend: async () => {},
+      reply: async () => {},
+    });
+
+    const startP2 = bridge2.start();
+    await Promise.resolve();
+    allowSetting = false;
+    const staleOffP = bridge2.syncAllowControl(false);
+    allowSetting = true;
+    const freshOnP = bridge2.syncAllowControl(true);
+    epochGate.resolve("epoch-toggle-race");
+    const [, offApplied, onApplied] = await Promise.all([startP2, staleOffP, freshOnP]);
+    expect(offApplied).toBe(false);
+    expect(onApplied).toBe(true);
+    expect(allowCalls.length).toBeGreaterThan(0);
+    expect(allowCalls.every((v) => v === true)).toBe(true);
+    bridge2.dispose();
+
+    // 3. dispose() while setEnabledBackend(ep, true) is still in flight still disables native cleanly.
+    const enableGate = deferred<void>();
+    const enableLog: boolean[] = [];
+    const bridge3 = createTerminalMcpBridge({
+      isEnabled: () => true,
+      isControlAllowed: () => true,
+      getWorkspace: () => ({ tabs, groups, shells: SHELLS, mountedTabIds }),
+      getMountedPane: () => null,
+      getEpoch: async () => "epoch-dispose-race",
+      listenQuery: async () => () => {},
+      setEnabledBackend: async (_ep, value) => {
+        enableLog.push(value);
+        if (value) {
+          await enableGate.promise;
+        }
+      },
+      setAllowControlBackend: async () => {},
+      invalidateBackend: async () => {},
+      reply: async () => {},
+    });
+
+    const startP3 = bridge3.start();
+    await vi.waitFor(() => expect(enableLog).toEqual([true]));
+    bridge3.dispose();
+    enableGate.resolve();
+    await startP3;
+    await bridge3.flushBackendQueue();
+    expect(enableLog).toEqual([true, false]);
   });
 });

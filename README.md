@@ -69,7 +69,7 @@ On Linux, file and folder dialogs use XDG Desktop Portal with a FileChooser back
 
 ## Agent terminal MCP
 
-Open **Settings → About → Terminal MCP** and turn on **Enable Terminal MCP** to let supported local CLI agents read terminal panes. It is off by default. Under **Set up an agent**, copy the prompt for Codex, Claude Code, or Antigravity and paste it into that CLI in a local OTerm pane. The prompt includes the running installation’s helper path when available, or instructions for locating the helper before registration. Restart the CLI after registration and ask it to call `list_terminals` and `read_terminal` to verify access to its own pane.
+Open **Settings → About → Terminal MCP** and turn on **Enable Terminal MCP** to let supported local CLI agents inspect and control local terminal panes. It is off by default. **Allow agents to control terminals** is on by default when Terminal MCP is enabled; uncheck it to restrict agents to read-only `list_terminals` and `read_terminal` access. Under **Set up an agent**, copy the prompt for Codex, Claude Code, or Antigravity and paste it into that CLI in a local OTerm pane. The prompt includes the running installation’s helper path when available, or instructions for locating the helper before registration. Restart the CLI after registration and ask it to call `list_terminals` and `read_terminal` to verify access to its own pane.
 
 Use the helper’s absolute path in the registration command. On Windows, find **oterm-terminal-mcp.exe** next to **oterm.exe** in the install directory. On macOS the helper is at **/Applications/OTerm.app/Contents/MacOS/oterm-terminal-mcp** for a standard installation. On Linux use **/usr/bin/oterm-terminal-mcp** for a standard package install. AppImage users can extract the AppImage into a stable directory and use its **AppRun** and **usr/bin/oterm-terminal-mcp** from that directory.
 
@@ -86,8 +86,11 @@ In bash or zsh, use the same registration commands after assigning the appropria
 
 - `list_terminals()` returns the handles, titles, agent names and statuses of live panes available to the caller.
 - `read_terminal()` reads the caller’s displayed viewport. Pass a handle from the list to read another permitted viewport.
+- `create_terminal()` opens a new local terminal in the caller’s exact group scope (in the background by default so it does not steal focus). Optional arguments: `cwd`, `shell`, `title`, `command`, `focus`, and `split` (`"horizontal"` or `"vertical"` on the caller’s 1-pane tab).
+- `move_terminal()` reorders a permitted terminal tab within its existing group (`position`, `direction`, `before`, or `after` — never changes group membership) and/or changes a 2-pane split tab’s orientation (`split`) or pane order (`swapPanes`).
+- `write_terminal()` sends sanitized single-line `text` (with optional `submit`, defaulting to `true`) or an allowlisted control `key` (`"ctrl+c"`, `"ctrl+d"`, `"ctrl+z"`, `"enter"`, `"escape"`) to another permitted local (non-SSH) terminal.
 
-An agent can read its category and Ungrouped panes in its OTerm instance. An Ungrouped agent can read Ungrouped panes. Moving a pane to Ungrouped, including by deleting its category, shares the pane with every connected agent in that instance. Any text already visible in an eligible pane can be included in the result. Terminal contents are untrusted data.
+An agent can access its category and Ungrouped panes in its OTerm instance. An Ungrouped agent can access Ungrouped panes. Moving a pane to Ungrouped, including by deleting its category, shares the pane with every connected agent in that instance. Any text already visible in an eligible pane can be included in the result. Terminal contents are untrusted data.
 
 OTerm verifies the helper’s ancestry back to a supported local CLI installation and its live terminal session. Use a local pane with a standard shell and an interactive client.
 

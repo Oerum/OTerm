@@ -19,7 +19,43 @@ import {
   collectUnambiguousGroupIds,
   createUniqueGroupId,
   resolveTabGroupScope,
+  type ResolvedTabGroupScope,
 } from "../lib/terminalGroupScope";
+
+export interface CreateTerminalTabOptions {
+  shellId?: string;
+  cwd?: string;
+  groupId?: string | null;
+  groupScope?: TerminalGroupScope;
+  title?: string | null;
+  initialSessionId?: string | null;
+  activate?: boolean;
+}
+
+export interface SplitTabOptions {
+  shellId?: string;
+  cwd?: string;
+  customTitle?: string | null;
+  initialSessionId?: string | null;
+  activate?: boolean;
+}
+
+export type ScopeTabPlacement =
+  | { kind: "position"; position: number }
+  | { kind: "direction"; direction: "up" | "down" | "top" | "bottom" }
+  | { kind: "before"; anchorTabId: string }
+  | { kind: "after"; anchorTabId: string };
+
+function sameResolvedScope(
+  a: ResolvedTabGroupScope,
+  b: ResolvedTabGroupScope,
+): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "group" && b.kind === "group") {
+    return a.groupId === b.groupId;
+  }
+  return a.kind === "ungrouped";
+}
 
 let nextId = 1;
 function uid(prefix: string) {
@@ -169,22 +205,23 @@ export function useWorkspace(getDefaultShellId: () => string) {
     };
   }
 
-  function createTab(
-    shellId?: string,
-    cwd?: string,
-    groupId: string | null = null,
-    groupScope?: TerminalGroupScope,
-  ) {
+  function createTerminalTab(options: CreateTerminalTabOptions = {}) {
     const pane = createPane(
-      shellId,
-      cwdForNewTerminal(activePane.value?.cwd, cwd),
+      options.shellId,
+      cwdForNewTerminal(activePane.value?.cwd, options.cwd),
     );
+    if (options.initialSessionId) {
+      pane.sessionId = options.initialSessionId;
+    }
     const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
-    const resolved = resolveTabGroupScope({ groupId, groupScope }, validIds);
+    const resolved = resolveTabGroupScope(
+      { groupId: options.groupId ?? null, groupScope: options.groupScope },
+      validIds,
+    );
     const tab: WorkspaceTerminalTab = {
       kind: "terminal",
       id: uid("tab"),
-      title: "Terminal",
+      title: options.title?.trim() || "Terminal",
       color: "none",
       groupId: resolved.kind === "group" ? resolved.groupId : null,
       groupScope: resolved.kind,
@@ -192,10 +229,21 @@ export function useWorkspace(getDefaultShellId: () => string) {
       split: "none",
     };
     tabs.value.push(tab);
-    activeTabId.value = tab.id;
-    activePaneId.value = pane.id;
-    rememberActiveTerminal(tab.id, pane.id);
+    if (options.activate !== false) {
+      activeTabId.value = tab.id;
+      activePaneId.value = pane.id;
+      rememberActiveTerminal(tab.id, pane.id);
+    }
     return tab;
+  }
+
+  function createTab(
+    shellId?: string,
+    cwd?: string,
+    groupId: string | null = null,
+    groupScope?: TerminalGroupScope,
+  ) {
+    return createTerminalTab({ shellId, cwd, groupId, groupScope, activate: true });
   }
 
   function openPullRequestsTab(repoRoot: string) {
@@ -457,6 +505,62 @@ export function useWorkspace(getDefaultShellId: () => string) {
         rememberActiveTerminal(next.id, nextPane);
       }
     }
+  }
+
+  function splitTab(
+    tabId: string,
+    direction: "horizontal" | "vertical",
+    options?: SplitTabOptions,
+  ): WorkspacePane | null {
+    const tab = findTerminalTab(tabId);
+    if (!tab || tab.panes.length >= 2) return null;
+    const baseCwd = tab.panes[0]?.cwd;
+    const pane = createPane(
+      options?.shellId,
+      cwdForNewTerminal(baseCwd, options?.cwd),
+    );
+    pane.customTitle = options?.customTitle?.trim() || null;
+    if (options?.initialSessionId) {
+      pane.sessionId = options.initialSessionId;
+    }
+    tab.split = direction;
+    tab.panes.push(pane);
+    if (options?.activate === true) {
+      activeTabId.value = tab.id;
+      activePaneId.value = pane.id;
+      rememberActiveTerminal(tab.id, pane.id);
+    }
+    return pane;
+  }
+
+  function removePane(tabId: string, paneId: string): boolean {
+    const tab = findTerminalTab(tabId);
+    if (!tab || tab.panes.length < 2) return false;
+    const index = tab.panes.findIndex((pane) => pane.id === paneId);
+    if (index === -1) return false;
+    tab.panes.splice(index, 1);
+    tab.split = "none";
+    if (activeTabId.value === tabId && activePaneId.value === paneId) {
+      const surviving = tab.panes[0]?.id ?? null;
+      activePaneId.value = surviving;
+      rememberActiveTerminal(tabId, surviving);
+    }
+    return true;
+  }
+
+  function updateTabSplitLayout(
+    tabId: string,
+    options: { split?: "horizontal" | "vertical"; swapPanes?: boolean },
+  ): boolean {
+    const tab = findTerminalTab(tabId);
+    if (!tab || tab.panes.length !== 2) return false;
+    if (options.split) {
+      tab.split = options.split;
+    }
+    if (options.swapPanes) {
+      tab.panes = [tab.panes[1]!, tab.panes[0]!];
+    }
+    return true;
   }
 
   function splitActiveTabHorizontal(shellId?: string) {
@@ -780,6 +884,78 @@ export function useWorkspace(getDefaultShellId: () => string) {
     );
   }
 
+  function getTerminalTabPositionWithinScope(tabId: string): number | null {
+    const targetTab = findTerminalTab(tabId);
+    if (!targetTab) return null;
+    const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+    const targetScope = resolveTabGroupScope(targetTab, validIds);
+    if (targetScope.kind === "unresolved") return null;
+    const scopeTabs = tabs.value.filter(
+      (tab): tab is WorkspaceTerminalTab =>
+        isTerminalTab(tab) && sameResolvedScope(resolveTabGroupScope(tab, validIds), targetScope),
+    );
+    const idx = scopeTabs.findIndex((tab) => tab.id === tabId);
+    return idx >= 0 ? idx : null;
+  }
+
+  function reorderTerminalTabWithinScope(
+    tabId: string,
+    placement: ScopeTabPlacement,
+  ): number | null {
+    const targetTab = findTerminalTab(tabId);
+    if (!targetTab) return null;
+    const { validIds } = collectUnambiguousGroupIds(terminalGroups.value);
+    const targetScope = resolveTabGroupScope(targetTab, validIds);
+    if (targetScope.kind === "unresolved") return null;
+
+    const scopeTabs = tabs.value.filter(
+      (tab): tab is WorkspaceTerminalTab =>
+        isTerminalTab(tab) && sameResolvedScope(resolveTabGroupScope(tab, validIds), targetScope),
+    );
+    const fromIndex = scopeTabs.findIndex((tab) => tab.id === tabId);
+    if (fromIndex === -1) return null;
+
+    let reordered: WorkspaceTerminalTab[];
+    if (placement.kind === "position") {
+      const targetIndex = Math.max(0, Math.min(placement.position, scopeTabs.length - 1));
+      if (targetIndex === fromIndex) return fromIndex;
+      reordered = [...scopeTabs];
+      const [moved] = reordered.splice(fromIndex, 1);
+      reordered.splice(targetIndex, 0, moved!);
+    } else if (placement.kind === "direction") {
+      const targetIndex =
+        placement.direction === "top"
+          ? 0
+          : placement.direction === "bottom"
+            ? scopeTabs.length - 1
+            : placement.direction === "up"
+              ? Math.max(0, fromIndex - 1)
+              : Math.min(scopeTabs.length - 1, fromIndex + 1);
+      if (targetIndex === fromIndex) return fromIndex;
+      reordered = [...scopeTabs];
+      const [moved] = reordered.splice(fromIndex, 1);
+      reordered.splice(targetIndex, 0, moved!);
+    } else {
+      if (!scopeTabs.some((tab) => tab.id === placement.anchorTabId)) {
+        return null;
+      }
+      if (placement.anchorTabId === tabId) return fromIndex;
+      const without = scopeTabs.filter((tab) => tab.id !== tabId);
+      const anchorIndex = without.findIndex((tab) => tab.id === placement.anchorTabId);
+      if (anchorIndex === -1) return null;
+      const insertAt = placement.kind === "before" ? anchorIndex : anchorIndex + 1;
+      reordered = [...without];
+      reordered.splice(insertAt, 0, targetTab);
+    }
+
+    const scopeTabIds = new Set(scopeTabs.map((tab) => tab.id));
+    let cursor = 0;
+    tabs.value = tabs.value.map((tab) =>
+      isTerminalTab(tab) && scopeTabIds.has(tab.id) ? reordered[cursor++]! : tab,
+    );
+    return reordered.findIndex((tab) => tab.id === tabId);
+  }
+
   function moveTab(tabId: string, direction: "up" | "down") {
     const terminalTabs = tabs.value.filter(isTerminalTab);
     const index = terminalTabs.findIndex((tab) => tab.id === tabId);
@@ -912,6 +1088,7 @@ export function useWorkspace(getDefaultShellId: () => string) {
     activeTerminalTab,
     activePane,
     createTab,
+    createTerminalTab,
     openPullRequestsTab,
     openBranchManagerTab,
     openWorktreeManagerTab,
@@ -925,6 +1102,9 @@ export function useWorkspace(getDefaultShellId: () => string) {
     openSshSftpTab,
     openSettingsTab,
     closeTab,
+    splitTab,
+    removePane,
+    updateTabSplitLayout,
     splitActiveTabHorizontal,
     splitActiveTabVertical,
     selectTab,
@@ -955,6 +1135,8 @@ export function useWorkspace(getDefaultShellId: () => string) {
     moveTabToGroup,
     moveTab,
     reorderTerminalTab,
+    reorderTerminalTabWithinScope,
+    getTerminalTabPositionWithinScope,
     closeOtherTabs,
     closeTabsBelow,
     tabIdsBelow,

@@ -20,26 +20,52 @@ import {
   invalidateTerminalMcpBackend,
   listenTerminalMcpQuery,
   replyTerminalMcp,
+  setTerminalMcpAllowControlBackend,
   setTerminalMcpEnabledBackend,
+  type TerminalMcpControlKey,
+  type TerminalMcpCreateParams,
+  type TerminalMcpCreateResult,
   type TerminalMcpListResult,
+  type TerminalMcpMoveDirection,
+  type TerminalMcpMoveParams,
+  type TerminalMcpMoveResult,
   type TerminalMcpQueryEvent,
   type TerminalMcpReadResult,
   type TerminalMcpReplyPayload,
   type TerminalMcpReplyResult,
+  type TerminalMcpSplitDirection,
   type TerminalMcpTerminalSummary,
+  type TerminalMcpWriteParams,
+  type TerminalMcpWriteResult,
 } from "./terminalMcpApi";
 import type { ViewportCaptureResult } from "./terminalScreenCapture";
 
 /** Matches the native broker validation cap (512); overflow returns explicit unavailable (null). */
 export const MCP_MAX_TERMINALS = 512;
 const MCP_MAX_TITLE_LENGTH = 120;
+
+export const MCP_CONTROL_ERRORS = {
+  UNKNOWN_SHELL: "Unknown shell profile",
+  INVALID_CWD: "Working directory does not exist",
+  TAB_ALREADY_SPLIT: "Cannot split a tab that already has two panes",
+  MAX_TERMINALS: "Maximum terminal limit reached",
+  CREATE_FAILED: "Failed to create terminal",
+  DIFFERENT_GROUP: "Anchor terminal is in a different group",
+  NOT_SPLIT_TAB: "Terminal is not in a split tab",
+  WRITE_SELF: "Cannot write to your own terminal",
+  WRITE_SSH: "Cannot write to an SSH terminal",
+  WRITE_BUSY: "Target terminal is busy or has unsent input",
+  WRITE_FAILED: "Failed to write to terminal",
+} as const;
 /**
  * Fail-closed drain window after losing a previously operational native gate without a confirmed
- * invalidation/disable. Native enforces a hard 2s `DEADLINE` on every broker request
- * (`src-tauri/terminal-mcp/src/lib.rs:18`, `src-tauri/src/terminal_mcp/mod.rs:248-256`);
- * 2250ms adds a modest timer/IPC margin so any retained staged reply is guaranteed dead before commit.
+ * invalidation/disable. Native enforces a hard 2s `DEADLINE` on read requests and 10s
+ * `CREATE_DEADLINE` on control requests (`src-tauri/terminal-mcp/src/lib.rs`,
+ * `src-tauri/src/terminal_mcp/mod.rs`); adding 250ms timer/IPC margin ensures any retained
+ * staged reply or in-flight control request is guaranteed dead before commit.
  */
 export const MCP_FAIL_CLOSED_DRAIN_MS = 2250;
+export const MCP_CONTROL_FAIL_CLOSED_DRAIN_MS = 10250;
 
 export interface McpWorkspaceSnapshot {
   tabs: readonly WorkspaceTab[];
@@ -48,11 +74,56 @@ export interface McpWorkspaceSnapshot {
   mountedTabIds: ReadonlySet<string>;
 }
 
+export type TerminalMcpPaneWriteInput =
+  | { text: string; submit: boolean; key?: undefined }
+  | { key: TerminalMcpControlKey; text?: undefined; submit?: undefined };
+
 export interface MountedPaneMcpAccess {
   /** Returns the currently live session UUID for this mounted pane, or null if not live/ready. */
   getLiveSessionId(): string | null;
   /** Synchronously captures the currently displayed xterm viewport; no mount/focus/scroll. */
   readViewportScreen(): ViewportCaptureResult | null;
+  /** Returns the pane's current xterm dimensions when mounted. */
+  getSize?: () => { cols: number; rows: number } | null;
+  /** Writes sanitized text or an allowlisted control key to a local PTY via the pane input queue. */
+  writeInput?: (
+    expectedSessionId: string,
+    input: TerminalMcpPaneWriteInput,
+    canWrite?: () => boolean,
+  ) => Promise<"ok" | "busy" | "aborted" | "failed">;
+}
+
+export type ResolvedAccessibleGroupScope = Exclude<
+  ResolvedTabGroupScope,
+  { kind: "unresolved" }
+>;
+
+export interface TerminalMcpCreateHandlerContext {
+  epoch: string;
+  requestId: string;
+  revision: number;
+  callerSessionId: string;
+  callerTab: WorkspaceTerminalTab;
+  callerPane: WorkspacePane;
+  callerScope: ResolvedAccessibleGroupScope;
+  callerSize: { cols: number; rows: number } | null;
+  create: TerminalMcpCreateParams;
+  /** Re-verifies gate, control permission, barrier, and caller's exact live scope before committing UI. */
+  canCommit: () => boolean;
+  /** Re-verifies gate, control permission, barrier, and caller+created live scope before executing command / finalizing. */
+  canFinalize: (createdTabId: string, createdSessionId: string) => boolean;
+  /** Registers an idempotent rollback cleanup invoked if native reply fails or access is revoked before delivery. */
+  registerRollback: (rollback: () => Promise<void>) => void;
+}
+
+export interface TerminalMcpMoveHandlerContext {
+  callerSessionId: string;
+  targetTab: WorkspaceTerminalTab;
+  targetPane: WorkspacePane;
+  targetPaneIndex: number;
+  targetSessionId: string;
+  anchorTab: WorkspaceTerminalTab | null;
+  move: TerminalMcpMoveParams;
 }
 
 export type TerminalMcpOperationalState =
@@ -63,13 +134,21 @@ export type TerminalMcpOperationalState =
 
 export interface TerminalMcpBridgeDeps {
   isEnabled: () => boolean;
+  isControlAllowed?: () => boolean;
   getWorkspace: () => McpWorkspaceSnapshot;
   getMountedPane: (paneId: string) => MountedPaneMcpAccess | null;
+  createTerminal?: (
+    ctx: TerminalMcpCreateHandlerContext,
+  ) => Promise<TerminalMcpCreateResult | null>;
+  moveTerminal?: (
+    ctx: TerminalMcpMoveHandlerContext,
+  ) => TerminalMcpMoveResult | null;
   getEpoch?: () => Promise<string | null>;
   listenQuery?: (handler: (event: TerminalMcpQueryEvent) => void) => Promise<UnlistenFn>;
   reply?: (payload: TerminalMcpReplyPayload) => Promise<void>;
   setEnabledBackend?: (epoch: string, enabled: boolean) => Promise<void>;
-  invalidateBackend?: (epoch: string, revision: number) => Promise<void>;
+  setAllowControlBackend?: (epoch: string, allowControl: boolean) => Promise<void>;
+  invalidateBackend?: (epoch: string, revision: number, barrier?: boolean) => Promise<void>;
   onOperationalStateChange?: (state: TerminalMcpOperationalState, error: string | null) => void;
 }
 
@@ -208,12 +287,121 @@ function toSummary(
   };
 }
 
+function sameResolvedScope(
+  a: ResolvedTabGroupScope,
+  b: ResolvedTabGroupScope,
+): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "group" && b.kind === "group") {
+    return a.groupId === b.groupId;
+  }
+  return a.kind === "ungrouped";
+}
+
+function countTerminalPanes(workspace: McpWorkspaceSnapshot): number {
+  let count = 0;
+  for (const tab of workspace.tabs) {
+    if (isTerminalTab(tab)) count += tab.panes.length;
+  }
+  return count;
+}
+
+function isOptionalString(value: unknown): value is string | null | undefined {
+  return value === null || value === undefined || typeof value === "string";
+}
+
+function isOptionalSplit(value: unknown): value is TerminalMcpSplitDirection | null | undefined {
+  return value === null || value === undefined || value === "horizontal" || value === "vertical";
+}
+
+function isOptionalMoveDirection(
+  value: unknown,
+): value is TerminalMcpMoveDirection | null | undefined {
+  return (
+    value === null ||
+    value === undefined ||
+    value === "up" ||
+    value === "down" ||
+    value === "top" ||
+    value === "bottom"
+  );
+}
+
+function isOptionalControlKey(
+  value: unknown,
+): value is TerminalMcpControlKey | null | undefined {
+  return (
+    value === null ||
+    value === undefined ||
+    value === "ctrl+c" ||
+    value === "ctrl+d" ||
+    value === "ctrl+z" ||
+    value === "enter" ||
+    value === "escape"
+  );
+}
+
+function isValidCreateParams(raw: unknown): raw is TerminalMcpCreateParams {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Record<string, unknown>;
+  return (
+    isOptionalString(c.cwd) &&
+    isOptionalString(c.shell) &&
+    isOptionalString(c.title) &&
+    isOptionalString(c.command) &&
+    typeof c.focus === "boolean" &&
+    isOptionalSplit(c.split)
+  );
+}
+
+function isValidMoveParams(raw: unknown): raw is TerminalMcpMoveParams {
+  if (!raw || typeof raw !== "object") return false;
+  const m = raw as Record<string, unknown>;
+  const validPosition =
+    m.position === null ||
+    m.position === undefined ||
+    (typeof m.position === "number" &&
+      Number.isSafeInteger(m.position) &&
+      m.position >= 0 &&
+      m.position <= MCP_MAX_TERMINALS);
+  return (
+    validPosition &&
+    isOptionalMoveDirection(m.direction) &&
+    isOptionalString(m.before) &&
+    isOptionalString(m.after) &&
+    isOptionalSplit(m.split) &&
+    typeof m.swapPanes === "boolean"
+  );
+}
+
+function isValidWriteParams(raw: unknown): raw is TerminalMcpWriteParams {
+  if (!raw || typeof raw !== "object") return false;
+  const w = raw as Record<string, unknown>;
+  const hasText = typeof w.text === "string";
+  const hasKey = w.key !== null && w.key !== undefined;
+  if (hasText === hasKey) return false;
+  if (!isOptionalString(w.text) || !isOptionalControlKey(w.key)) return false;
+  if (w.submit !== null && w.submit !== undefined && typeof w.submit !== "boolean") {
+    return false;
+  }
+  if (hasKey && w.submit !== null && w.submit !== undefined) return false;
+  return true;
+}
+
 function isValidQueryPayload(query: unknown): query is TerminalMcpQueryEvent {
   if (!query || typeof query !== "object") return false;
   const q = query as Record<string, unknown>;
   if (typeof q.requestId !== "string" || q.requestId.length === 0) return false;
   if (typeof q.callerSessionId !== "string" || q.callerSessionId.length === 0) return false;
-  if (q.operation !== "list_terminals" && q.operation !== "read_terminal") return false;
+  if (
+    q.operation !== "list_terminals" &&
+    q.operation !== "read_terminal" &&
+    q.operation !== "create_terminal" &&
+    q.operation !== "move_terminal" &&
+    q.operation !== "write_terminal"
+  ) {
+    return false;
+  }
   if (q.handle !== null && q.handle !== undefined && typeof q.handle !== "string") {
     return false;
   }
@@ -224,13 +412,22 @@ function isValidQueryPayload(query: unknown): query is TerminalMcpQueryEvent {
   ) {
     return false;
   }
+  if (q.operation === "create_terminal" && !isValidCreateParams(q.create)) {
+    return false;
+  }
+  if (q.operation === "move_terminal" && !isValidMoveParams(q.move)) {
+    return false;
+  }
+  if (q.operation === "write_terminal") {
+    if (typeof q.handle !== "string" || q.handle.trim().length === 0) return false;
+    if (!isValidWriteParams(q.write)) return false;
+  }
   return true;
 }
 
 /**
  * Coordinates the frontend side of the Terminal MCP wire contract:
- * - Obtains the native broker epoch at init; passes required `epoch` to every `terminal_mcp_set_enabled`
- *   and `terminal_mcp_invalidate` call
+ * - Obtains the native broker epoch at init; passes required `epoch` to every control and invalidation call
  * - Fails closed on backend errors or view disposal, surfacing explicit operational state
  *   (`disabled` | `enabling` | `enabled` | `error`)
  * - Allows explicit user retry (`syncEnabled(true)`) only after any fail-closed drain completes,
@@ -238,21 +435,29 @@ function isValidQueryPayload(query: unknown): query is TerminalMcpQueryEvent {
  * - Binds queries strictly to the exact current monotonic revision within the epoch
  * - Provides a pre-mutation privacy barrier so native invalidates any staged response before UI commits
  * - Runs group-scope check + mounted live viewport read in one synchronous JS turn
+ * - Gates create/move/write control operations behind the unified `allowControl` permission
  */
 export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
   const getEpoch = deps.getEpoch ?? getTerminalMcpEpoch;
   const listenQuery = deps.listenQuery ?? listenTerminalMcpQuery;
   const reply = deps.reply ?? replyTerminalMcp;
   const setEnabledBackend = deps.setEnabledBackend ?? setTerminalMcpEnabledBackend;
+  const setAllowControlBackend =
+    deps.setAllowControlBackend ?? setTerminalMcpAllowControlBackend;
   const invalidateBackend = deps.invalidateBackend ?? invalidateTerminalMcpBackend;
+  const isControlAllowed = deps.isControlAllowed ?? (() => false);
 
   let epoch: string | null = null;
   let epochFetched = false;
   let currentRevision = 0;
+  let barrierSeq = 0;
   let localGateEnabled = false;
+  let localControlAllowed = false;
   let backendEnabled = false;
   let nativeGatePotentiallyLive = false;
+  let nativeControlPotentiallyLive = false;
   let desiredEnabled = Boolean(deps.isEnabled());
+  let desiredAllowControl = Boolean(isControlAllowed());
   let operationalState: TerminalMcpOperationalState = "disabled";
   let lastError: string | null = null;
   let activeBarrierCount = 0;
@@ -265,6 +470,7 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
   let startPromise: Promise<void> | null = null;
   let explicitOptInSynced = false;
   let syncSeq = 0;
+  let allowControlSeq = 0;
   let backendQueue: Promise<void> = Promise.resolve();
 
   function formatBackendError(err: unknown, fallback: string): string {
@@ -289,18 +495,24 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
 
   function ensureFailClosedDrain(): void {
     if (!nativeGatePotentiallyLive || failClosedDrainPromise) return;
+    const drainMs = nativeControlPotentiallyLive
+      ? MCP_CONTROL_FAIL_CLOSED_DRAIN_MS
+      : MCP_FAIL_CLOSED_DRAIN_MS;
     failClosedDrainPromise = new Promise<void>((resolve) => {
       setTimeout(() => {
         nativeGatePotentiallyLive = false;
+        nativeControlPotentiallyLive = false;
         failClosedDrainPromise = null;
         resolve();
-      }, MCP_FAIL_CLOSED_DRAIN_MS);
+      }, drainMs);
     });
   }
 
   function failClosed(errorMessage?: string): void {
+    barrierSeq += 1;
     failedClosed = true;
     localGateEnabled = false;
+    localControlAllowed = false;
     backendEnabled = false;
     const stop = unlisten;
     unlisten = null;
@@ -323,7 +535,11 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
       !disposed &&
       !failedClosed &&
       epoch !== null &&
-      (localGateEnabled || backendEnabled || desiredEnabled || activeBarrierCount > 0)
+      (localGateEnabled ||
+        backendEnabled ||
+        nativeGatePotentiallyLive ||
+        desiredEnabled ||
+        activeBarrierCount > 0)
     );
   }
 
@@ -468,6 +684,435 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
     return readResult;
   }
 
+  function canRunControlQueryNow(): boolean {
+    return (
+      !disposed &&
+      !failedClosed &&
+      epoch !== null &&
+      localGateEnabled &&
+      localControlAllowed &&
+      operationalState === "enabled" &&
+      activeBarrierCount === 0 &&
+      desiredEnabled &&
+      Boolean(deps.isEnabled()) &&
+      desiredAllowControl &&
+      Boolean(isControlAllowed())
+    );
+  }
+
+  function resolveAuthorizedCaller(
+    livePanes: readonly LiveMountedPaneRecord[],
+    callerSessionId: string,
+  ): (LiveMountedPaneRecord & { scope: ResolvedAccessibleGroupScope }) | null {
+    const caller = livePanes.find((record) => record.sessionId === callerSessionId);
+    if (!caller) return null;
+    if (caller.pane.sshEndpointId !== null) return null;
+    if (caller.scope.kind === "unresolved") return null;
+    return caller as LiveMountedPaneRecord & { scope: ResolvedAccessibleGroupScope };
+  }
+
+  async function replyAfterQueueFlush(
+    query: TerminalMcpQueryEvent,
+    result: TerminalMcpReplyResult,
+    canSend?: () => boolean,
+  ): Promise<boolean> {
+    while (!disposed && !failedClosed && epoch) {
+      const queued = backendQueue;
+      await queued;
+      if (backendQueue === queued) break;
+    }
+    if (disposed || failedClosed) return false;
+    const allowed = result === null || !canSend || canSend();
+    try {
+      await reply({
+        requestId: query.requestId,
+        revision: query.revision,
+        result: allowed ? result : null,
+      });
+      return allowed;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleCreateQuery(query: TerminalMcpQueryEvent): Promise<void> {
+    const activeEpoch = epoch;
+    const startBarrierSeq = barrierSeq;
+    const createParams = query.create;
+    if (
+      !activeEpoch ||
+      !createParams ||
+      !deps.createTerminal ||
+      !canRunControlQueryNow() ||
+      query.revision !== currentRevision
+    ) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    const canSendCreateReply = (): boolean =>
+      canRunControlQueryNow() && epoch === activeEpoch && barrierSeq === startBarrierSeq;
+
+    const workspace = deps.getWorkspace();
+    const livePanes = collectLiveMountedPanes(workspace, deps.getMountedPane);
+    const caller = resolveAuthorizedCaller(livePanes, query.callerSessionId);
+    if (!caller) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    if (countTerminalPanes(workspace) >= MCP_MAX_TERMINALS) {
+      await replyAfterQueueFlush(
+        query,
+        { error: MCP_CONTROL_ERRORS.MAX_TERMINALS },
+        canSendCreateReply,
+      );
+      return;
+    }
+
+    if (createParams.split && caller.tab.panes.length >= 2) {
+      await replyAfterQueueFlush(
+        query,
+        { error: MCP_CONTROL_ERRORS.TAB_ALREADY_SPLIT },
+        canSendCreateReply,
+      );
+      return;
+    }
+
+    if (
+      createParams.shell &&
+      !workspace.shells.some((profile) => profile.id === createParams.shell)
+    ) {
+      await replyAfterQueueFlush(
+        query,
+        { error: MCP_CONTROL_ERRORS.UNKNOWN_SHELL },
+        canSendCreateReply,
+      );
+      return;
+    }
+
+    const initialScope = caller.scope;
+    const initialCallerTabId = caller.tab.id;
+    const canCommit = (): boolean => {
+      if (
+        !canRunControlQueryNow() ||
+        epoch !== activeEpoch ||
+        barrierSeq !== startBarrierSeq
+      ) {
+        return false;
+      }
+      const latestWorkspace = deps.getWorkspace();
+      if (countTerminalPanes(latestWorkspace) >= MCP_MAX_TERMINALS) return false;
+      const latestLive = collectLiveMountedPanes(latestWorkspace, deps.getMountedPane);
+      const latestCaller = resolveAuthorizedCaller(
+        latestLive,
+        query.callerSessionId,
+      );
+      if (!latestCaller) return false;
+      if (!sameResolvedScope(initialScope, latestCaller.scope)) return false;
+      if (createParams.split) {
+        if (latestCaller.tab.id !== initialCallerTabId || latestCaller.tab.panes.length >= 2) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const canFinalize = (createdTabId: string, createdSessionId: string): boolean => {
+      if (
+        !canRunControlQueryNow() ||
+        epoch !== activeEpoch ||
+        barrierSeq !== startBarrierSeq
+      ) {
+        return false;
+      }
+      const latestWorkspace = deps.getWorkspace();
+      const latestLive = collectLiveMountedPanes(latestWorkspace, deps.getMountedPane);
+      const latestCaller = resolveAuthorizedCaller(
+        latestLive,
+        query.callerSessionId,
+      );
+      if (!latestCaller || !sameResolvedScope(initialScope, latestCaller.scope)) {
+        return false;
+      }
+      const latestCreated = latestLive.find(
+        (record) => record.sessionId === createdSessionId && record.tab.id === createdTabId,
+      );
+      if (
+        !latestCreated ||
+        latestCreated.pane.sshEndpointId !== null ||
+        !sameResolvedScope(initialScope, latestCreated.scope)
+      ) {
+        return false;
+      }
+      if (createParams.split && latestCaller.tab.id !== initialCallerTabId) {
+        return false;
+      }
+      return true;
+    };
+
+    const rollbackSlot: { fn: (() => Promise<void>) | null } = { fn: null };
+    const registerRollback = (fn: () => Promise<void>): void => {
+      rollbackSlot.fn = fn;
+    };
+
+    let result: TerminalMcpCreateResult | null = null;
+    try {
+      result = await deps.createTerminal({
+        epoch: activeEpoch,
+        requestId: query.requestId,
+        revision: query.revision,
+        callerSessionId: query.callerSessionId,
+        callerTab: caller.tab,
+        callerPane: caller.pane,
+        callerScope: initialScope,
+        callerSize: caller.access.getSize?.() ?? null,
+        create: createParams,
+        canCommit,
+        canFinalize,
+        registerRollback,
+      });
+    } catch {
+      await rollbackSlot.fn?.().catch(() => {});
+      result = { error: MCP_CONTROL_ERRORS.CREATE_FAILED };
+    }
+
+    const isSuccessResult = result !== null && !("error" in result);
+    if (!canSendCreateReply()) {
+      if (isSuccessResult) {
+        await rollbackSlot.fn?.().catch(() => {});
+      }
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    const replied = await replyAfterQueueFlush(query, result, canSendCreateReply);
+    if (isSuccessResult && !replied) {
+      await rollbackSlot.fn?.().catch(() => {});
+    }
+  }
+
+  async function handleMoveQuery(query: TerminalMcpQueryEvent): Promise<void> {
+    const activeEpoch = epoch;
+    const startBarrierSeq = barrierSeq;
+    const moveParams = query.move;
+    if (
+      !activeEpoch ||
+      !moveParams ||
+      !deps.moveTerminal ||
+      !canRunControlQueryNow() ||
+      query.revision !== currentRevision
+    ) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    const canSendMoveReply = (): boolean =>
+      canRunControlQueryNow() && epoch === activeEpoch && barrierSeq === startBarrierSeq;
+
+    const workspace = deps.getWorkspace();
+    const livePanes = collectLiveMountedPanes(workspace, deps.getMountedPane);
+    const caller = resolveAuthorizedCaller(livePanes, query.callerSessionId);
+    if (!caller) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    let targetHandle: string;
+    if (query.handle === null || query.handle === undefined) {
+      targetHandle = query.callerSessionId;
+    } else {
+      targetHandle = query.handle.trim();
+      if (targetHandle.length === 0) {
+        await replyAfterQueueFlush(query, null);
+        return;
+      }
+    }
+
+    const target = livePanes.find((record) => record.sessionId === targetHandle);
+    if (!target || !canCallerAccessTargetScope(caller.scope, target.scope)) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    let anchorTab: WorkspaceTerminalTab | null = null;
+    const anchorHandle = moveParams.before ?? moveParams.after;
+    if (anchorHandle !== null && anchorHandle !== undefined) {
+      const trimmedAnchor = anchorHandle.trim();
+      if (trimmedAnchor.length === 0) {
+        await replyAfterQueueFlush(query, null);
+        return;
+      }
+      const anchor = livePanes.find((record) => record.sessionId === trimmedAnchor);
+      if (!anchor || !canCallerAccessTargetScope(caller.scope, anchor.scope)) {
+        await replyAfterQueueFlush(query, null);
+        return;
+      }
+      if (!sameResolvedScope(target.scope, anchor.scope)) {
+        await replyAfterQueueFlush(
+          query,
+          { error: MCP_CONTROL_ERRORS.DIFFERENT_GROUP },
+          canSendMoveReply,
+        );
+        return;
+      }
+      anchorTab = anchor.tab;
+    }
+
+    if ((moveParams.split !== null || moveParams.swapPanes) && target.tab.panes.length < 2) {
+      await replyAfterQueueFlush(
+        query,
+        { error: MCP_CONTROL_ERRORS.NOT_SPLIT_TAB },
+        canSendMoveReply,
+      );
+      return;
+    }
+
+    let result: TerminalMcpMoveResult | null = null;
+    try {
+      result = deps.moveTerminal({
+        callerSessionId: query.callerSessionId,
+        targetTab: target.tab,
+        targetPane: target.pane,
+        targetPaneIndex: target.paneIndex,
+        targetSessionId: target.sessionId,
+        anchorTab,
+        move: moveParams,
+      });
+    } catch {
+      result = null;
+    }
+
+    await replyAfterQueueFlush(query, result, canSendMoveReply);
+  }
+
+  async function handleWriteQuery(query: TerminalMcpQueryEvent): Promise<void> {
+    const activeEpoch = epoch;
+    const startBarrierSeq = barrierSeq;
+    const writeParams = query.write;
+    if (
+      !activeEpoch ||
+      !writeParams ||
+      !query.handle ||
+      !canRunControlQueryNow() ||
+      query.revision !== currentRevision
+    ) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    const targetHandle = query.handle.trim();
+    if (targetHandle.length === 0) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    const workspace = deps.getWorkspace();
+    const livePanes = collectLiveMountedPanes(workspace, deps.getMountedPane);
+    const caller = resolveAuthorizedCaller(livePanes, query.callerSessionId);
+    if (!caller) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    const target = livePanes.find((record) => record.sessionId === targetHandle);
+    // Always enforce group scope first so out-of-scope or unknown handles fail closed indistinguishably.
+    if (!target || !canCallerAccessTargetScope(caller.scope, target.scope)) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    if (target.sessionId === query.callerSessionId) {
+      await replyAfterQueueFlush(query, { error: MCP_CONTROL_ERRORS.WRITE_SELF });
+      return;
+    }
+
+    if (target.pane.sshEndpointId !== null) {
+      await replyAfterQueueFlush(query, { error: MCP_CONTROL_ERRORS.WRITE_SSH });
+      return;
+    }
+
+    if (!target.access.writeInput) {
+      await replyAfterQueueFlush(query, { error: MCP_CONTROL_ERRORS.WRITE_FAILED });
+      return;
+    }
+
+    const initialCallerScope = caller.scope;
+    const canWriteTarget = (): boolean => {
+      if (
+        !canRunControlQueryNow() ||
+        epoch !== activeEpoch ||
+        barrierSeq !== startBarrierSeq
+      ) {
+        return false;
+      }
+      const latestWorkspace = deps.getWorkspace();
+      const latestLive = collectLiveMountedPanes(latestWorkspace, deps.getMountedPane);
+      const latestCaller = resolveAuthorizedCaller(latestLive, query.callerSessionId);
+      if (!latestCaller || !sameResolvedScope(initialCallerScope, latestCaller.scope)) {
+        return false;
+      }
+      const latestTarget = latestLive.find((record) => record.sessionId === target.sessionId);
+      if (
+        !latestTarget ||
+        latestTarget.sessionId === query.callerSessionId ||
+        latestTarget.pane.sshEndpointId !== null
+      ) {
+        return false;
+      }
+      return canCallerAccessTargetScope(latestCaller.scope, latestTarget.scope);
+    };
+
+    const input: TerminalMcpPaneWriteInput =
+      writeParams.key !== null && writeParams.key !== undefined
+        ? { key: writeParams.key }
+        : { text: writeParams.text ?? "", submit: writeParams.submit !== false };
+
+    let outcome: "ok" | "busy" | "aborted" | "failed";
+    try {
+      outcome = await target.access.writeInput(target.sessionId, input, canWriteTarget);
+    } catch {
+      outcome = "failed";
+    }
+
+    if (outcome === "aborted" || !canWriteTarget()) {
+      await replyAfterQueueFlush(query, null);
+      return;
+    }
+
+    if (outcome === "busy") {
+      await replyAfterQueueFlush(
+        query,
+        { error: MCP_CONTROL_ERRORS.WRITE_BUSY },
+        canWriteTarget,
+      );
+      return;
+    }
+    if (outcome !== "ok") {
+      await replyAfterQueueFlush(
+        query,
+        { error: MCP_CONTROL_ERRORS.WRITE_FAILED },
+        canWriteTarget,
+      );
+      return;
+    }
+
+    const latestWorkspace = deps.getWorkspace();
+    const latestLive = collectLiveMountedPanes(latestWorkspace, deps.getMountedPane);
+    const latestCaller = resolveAuthorizedCaller(latestLive, query.callerSessionId);
+    const latestTarget = latestLive.find((record) => record.sessionId === target.sessionId);
+    const result: TerminalMcpWriteResult | null =
+      latestCaller &&
+      sameResolvedScope(initialCallerScope, latestCaller.scope) &&
+      latestTarget &&
+      latestTarget.pane.sshEndpointId === null &&
+      canCallerAccessTargetScope(latestCaller.scope, latestTarget.scope)
+        ? toSummary(latestTarget, query.callerSessionId, latestWorkspace.shells)
+        : null;
+
+    await replyAfterQueueFlush(query, result, canWriteTarget);
+  }
+
   function handleQuery(rawQuery: TerminalMcpQueryEvent): void {
     if (!isValidQueryPayload(rawQuery)) {
       if (
@@ -482,6 +1127,19 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
           result: null,
         }).catch(() => {});
       }
+      return;
+    }
+
+    if (rawQuery.operation === "create_terminal") {
+      void handleCreateQuery(rawQuery);
+      return;
+    }
+    if (rawQuery.operation === "move_terminal") {
+      void handleMoveQuery(rawQuery);
+      return;
+    }
+    if (rawQuery.operation === "write_terminal") {
+      void handleWriteQuery(rawQuery);
       return;
     }
 
@@ -511,10 +1169,11 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
     }
 
     activeBarrierCount += 1;
+    barrierSeq += 1;
     const rev = ++currentRevision;
     try {
       await enqueueBackendOp(async (ep) => {
-        await invalidateBackend(ep, rev);
+        await invalidateBackend(ep, rev, true);
       });
       if (failClosedDrainPromise) {
         await failClosedDrainPromise;
@@ -569,19 +1228,30 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
         if (disposed || failedClosed || explicitOptInSynced || startSeq !== syncSeq) return;
         const shouldEnable = Boolean(deps.isEnabled());
         desiredEnabled = shouldEnable;
+        const shouldAllowControl = Boolean(isControlAllowed());
+        desiredAllowControl = shouldAllowControl;
         if (!shouldEnable) {
           localGateEnabled = false;
+          localControlAllowed = false;
           backendEnabled = false;
+          await setAllowControlBackend(ep, shouldAllowControl);
           await setEnabledBackend(ep, false);
           nativeGatePotentiallyLive = false;
+          nativeControlPotentiallyLive = false;
           setOperationalState("disabled", null);
           return;
         }
+        await setAllowControlBackend(ep, shouldAllowControl);
+        if (disposed || failedClosed || explicitOptInSynced || startSeq !== syncSeq) return;
         nativeGatePotentiallyLive = true;
+        if (shouldAllowControl) {
+          nativeControlPotentiallyLive = true;
+        }
         await setEnabledBackend(ep, true);
         if (disposed || failedClosed || explicitOptInSynced || startSeq !== syncSeq) return;
         backendEnabled = true;
         localGateEnabled = true;
+        localControlAllowed = desiredAllowControl;
         setOperationalState("enabled", null);
       });
     })();
@@ -610,9 +1280,11 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
     const mySeq = ++syncSeq;
 
     if (!next) {
+      barrierSeq += 1;
       if (failedClosed) {
         desiredEnabled = false;
         localGateEnabled = false;
+        localControlAllowed = false;
         if (failClosedDrainPromise) {
           await failClosedDrainPromise;
         }
@@ -626,6 +1298,7 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
       const needsNativeBarrier = hasActiveOrPendingReads() || hadPendingInit;
       desiredEnabled = false;
       localGateEnabled = false;
+      localControlAllowed = false;
       if (!needsNativeBarrier) {
         if (failClosedDrainPromise) {
           await failClosedDrainPromise;
@@ -654,7 +1327,8 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
           await setEnabledBackend(ep, false);
           backendEnabled = false;
           nativeGatePotentiallyLive = false;
-          await invalidateBackend(ep, rev);
+          nativeControlPotentiallyLive = false;
+          await invalidateBackend(ep, rev, true);
         });
         if (failClosedDrainPromise) {
           await failClosedDrainPromise;
@@ -721,7 +1395,21 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
       ) {
         return;
       }
+      const shouldAllowControl = Boolean(isControlAllowed());
+      desiredAllowControl = shouldAllowControl;
+      await setAllowControlBackend(ep, shouldAllowControl);
+      if (
+        disposed ||
+        failedClosed ||
+        mySeq !== syncSeq ||
+        !desiredEnabled
+      ) {
+        return;
+      }
       nativeGatePotentiallyLive = true;
+      if (shouldAllowControl) {
+        nativeControlPotentiallyLive = true;
+      }
       await setEnabledBackend(ep, true);
       if (
         disposed ||
@@ -733,10 +1421,84 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
       }
       backendEnabled = true;
       localGateEnabled = true;
+      localControlAllowed = desiredAllowControl;
       applied = true;
       setOperationalState("enabled", null);
     });
     return applied && !disposed && !failedClosed && mySeq === syncSeq;
+  }
+
+  /**
+   * Synchronize the unified control permission (`create_terminal`, `move_terminal`, `write_terminal`).
+   * Turning off closes the local gate synchronously and awaits native revocation before resolving.
+   */
+  async function syncAllowControl(allowControl: boolean): Promise<boolean> {
+    const next = Boolean(allowControl);
+    if (disposed) return false;
+    const mySeq = ++allowControlSeq;
+    desiredAllowControl = next;
+
+    if (!next) {
+      barrierSeq += 1;
+      localControlAllowed = false;
+      if (failedClosed) {
+        if (failClosedDrainPromise) {
+          await failClosedDrainPromise;
+        }
+        return !disposed && mySeq === allowControlSeq;
+      }
+      if (!epoch && initPromise) {
+        await initPromise;
+      }
+      if (mySeq !== allowControlSeq || desiredAllowControl) {
+        return false;
+      }
+      if (disposed || failedClosed || !epoch) {
+        if (failClosedDrainPromise) {
+          await failClosedDrainPromise;
+        }
+        return !disposed && mySeq === allowControlSeq;
+      }
+      await enqueueBackendOp(async (ep) => {
+        if (disposed || failedClosed || mySeq !== allowControlSeq || desiredAllowControl) {
+          return;
+        }
+        await setAllowControlBackend(ep, false);
+        nativeControlPotentiallyLive = false;
+      });
+      if (failClosedDrainPromise) {
+        await failClosedDrainPromise;
+      }
+      return !disposed && mySeq === allowControlSeq;
+    }
+
+    if (!epoch && initPromise) {
+      await initPromise;
+    }
+    if (disposed || failedClosed || mySeq !== allowControlSeq || !desiredAllowControl) {
+      return false;
+    }
+    if (!epoch) {
+      localControlAllowed = localGateEnabled;
+      return !disposed && mySeq === allowControlSeq;
+    }
+
+    let applied = false;
+    await enqueueBackendOp(async (ep) => {
+      if (disposed || failedClosed || mySeq !== allowControlSeq || !desiredAllowControl) {
+        return;
+      }
+      if (nativeGatePotentiallyLive || backendEnabled || desiredEnabled) {
+        nativeControlPotentiallyLive = true;
+      }
+      await setAllowControlBackend(ep, true);
+      if (disposed || failedClosed || mySeq !== allowControlSeq || !desiredAllowControl) {
+        return;
+      }
+      localControlAllowed = localGateEnabled;
+      applied = true;
+    });
+    return applied && !disposed && !failedClosed && mySeq === allowControlSeq;
   }
 
   /**
@@ -758,22 +1520,29 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
 
   function dispose(): void {
     if (disposed) return;
+    barrierSeq += 1;
     disposed = true;
     desiredEnabled = false;
     localGateEnabled = false;
+    localControlAllowed = false;
     operationalState = "disabled";
     lastError = null;
     const stop = unlisten;
     unlisten = null;
     stop?.();
     const rev = ++currentRevision;
-    if (epoch && !failedClosed && (backendEnabled || activeBarrierCount > 0)) {
+    if (
+      epoch &&
+      !failedClosed &&
+      (backendEnabled || nativeGatePotentiallyLive || activeBarrierCount > 0)
+    ) {
       void enqueueBackendOp(
         async (ep) => {
           await setEnabledBackend(ep, false);
           backendEnabled = false;
           nativeGatePotentiallyLive = false;
-          await invalidateBackend(ep, rev);
+          nativeControlPotentiallyLive = false;
+          await invalidateBackend(ep, rev, true);
         },
         { allowWhenDisposed: true },
       );
@@ -807,6 +1576,7 @@ export function createTerminalMcpBridge(deps: TerminalMcpBridgeDeps) {
   return {
     start,
     syncEnabled,
+    syncAllowControl,
     invalidateTopology,
     runWithMutationBarrier,
     handleQuery,
