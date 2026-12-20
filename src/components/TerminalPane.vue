@@ -2146,7 +2146,7 @@ async function copySelectedText() {
 }
 
 async function pasteText() {
-  await handleClipboardPaste();
+  await handleClipboardPaste(undefined, { fromContextMenu: true });
   closePathMenu();
 }
 
@@ -3857,10 +3857,12 @@ let consumeTerminalPaste = false;
 
 type ClipboardPasteOptions = {
   fromShortcut?: boolean;
+  fromContextMenu?: boolean;
   geminiAltPaste?: boolean;
   _reservedSlot?: GenerationInputSlot;
   _skipImageCheck?: boolean;
   _originAgentId?: CliAgentId | null;
+  _agyClipboardHasImage?: boolean;
 };
 
 function shouldUseAgentNativePaste(): boolean {
@@ -4092,6 +4094,7 @@ async function handleAgentNativePaste(options?: ClipboardPasteOptions): Promise<
 
   const slot = inheritedSlot ?? terminalInputQueue.reserve(originSessionId, originGeneration);
   const originRoleIncarnation = slot.originRoleIncarnation;
+  const agyClipboardHasImage = options?._agyClipboardHasImage;
   const isStillCurrent = () => {
     const altAmbiguous = (rememberDraftInput as DraftInputHost)._altReturnAmbiguous;
     const hasAltAmbiguity = Boolean(
@@ -4103,6 +4106,7 @@ async function handleAgentNativePaste(options?: ClipboardPasteOptions): Promise<
     );
     return (
       !hasAltAmbiguity &&
+      (agyClipboardHasImage === undefined || !isSshSession.value) &&
       shouldUseAgentNativePaste() &&
       activeAgentId.value === originAgentId &&
       terminalInputQueue.roleIncarnation() === originRoleIncarnation &&
@@ -4111,7 +4115,18 @@ async function handleAgentNativePaste(options?: ClipboardPasteOptions): Promise<
   };
 
   try {
-    if (!options?._skipImageCheck) {
+    if (agyClipboardHasImage) {
+      if (!(await waitForInputSlot(slot, true)) || !isStillCurrent()) return false;
+      turnTracker.retireAgyDraftReceipt();
+      // Antigravity reads the current system clipboard when it handles Ctrl+V.
+      await writeSession(originSessionId, "\x16");
+      if (options?.fromContextMenu && pathMenuOpen.value && props.active && props.tabActive && isStillCurrent()) {
+        terminal?.focus();
+      }
+      return true;
+    }
+
+    if (agyClipboardHasImage === undefined && !options?._skipImageCheck) {
       if (
         originAgentId === "gemini" &&
         (options?.geminiAltPaste || (await clipboardHasPasteableImage()))
@@ -4177,6 +4192,7 @@ async function handleClipboardPaste(
   const originAgentId = activeAgentId.value;
   const originComposerOpen = agentComposerOpen.value;
   const agentNativePaste = shouldUseAgentNativePaste();
+  const agyNativePaste = agentNativePaste && originAgentId === "agy" && !isSshSession.value;
 
   // Coalesce a single physical Ctrl+V / Alt+V shortcut with its companion browser paste event,
   // while leaving consecutive distinct user paste actions usable across gestures and generations.
@@ -4242,6 +4258,15 @@ async function handleClipboardPaste(
 
     const imageOnClipboard = await clipboardHasPasteableImage(event?.clipboardData ?? null);
     if (!isStillCurrent()) return false;
+
+    if (agyNativePaste) {
+      return await handleAgentNativePaste({
+        ...options,
+        _reservedSlot: reservedSlot,
+        _originAgentId: originAgentId,
+        _agyClipboardHasImage: imageOnClipboard,
+      });
+    }
 
     if (
       agentNativePaste &&

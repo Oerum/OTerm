@@ -181,7 +181,7 @@ interface PasteHarnessOptions {
   ssh?: boolean;
   composerOpen?: boolean;
   imagePaths?: string[];
-  hasImage?: boolean;
+  hasImage?: boolean | Promise<boolean>;
   terminal?: Terminal | null;
   sourceControlTarget?: SourceControlAgentTarget | null;
   currentTargetImpl?: () => SourceControlAgentTarget | null;
@@ -248,6 +248,7 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
   const toasts: Array<{ message: string; variant: string }> = [];
   const localSessionId = { value: "session-a" as string | null };
   const activeAgentId = { value: initialAgentId };
+  const isSshSession = { value: Boolean(opts.ssh) };
   const agentComposerOpen = { value: Boolean(opts.composerOpen) };
   const draftInput = { value: "" };
   const lastNonEmptyDraft = { value: "" };
@@ -255,6 +256,10 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
   const terminal = opts.terminal ?? null;
   const notifications: string[] = [];
   const pathMenuOpen = { value: false };
+  const clipboardHasPasteableImage = vi.fn(async () => opts.hasImage ?? false);
+  const readClipboardImagePaths = vi.fn(async () => opts.imagePaths ?? []);
+  const readNativeClipboardImagePath = vi.fn(async () => opts.imagePaths?.[0] ?? null);
+  const saveGeminiClipboardImage = vi.fn(async () => null);
 
   const bindings: Record<string, unknown> = {
     disposed: false,
@@ -268,7 +273,7 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     bootstrapGeneration: 10,
     turnTracker: tracker,
     blockRenderer: null,
-    isSshSession: { value: Boolean(opts.ssh) },
+    isSshSession,
     agentComposerOpen,
     agentComposerRef: {
       value: {
@@ -403,10 +408,10 @@ function createPasteHarness(opts: PasteHarnessOptions = {}) {
     isAgentComposerEventTarget: () => false,
     isInputLikeEventTarget: () => false,
     isMediaAttachmentPath: () => true,
-    clipboardHasPasteableImage: async () => Boolean(opts.hasImage),
-    readClipboardImagePaths: async () => opts.imagePaths ?? [],
-    readNativeClipboardImagePath: async () => opts.imagePaths?.[0] ?? null,
-    saveGeminiClipboardImage: async () => null,
+    clipboardHasPasteableImage,
+    readClipboardImagePaths,
+    readNativeClipboardImagePath,
+    saveGeminiClipboardImage,
     readClipboardText: () => {
       const next = deferred<string>();
       clipboardQueue.push(next);
@@ -468,6 +473,7 @@ return {
   return {
     localSessionId,
     activeAgentId,
+    isSshSession,
     agentComposerOpen,
     draftInput,
     suggestion,
@@ -478,6 +484,10 @@ return {
     shellRecords,
     agentChanges,
     clipboardQueue,
+    clipboardHasPasteableImage,
+    readClipboardImagePaths,
+    readNativeClipboardImagePath,
+    saveGeminiClipboardImage,
     composerAttachments,
     toasts,
     pendingBootstrapInput: bindings.pendingBootstrapInput as Array<{
@@ -2619,6 +2629,163 @@ describe("Agy submission evidence at the physical PTY write", () => {
       }
     },
   );
+});
+
+describe("TerminalPane local Antigravity clipboard paste", () => {
+  it("dispatches one raw Ctrl+V per shortcut, context menu, and browser gesture", async () => {
+    const write = vi.fn(async () => {});
+    const focus = vi.fn();
+    const terminal = { hasSelection: () => false, focus } as unknown as Terminal;
+    const h = createPasteHarness({ agentId: "agy", hasImage: true, terminal, writeImpl: write });
+    const retireReceipt = vi.spyOn(h.tracker, "retireAgyDraftReceipt");
+    const clipboardData = { items: [{ type: "image/png" }] };
+    const event = { clipboardData, preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() };
+    h.draftInput.value = "Existing draft";
+
+    const shortcut = h.shortcutPaste();
+    await h.browserPaste(event);
+    expect(await shortcut).toBe(true);
+    expect(h.writes).toEqual([{ sessionId: "session-a", data: "\x16" }]);
+    expect(event.preventDefault).toHaveBeenCalled();
+    expect(event.stopImmediatePropagation).toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+
+    const menuEvent = { clientX: 4, clientY: 4, preventDefault: vi.fn() };
+    h.openContextMenu(menuEvent);
+    expect(h.isContextMenuOpen()).toBe(true);
+    await h.pasteFromOpenMenu();
+    expect(h.isContextMenuOpen()).toBe(false);
+    await h.browserPaste(event);
+    expect(focus).toHaveBeenCalledOnce();
+    expect(h.writes.map(({ data }) => data)).toEqual(["\x16", "\x16", "\x16"]);
+    expect(h.clipboardHasPasteableImage.mock.calls).toEqual([[null], [null], [clipboardData]]);
+    expect(retireReceipt).toHaveBeenCalledTimes(3);
+    for (const [index, order] of write.mock.invocationCallOrder.entries()) {
+      expect(retireReceipt.mock.invocationCallOrder[index]).toBeLessThan(order);
+    }
+    expect(h.readClipboardImagePaths).not.toHaveBeenCalled();
+    expect(h.readNativeClipboardImagePath).not.toHaveBeenCalled();
+    expect(h.clipboardQueue).toHaveLength(0);
+    expect(h.draftInput.value).toBe("Existing draft");
+    expect(h.toasts).toEqual([]);
+    expect(h.pendingQueueCount()).toBe(0);
+
+    const menuWrite = deferred<void>();
+    write.mockImplementationOnce(() => menuWrite.promise);
+    h.openContextMenu(menuEvent);
+    const staleMenuPaste = h.pasteFromOpenMenu();
+    await tick();
+    expect(write).toHaveBeenCalledTimes(4);
+    h.retireToSession("session-b", 11);
+    menuWrite.resolve();
+    await staleMenuPaste;
+    expect(focus).toHaveBeenCalledOnce();
+  });
+
+  it("uses sanitized acknowledged text on a negative image probe without reading image paths", async () => {
+    const h = createPasteHarness({ agentId: "agy", hasImage: false, imagePaths: ["/tmp/screenshot.png"] });
+    const paste = h.shortcutPaste();
+    await tick();
+    h.clipboardQueue[0]!.resolve("  alpha\x1b[201~\rbeta\x03\x9b201~gamma  ");
+
+    expect(await paste).toBe(true);
+    expect(h.writes).toEqual([{ sessionId: "session-a", data: "\x1b[200~alpha\nbetagamma\x1b[201~" }]);
+    expect(h.tracker.getAcknowledgedDraftLines("session-a", 10)).toEqual(["alpha", "betagamma"]);
+    expect(h.clipboardHasPasteableImage).toHaveBeenCalledTimes(1);
+    expect(h.readClipboardImagePaths).not.toHaveBeenCalled();
+    expect(h.readNativeClipboardImagePath).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("holds the FIFO slot through image write settlement (rejects: %s)", async (rejects) => {
+    const firstWrite = deferred<void>();
+    const imageProbe = deferred<boolean>();
+    const imageWrite = deferred<void>();
+    const write = vi.fn(async (_session: string, data: string) => {
+      if (data === "first") await firstWrite.promise;
+      if (data === "\x16") await imageWrite.promise;
+    });
+    const h = createPasteHarness({ agentId: "agy", hasImage: imageProbe.promise, writeImpl: write });
+
+    const first = h.send("first");
+    const paste = h.shortcutPaste();
+    const enter = h.send("\r");
+    await tick();
+    expect(write.mock.calls.map(([, data]) => data)).toEqual(["first"]);
+    imageProbe.resolve(true);
+    await tick();
+    expect(write.mock.calls.map(([, data]) => data)).toEqual(["first"]);
+
+    firstWrite.resolve();
+    await first;
+    await tick();
+    expect(write.mock.calls.map(([, data]) => data)).toEqual(["first", "\x16"]);
+    if (rejects) imageWrite.reject(new Error("PTY write failed"));
+    else imageWrite.resolve();
+
+    expect(await paste).toBe(!rejects);
+    await enter;
+    expect(write.mock.calls.map(([, data]) => data)).toEqual(["first", "\x16", "\r"]);
+    expect(h.clipboardQueue).toHaveLength(0);
+    expect(h.readClipboardImagePaths).not.toHaveBeenCalled();
+    expect(h.readNativeClipboardImagePath).not.toHaveBeenCalled();
+    expect(h.toasts).toEqual([]);
+    expect(h.pendingQueueCount()).toBe(0);
+  });
+
+  it.each(["generation", "role", "composer", "SSH", "alternate", "canSend"])(
+    "drops queued image paste when %s changes before dispatch", async (change) => {
+      const firstWrite = deferred<void>();
+      let canSend = true;
+      const h = createPasteHarness({
+        agentId: "agy",
+        hasImage: true,
+        canSendImpl: () => canSend,
+        writeImpl: async () => firstWrite.promise,
+      });
+      const first = h.send("first");
+      const paste = h.shortcutPaste();
+      await tick();
+
+      if (change === "generation") h.retireToSession("session-b", 11);
+      if (change === "role") {
+        h.setActiveAgent("codex");
+        h.setActiveAgent("agy");
+      }
+      if (change === "composer") h.agentComposerOpen.value = true;
+      if (change === "SSH") h.isSshSession.value = true;
+      if (change === "alternate") h.setAlternateClipboardAmbiguity();
+      if (change === "canSend") canSend = false;
+      firstWrite.resolve();
+
+      expect(await paste).toBe(false);
+      await first;
+      expect(h.writes).toEqual([{ sessionId: "session-a", data: "first" }]);
+      expect(h.pendingQueueCount()).toBe(0);
+    },
+  );
+
+  it.each([{ agentId: "agy", ssh: true }, { agentId: "codex" }] as const)(
+    "preserves image path insertion for %o", async (options) => {
+      const imagePath = "/tmp/screenshot.png";
+      const h = createPasteHarness({ ...options, hasImage: true, imagePaths: [imagePath] });
+      expect(await h.shortcutPaste()).toBe(true);
+      expect(h.readClipboardImagePaths).toHaveBeenCalledWith({ clipboardData: null, destination: "native" });
+      expect(h.writes).toEqual([{ sessionId: "session-a", data: imagePath }]);
+    },
+  );
+
+  it("preserves open composer attachments and Gemini image saving", async () => {
+    const composer = createPasteHarness({ agentId: "agy", composerOpen: true, hasImage: true, imagePaths: ["/tmp/screenshot.png"] });
+    expect(await composer.shortcutPaste()).toBe(true);
+    expect(composer.composerAttachments).toEqual([["/tmp/screenshot.png"]]);
+    expect(composer.writes).toEqual([]);
+    expect(composer.pendingQueueCount()).toBe(0);
+
+    const gemini = createPasteHarness({ agentId: "gemini", hasImage: true });
+    expect(await gemini.shortcutPaste()).toBe(true);
+    expect(gemini.saveGeminiClipboardImage).toHaveBeenCalledWith("/repo");
+    expect(gemini.writes).toEqual([]);
+  });
 });
 
 describe("TerminalPane clipboard paste ordering and generation isolation", () => {
