@@ -2,20 +2,55 @@ pub mod commands;
 pub mod context_menu;
 pub mod gemini_clipboard;
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use std::time::{Duration, SystemTime};
 
 pub const COMPOSER_ATTACHMENTS_MAX_AGE_DAYS: u64 = 7;
 
+fn user_temp_root() -> PathBuf {
+    #[cfg(unix)]
+    let dir = format!("oterm-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let dir = "oterm";
+    std::env::temp_dir().join(dir)
+}
+
 pub fn composer_attachments_dir() -> PathBuf {
-    std::env::temp_dir()
-        .join("oterm")
-        .join("composer-attachments")
+    user_temp_root().join("composer-attachments")
 }
 
 pub fn clipboard_paste_dir() -> PathBuf {
-    std::env::temp_dir().join("oterm").join("clipboard-paste")
+    user_temp_root().join("clipboard-paste")
+}
+
+fn check_private_dir(dir: &Path, create: bool) -> Result<bool, String> {
+    if create {
+        #[cfg(unix)]
+        let res = std::fs::DirBuilder::new().mode(0o700).create(dir);
+        #[cfg(not(unix))]
+        let res = std::fs::create_dir(dir);
+        if let Err(err) = res {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err.to_string());
+            }
+        }
+    }
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.to_string()),
+    };
+    #[cfg(unix)]
+    let valid =
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && (meta.mode() & 0o777) == 0o700;
+    #[cfg(not(unix))]
+    let valid = meta.is_dir();
+    valid
+        .then_some(true)
+        .ok_or_else(|| format!("Unsafe directory: {}", dir.display()))
 }
 
 pub fn write_temp_image_bytes(data: &[u8], extension: &str, dir: &Path) -> Result<String, String> {
@@ -35,38 +70,54 @@ pub fn write_temp_image_bytes(data: &[u8], extension: &str, dir: &Path) -> Resul
         ));
     }
 
-    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let user_root = user_temp_root();
+    if dir.parent() == Some(user_root.as_path()) {
+        check_private_dir(&user_root, true)?;
+    }
+    check_private_dir(dir, true)?;
 
-    let file_name = format!("{}.{}", uuid::Uuid::new_v4(), ext);
-    let path = dir.join(file_name);
-    std::fs::write(&path, data).map_err(|err| err.to_string())?;
+    let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), ext));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&path).map_err(|err| err.to_string())?;
+    if let Err(err) = std::io::Write::write_all(&mut file, data) {
+        let _ = std::fs::remove_file(&path);
+        return Err(err.to_string());
+    }
 
     Ok(path.to_string_lossy().into_owned())
 }
 
 pub fn cleanup_old_composer_attachments(max_age_days: u64) -> Result<(), String> {
+    let root = user_temp_root();
+    if !check_private_dir(&root, false)? {
+        return Ok(());
+    }
     let max_age = Duration::from_secs(max_age_days.saturating_mul(24 * 60 * 60));
-    cleanup_old_composer_attachments_in(&composer_attachments_dir(), max_age)?;
-    cleanup_old_composer_attachments_in(&clipboard_paste_dir(), max_age)?;
+    cleanup_old_composer_attachments_in(&root.join("composer-attachments"), max_age)?;
+    cleanup_old_composer_attachments_in(&root.join("clipboard-paste"), max_age)?;
     Ok(())
 }
 
 fn cleanup_old_composer_attachments_in(dir: &Path, max_age: Duration) -> Result<u32, String> {
-    if !dir.is_dir() {
+    if !check_private_dir(dir, false)? {
         return Ok(0);
     }
 
     let now = SystemTime::now();
     let mut deleted = 0u32;
     for entry in std::fs::read_dir(dir).map_err(|err| err.to_string())? {
-        let entry = entry.map_err(|err| err.to_string())?;
-        let path = entry.path();
-        if !path.is_file() {
+        let path = entry.map_err(|err| err.to_string())?.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
             continue;
         }
-        let modified = match entry.metadata().and_then(|meta| meta.modified()) {
-            Ok(time) => time,
-            Err(_) => continue,
+        let Ok(modified) = meta.modified() else {
+            continue;
         };
         let Ok(age) = now.duration_since(modified) else {
             continue;
@@ -1229,10 +1280,21 @@ mod tests {
         fs::remove_dir_all(&temp).expect("cleanup");
     }
 
+    fn make_private_test_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create private temp dir");
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir).expect("create temp dir");
+        dir
+    }
+
     #[test]
     fn cleanup_old_composer_attachments_keeps_recent_files() {
-        let temp = std::env::temp_dir().join(format!("oterm_attach_recent_{}", std::process::id()));
-        fs::create_dir_all(&temp).expect("temp dir");
+        let temp = make_private_test_dir("oterm_attach_recent");
         let file = temp.join("recent.png");
         fs::write(&file, b"png").expect("write file");
 
@@ -1247,8 +1309,7 @@ mod tests {
 
     #[test]
     fn cleanup_old_composer_attachments_removes_stale_files() {
-        let temp = std::env::temp_dir().join(format!("oterm_attach_stale_{}", std::process::id()));
-        fs::create_dir_all(&temp).expect("temp dir");
+        let temp = make_private_test_dir("oterm_attach_stale");
         let file = temp.join("stale.png");
         fs::write(&file, b"png").expect("write file");
         std::thread::sleep(Duration::from_millis(20));
@@ -1264,11 +1325,113 @@ mod tests {
     #[test]
     fn cleanup_old_composer_attachments_noops_when_dir_missing() {
         let temp =
-            std::env::temp_dir().join(format!("oterm_attach_missing_{}", std::process::id()));
+            std::env::temp_dir().join(format!("oterm_attach_missing_{}", uuid::Uuid::new_v4()));
         let deleted =
             cleanup_old_composer_attachments_in(&temp, Duration::from_secs(7 * 24 * 60 * 60))
                 .expect("cleanup");
         assert_eq!(deleted, 0);
+    }
+
+    #[test]
+    fn write_temp_image_bytes_rejects_regular_file_dir() {
+        let temp = make_private_test_dir("oterm_attach_file");
+        let not_a_dir = temp.join("file");
+        fs::write(&not_a_dir, b"x").expect("write file");
+
+        assert!(write_temp_image_bytes(b"png", "png", &not_a_dir).is_err());
+
+        fs::remove_dir_all(&temp).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_image_dirs_are_scoped_to_effective_uid() {
+        let euid = unsafe { libc::geteuid() };
+        let expected_parent = format!("oterm-{euid}");
+        for dir in [composer_attachments_dir(), clipboard_paste_dir()] {
+            let parent = dir.parent().expect("parent dir");
+            assert_eq!(
+                parent.file_name().and_then(|s| s.to_str()),
+                Some(expected_parent.as_str())
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_temp_image_bytes_creates_private_dir_and_file() {
+        let base = make_private_test_dir("oterm_attach_mode");
+        let target = base.join("images");
+        let saved = write_temp_image_bytes(b"png", "png", &target).expect("write image");
+        let euid = unsafe { libc::geteuid() };
+
+        let dir_meta = fs::symlink_metadata(&target).expect("dir metadata");
+        assert!(dir_meta.is_dir());
+        assert_eq!(dir_meta.uid(), euid);
+        assert_eq!(dir_meta.mode() & 0o777, 0o700);
+
+        let file_meta = fs::symlink_metadata(&saved).expect("file metadata");
+        assert!(file_meta.is_file());
+        assert_eq!(file_meta.uid(), euid);
+        assert_eq!(file_meta.mode() & 0o777, 0o600);
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_temp_image_bytes_rejects_symlink_and_permissive_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = make_private_test_dir("oterm_attach_unsafe");
+        let target = base.join("real");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .expect("create target");
+        let link = base.join("link");
+        symlink(&target, &link).expect("create symlink");
+        assert!(write_temp_image_bytes(b"png", "png", &link).is_err());
+
+        let open_dir = base.join("open");
+        fs::create_dir(&open_dir).expect("create open dir");
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).expect("set 0755");
+        assert!(write_temp_image_bytes(b"png", "png", &open_dir).is_err());
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_symlink_dir_and_skips_symlink_entries() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = make_private_test_dir("oterm_attach_cleanup_sym");
+        let victim_dir = make_private_test_dir("oterm_attach_victim");
+        let victim_file = victim_dir.join("keep.txt");
+        fs::write(&victim_file, b"keep").expect("write victim");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let link_dir = base.join("link");
+        symlink(&victim_dir, &link_dir).expect("symlink dir");
+        assert!(cleanup_old_composer_attachments_in(&link_dir, Duration::from_secs(0)).is_err());
+        assert!(victim_file.is_file());
+
+        let open_dir = base.join("open");
+        fs::create_dir(&open_dir).expect("open dir");
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).expect("set 0755");
+        assert!(cleanup_old_composer_attachments_in(&open_dir, Duration::from_secs(0)).is_err());
+
+        let link_entry = base.join("stale-link.png");
+        symlink(&victim_file, &link_entry).expect("symlink entry");
+        let deleted =
+            cleanup_old_composer_attachments_in(&base, Duration::from_secs(0)).expect("cleanup");
+        assert_eq!(deleted, 0);
+        assert!(victim_file.is_file());
+        assert!(fs::symlink_metadata(&link_entry).is_ok());
+
+        fs::remove_dir_all(&base).expect("cleanup base");
+        fs::remove_dir_all(&victim_dir).expect("cleanup victim");
     }
 
     #[test]
