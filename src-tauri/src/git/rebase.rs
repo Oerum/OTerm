@@ -35,7 +35,7 @@ fn rebase_todo_path(repo_root: &str) -> Result<PathBuf, String> {
 fn has_forbidden_line_char(value: &str) -> bool {
     value
         .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        .any(|ch| (ch.is_control() && ch != '\t') || matches!(ch, '\u{2028}' | '\u{2029}'))
 }
 
 const ALLOWED_TODO_ACTIONS: &[&str] = &[
@@ -217,6 +217,21 @@ mod tests {
                 commit: "1234567".into(),
                 message: "init\u{2028}drop 1234567".into(),
             },
+            RebaseTodoInfo {
+                action: "pick".into(),
+                commit: "1234567".into(),
+                message: "init\u{2029}drop 1234567".into(),
+            },
+            RebaseTodoInfo {
+                action: "pick".into(),
+                commit: "1234567".into(),
+                message: "init\0drop 1234567".into(),
+            },
+            RebaseTodoInfo {
+                action: "pick".into(),
+                commit: "1234567".into(),
+                message: "init\x1b[31mred".into(),
+            },
         ];
 
         for entry in invalid_cases {
@@ -238,7 +253,7 @@ mod tests {
             RebaseTodoInfo {
                 action: "pick".into(),
                 commit: "0123abcd".into(),
-                message: "first commit".into(),
+                message: "first\tcommit".into(),
             },
             RebaseTodoInfo {
                 action: "s".into(),
@@ -252,8 +267,10 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].action, "pick");
         assert_eq!(loaded[0].commit, "0123abcd");
+        assert_eq!(loaded[0].message, "first\tcommit");
         assert_eq!(loaded[1].action, "s");
         assert_eq!(loaded[1].commit, "89ABCDEF");
+        assert_eq!(loaded[1].message, "second commit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
