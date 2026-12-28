@@ -269,16 +269,56 @@ pub fn list_tag_refs(repo_root: String) -> Result<Vec<TagRefInfo>, String> {
     Ok(refs)
 }
 
+fn is_safe_ref_token(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains(':')
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn validate_git_remote(root: &Path, raw: &str) -> Result<String, String> {
+    if !is_safe_ref_token(raw) {
+        return Err("Invalid remote name".into());
+    }
+    git_output(root, &["remote"])?
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == raw)
+        .then(|| raw.to_string())
+        .ok_or_else(|| format!("Unknown git remote: {raw}"))
+}
+
+fn validate_git_ref(root: &Path, value: &str, is_tag: bool) -> Result<String, String> {
+    let label = if is_tag { "tag" } else { "branch" };
+    if !is_safe_ref_token(value) || value.contains("@{") {
+        return Err(format!("Invalid {label} name"));
+    }
+    let check = if is_tag {
+        git_run(root, &["check-ref-format", &format!("refs/tags/{value}")])
+    } else {
+        git_run(root, &["check-ref-format", "--branch", value])
+    };
+    check.map_err(|_| format!("Invalid {label} name"))?;
+    Ok(value.to_string())
+}
+
 pub fn push_tag(repo_root: String, name: String, remote: Option<String>) -> Result<(), String> {
     let root = PathBuf::from(repo_root);
+    if name.chars().any(char::is_control) {
+        return Err("Invalid tag name".into());
+    }
     let name = name.trim();
     if name.is_empty() {
         return Err("Tag name is required".into());
     }
-    let remote = remote
-        .filter(|r| !r.trim().is_empty())
-        .unwrap_or_else(|| "origin".to_string());
-    git_run(&root, &["push", &remote, name])
+    let name = validate_git_ref(&root, name, true)?;
+    let raw_remote = remote.as_deref().unwrap_or("origin");
+    if raw_remote.chars().any(char::is_control) {
+        return Err("Invalid remote name".into());
+    }
+    let r = raw_remote.trim();
+    let remote = validate_git_remote(&root, if r.is_empty() { "origin" } else { r })?;
+    let tag_ref = format!("refs/tags/{name}");
+    git_run(&root, &["push", "--end-of-options", &remote, &tag_ref])
 }
 
 fn tag_commit_oid(root: &Path, tag_name: &str) -> Option<String> {
@@ -525,6 +565,9 @@ pub fn delete_branch(
     force: bool,
 ) -> Result<(), String> {
     let root = PathBuf::from(&repo_root);
+    if name.chars().any(char::is_control) {
+        return Err("Invalid branch name".into());
+    }
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("Branch name is required".into());
@@ -534,22 +577,29 @@ pub fn delete_branch(
         let Some((remote, branch)) = trimmed.split_once('/') else {
             return Err("Invalid remote branch name".into());
         };
-        if branch.is_empty() || branch == "HEAD" {
+        let remote = validate_git_remote(&root, remote)?;
+        if branch.is_empty() || branch == "HEAD" || branch == "refs/heads/HEAD" {
             return Err("Cannot delete remote HEAD".into());
         }
-        return git_run(&root, &["push", remote, "--delete", branch]);
+        let branch = validate_git_ref(&root, branch, false)?;
+        let ref_name = format!("refs/heads/{branch}");
+        return git_run(
+            &root,
+            &["push", "--delete", "--end-of-options", &remote, &ref_name],
+        );
     }
 
+    let trimmed = validate_git_ref(&root, trimmed, false)?;
     let current = git_output(&root, &["branch", "--show-current"])
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    if current.as_deref() == Some(trimmed) {
+    if current.as_deref() == Some(trimmed.as_str()) {
         return Err("Cannot delete the current branch".into());
     }
 
     let flag = if force { "-D" } else { "-d" };
-    git_run(&root, &["branch", flag, trimmed])
+    git_run(&root, &["branch", flag, "--", &trimmed])
 }
 
 pub fn merge_branch(repo_root: String, source: String, target: String) -> Result<(), String> {
@@ -838,5 +888,131 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&bare);
+    }
+
+    fn init_repo_with_origin(prefix: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::fs;
+
+        let id = format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        );
+        let dir = std::env::temp_dir().join(&id);
+        let bare = std::env::temp_dir().join(format!("{id}-bare"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bare);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        git_run(&dir, &["init"]).unwrap();
+        git_run(&dir, &["config", "user.email", "t@example.com"]).unwrap();
+        git_run(&dir, &["config", "user.name", "test"]).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        git_run(&dir, &["add", "a.txt"]).unwrap();
+        git_run(&dir, &["commit", "-m", "init"]).unwrap();
+        git_run(&bare, &["init", "--bare"]).unwrap();
+        git_run(&dir, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        git_run(&dir, &["push", "-u", "origin", "HEAD"]).unwrap();
+        (dir, bare)
+    }
+
+    #[test]
+    fn push_tag_validates_remote_and_tag_name() {
+        let (dir, bare) = init_repo_with_origin("oterm-push-tag-val");
+        let root = dir.to_string_lossy().into_owned();
+        create_tag(root.clone(), "v1.0.0+build.1".into(), None, None).unwrap();
+
+        for (tag, remote, expected) in [
+            ("--receive-pack=invalid", None, "Invalid tag name"),
+            ("--exec=invalid", None, "Invalid tag name"),
+            ("-u", None, "Invalid tag name"),
+            ("+HEAD:refs/heads/main", None, "Invalid tag name"),
+            ("v1:v2", None, "Invalid tag name"),
+            ("v1..v2", None, "Invalid tag name"),
+            ("v1 v2", None, "Invalid tag name"),
+            ("v1\nv2", None, "Invalid tag name"),
+            ("v1\n", None, "Invalid tag name"),
+            ("v1.0.0+build.1", Some("origin\n"), "Invalid remote name"),
+            (
+                "v1.0.0+build.1",
+                Some("--receive-pack=invalid"),
+                "Invalid remote name",
+            ),
+            (
+                "v1.0.0+build.1",
+                Some("--exec=invalid"),
+                "Invalid remote name",
+            ),
+            (
+                "v1.0.0+build.1",
+                Some("ext::invalid"),
+                "Invalid remote name",
+            ),
+            ("v1.0.0+build.1", Some("upstream"), "Unknown git remote"),
+        ] {
+            let err = push_tag(root.clone(), tag.into(), remote.map(Into::into)).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "tag={tag:?} remote={remote:?}: expected {expected:?}, got {err:?}"
+            );
+        }
+
+        // Valid tag with '+' build metadata and padded remote still pushes cleanly.
+        push_tag(
+            root.clone(),
+            "v1.0.0+build.1".into(),
+            Some(" origin ".into()),
+        )
+        .unwrap();
+        let tags = list_tag_refs(root).unwrap();
+        assert!(tags
+            .iter()
+            .any(|t| t.name == "v1.0.0+build.1" && t.on_origin));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn delete_branch_validates_remote_and_branch_names() {
+        let (dir, bare) = init_repo_with_origin("oterm-del-branch-val");
+        let root = dir.to_string_lossy().into_owned();
+        git_run(&dir, &["branch", "feature/a+b"]).unwrap();
+        git_run(&dir, &["push", "origin", "refs/heads/feature/a+b"]).unwrap();
+        git_run(&dir, &["branch", "local-del"]).unwrap();
+
+        for (name, is_remote, expected) in [
+            ("--receive-pack=invalid/main", true, "Invalid remote name"),
+            ("--exec=invalid/main", true, "Invalid remote name"),
+            ("ext::invalid/main", true, "Invalid remote name"),
+            ("origin /main", true, "Invalid remote name"),
+            ("upstream/main", true, "Unknown git remote"),
+            ("origin/HEAD", true, "Cannot delete remote HEAD"),
+            ("origin/refs/heads/HEAD", true, "Cannot delete remote HEAD"),
+            ("origin/--receive-pack=invalid", true, "Invalid branch name"),
+            ("origin/--all", true, "Invalid branch name"),
+            ("origin/--force", true, "Invalid branch name"),
+            ("origin/feat:main", true, "Invalid branch name"),
+            ("origin/ feat", true, "Invalid branch name"),
+            ("origin/feat\nbar", true, "Invalid branch name"),
+            ("local-del\n", false, "Invalid branch name"),
+            ("--list", false, "Invalid branch name"),
+            ("--edit-description", false, "Invalid branch name"),
+            ("bad..name", false, "Invalid branch name"),
+        ] {
+            let err = delete_branch(root.clone(), name.into(), is_remote, false).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "name={name:?} is_remote={is_remote}: expected {expected:?}, got {err:?}"
+            );
+        }
+
+        // Valid remote branch (with '/' and '+') and local branch deletions still succeed.
+        delete_branch(root.clone(), "origin/feature/a+b".into(), true, false).unwrap();
+        delete_branch(root.clone(), "local-del".into(), false, false).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }
