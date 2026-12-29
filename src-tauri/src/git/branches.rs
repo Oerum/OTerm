@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use super::{git_diff_output, git_output, git_run, GitCommitEntry};
+use crate::process::{git_program, hidden_command};
 
 pub(crate) fn branch_sort_key(name: &str) -> String {
     name.to_lowercase()
@@ -280,6 +281,9 @@ fn validate_git_remote(root: &Path, raw: &str) -> Result<String, String> {
     if !is_safe_ref_token(raw) {
         return Err("Invalid remote name".into());
     }
+    if !root.is_dir() {
+        return Err("Repository root does not exist".into());
+    }
     git_output(root, &["remote"])?
         .lines()
         .any(|line| line.trim_end_matches('\r') == raw)
@@ -292,12 +296,24 @@ fn validate_git_ref(root: &Path, value: &str, is_tag: bool) -> Result<String, St
     if !is_safe_ref_token(value) || value.contains("@{") {
         return Err(format!("Invalid {label} name"));
     }
-    let check = if is_tag {
-        git_run(root, &["check-ref-format", &format!("refs/tags/{value}")])
+    if !root.is_dir() {
+        return Err("Repository root does not exist".into());
+    }
+    let tag_ref;
+    let check_args: &[&str] = if is_tag {
+        tag_ref = format!("refs/tags/{value}");
+        &["check-ref-format", &tag_ref]
     } else {
-        git_run(root, &["check-ref-format", "--branch", value])
+        &["check-ref-format", "--branch", value]
     };
-    check.map_err(|_| format!("Invalid {label} name"))?;
+    let output = hidden_command(&git_program())
+        .args(check_args)
+        .current_dir(root)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(format!("Invalid {label} name"));
+    }
     Ok(value.to_string())
 }
 
@@ -1014,5 +1030,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn push_tag_and_delete_branch_report_missing_repo_root() {
+        let missing = std::env::temp_dir()
+            .join(format!("oterm-missing-repo-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(
+            push_tag(missing.clone(), "v1.0.0".into(), None).unwrap_err(),
+            "Repository root does not exist"
+        );
+        assert_eq!(
+            delete_branch(missing.clone(), "feature".into(), false, false).unwrap_err(),
+            "Repository root does not exist"
+        );
+        assert_eq!(
+            delete_branch(missing, "origin/feature".into(), true, false).unwrap_err(),
+            "Repository root does not exist"
+        );
     }
 }
