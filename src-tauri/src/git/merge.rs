@@ -36,14 +36,8 @@ pub fn parse_conflict_markers(
     repo_root: String,
     file_path: String,
 ) -> Result<ConflictFile, String> {
-    if PathBuf::from(&file_path).is_absolute()
-        || PathBuf::from(&file_path)
-            .components()
-            .any(|x| matches!(x, std::path::Component::ParentDir))
-    {
-        return Err("Path traversal detected".to_string());
-    }
-    let path = PathBuf::from(repo_root).join(file_path);
+    let path = super::resolve_repo_path(std::path::Path::new(&repo_root), &file_path)
+        .map_err(|_| "Path traversal detected".to_string())?;
     let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
 
     let mut sections = Vec::new();
@@ -121,14 +115,8 @@ pub fn resolve_conflict(
     file_path: String,
     resolved_content: String,
 ) -> Result<(), String> {
-    if PathBuf::from(&file_path).is_absolute()
-        || PathBuf::from(&file_path)
-            .components()
-            .any(|x| matches!(x, std::path::Component::ParentDir))
-    {
-        return Err("Path traversal detected".to_string());
-    }
-    let path = PathBuf::from(repo_root).join(file_path);
+    let path = super::resolve_repo_path(std::path::Path::new(&repo_root), &file_path)
+        .map_err(|_| "Path traversal detected".to_string())?;
     std::fs::write(path, resolved_content).map_err(|e| e.to_string())
 }
 
@@ -140,6 +128,7 @@ pub fn get_merge_conflicts(repo_root: String) -> Result<Vec<MergeConflictFile>, 
     let out = cmd.output().map_err(|e| e.to_string())?;
     let files_str = String::from_utf8_lossy(&out.stdout);
 
+    let root = PathBuf::from(&repo_root);
     let mut conflicts = Vec::new();
     for file_path in files_str.lines() {
         let file_path = file_path.trim().to_string();
@@ -147,7 +136,9 @@ pub fn get_merge_conflicts(repo_root: String) -> Result<Vec<MergeConflictFile>, 
             continue;
         }
 
-        let path = PathBuf::from(&repo_root).join(&file_path);
+        let Ok(path) = super::resolve_repo_path(&root, &file_path) else {
+            continue;
+        };
         let base_content = std::fs::read_to_string(&path).unwrap_or_default();
 
         if let Ok(parsed) = parse_conflict_markers(repo_root.clone(), file_path.clone()) {
@@ -199,5 +190,41 @@ mod tests {
         let block = parsed.sections[1].conflict_block.as_ref().unwrap();
         assert_eq!(block.ours.trim(), "ours");
         assert_eq!(block.theirs.trim(), "theirs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_helpers_reject_paths_outside_repo() {
+        let base = std::env::temp_dir().join(format!("oterm-merge-guard-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(&outside, "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n").unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        assert!(parse_conflict_markers(repo_str.clone(), "../outside.txt".into()).is_err());
+        assert!(resolve_conflict(repo_str.clone(), "../outside.txt".into(), "x".into()).is_err());
+        assert!(
+            parse_conflict_markers(repo_str.clone(), outside.to_string_lossy().into_owned())
+                .is_err()
+        );
+        assert!(resolve_conflict(
+            repo_str.clone(),
+            outside.to_string_lossy().into_owned(),
+            "x".into()
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("escape")).unwrap();
+            assert!(parse_conflict_markers(repo_str.clone(), "escape".into()).is_err());
+            assert!(resolve_conflict(repo_str, "escape".into(), "x".into()).is_err());
+        }
+
+        assert!(std::fs::read_to_string(&outside)
+            .unwrap()
+            .contains("<<<<<<< HEAD"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
