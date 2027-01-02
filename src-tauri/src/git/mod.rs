@@ -495,7 +495,7 @@ fn git_metadata_dir(repo_root: &Path) -> Option<PathBuf> {
     Some(repo_root.join(git_dir.trim()))
 }
 
-fn resolve_repo_path(repo_root: &Path, path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_repo_path(repo_root: &Path, path: &str) -> Result<PathBuf, String> {
     let path = path.trim();
     if path.is_empty() {
         return Err("Path is required".into());
@@ -516,7 +516,26 @@ fn resolve_repo_path(repo_root: &Path, path: &str) -> Result<PathBuf, String> {
         }
     }
 
-    Ok(repo_root.join(relative))
+    let joined = repo_root.join(relative);
+    let canon_root = std::fs::canonicalize(repo_root).map_err(|_| "Invalid path".to_string())?;
+    let mut probe = joined.as_path();
+    loop {
+        match std::fs::canonicalize(probe) {
+            Ok(resolved) if resolved.starts_with(&canon_root) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(probe).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err("Invalid path".into());
+                }
+                match probe.parent() {
+                    Some(parent) if parent != probe => probe = parent,
+                    _ => return Err("Invalid path".into()),
+                }
+            }
+            _ => return Err("Invalid path".into()),
+        }
+    }
+
+    Ok(joined)
 }
 
 pub(crate) fn read_working_file(repo_root: &Path, path: &str) -> Result<GitWorkingFile, String> {
@@ -570,8 +589,9 @@ pub(crate) fn read_file_diff(
     staged: bool,
     untracked: bool,
 ) -> Result<GitFileDiff, String> {
+    let file_path = resolve_repo_path(repo_root, path)?;
+    let relative = path.trim();
     let content = if untracked {
-        let file_path = repo_root.join(path);
         if !file_path.is_file() {
             return Ok(GitFileDiff {
                 path: path.into(),
@@ -581,12 +601,15 @@ pub(crate) fn read_file_diff(
             });
         }
         let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        git_diff_output(repo_root, &["diff", "--no-index", "-U3", null_device, path])
-            .unwrap_or_default()
+        git_diff_output(
+            repo_root,
+            &["diff", "--no-index", "-U3", "--", null_device, relative],
+        )
+        .unwrap_or_default()
     } else if staged {
-        git_diff_output(repo_root, &["diff", "--cached", "-U3", "--", path]).unwrap_or_default()
+        git_diff_output(repo_root, &["diff", "--cached", "-U3", "--", relative]).unwrap_or_default()
     } else {
-        git_diff_output(repo_root, &["diff", "-U3", "--", path]).unwrap_or_default()
+        git_diff_output(repo_root, &["diff", "-U3", "--", relative]).unwrap_or_default()
     };
 
     Ok(GitFileDiff {
@@ -833,6 +856,59 @@ mod tests {
 
         let resolved_wt = find_main_repo_root(&worktree);
         assert_eq!(resolved_wt.as_deref(), Some(main_repo.as_path()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_file_diff_rejects_paths_outside_repo_and_handles_leading_dash() {
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("oterm-diff-guard-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&outside, "outside-secret\n").unwrap();
+        git_run(&repo, &["init"]).unwrap();
+        fs::write(repo.join("--dash-file"), "dash-content\n").unwrap();
+
+        assert!(read_file_diff(&repo, "../outside.txt", false, true).is_err());
+        assert!(read_file_diff(&repo, &outside.to_string_lossy(), false, true).is_err());
+        assert!(read_file_diff(&repo, "../outside.txt", false, false).is_err());
+        assert!(read_file_diff(&repo, "../outside.txt", true, false).is_err());
+
+        let dash_diff = read_file_diff(&repo, "--dash-file", false, true).expect("dash diff");
+        assert!(dash_diff.content.contains("+dash-content"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_repo_path_rejects_symlink_escapes_and_allows_in_repo_paths() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("oterm-symlink-guard-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let outside_dir = base.join("outside");
+        let outside_file = outside_dir.join("secret.txt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(&outside_file, "secret\n").unwrap();
+        fs::write(repo.join("inside.txt"), "inside\n").unwrap();
+
+        symlink(&outside_file, repo.join("escape-file")).unwrap();
+        symlink(&outside_dir, repo.join("escape-dir")).unwrap();
+        symlink(outside_dir.join("missing.txt"), repo.join("dangling")).unwrap();
+        symlink(repo.join("inside.txt"), repo.join("internal-link")).unwrap();
+
+        assert!(resolve_repo_path(&repo, "escape-file").is_err());
+        assert!(resolve_repo_path(&repo, "escape-dir/new.txt").is_err());
+        assert!(resolve_repo_path(&repo, "dangling").is_err());
+        assert!(resolve_repo_path(&repo, "internal-link").is_ok());
+        assert!(resolve_repo_path(&repo, "nested/new.txt").is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }
