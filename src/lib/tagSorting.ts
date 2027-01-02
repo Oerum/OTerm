@@ -8,10 +8,14 @@ interface SemverInfo {
   isSemver: boolean;
 }
 
+const SEMVER_PATTERN = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?$/i;
+const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const NON_SEMVER: SemverInfo = { major: 0, minor: 0, patch: 0, prerelease: "", isSemver: false };
+
 function parseSemver(str: string): SemverInfo {
   // Matches optional 'v' or 'V' prefix, followed by major.minor.patch.
   // Optional pre-release info starting with '-' can follow.
-  const match = str.trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?$/i);
+  const match = SEMVER_PATTERN.exec(str.trim());
   if (match) {
     return {
       major: parseInt(match[1], 10),
@@ -21,18 +25,14 @@ function parseSemver(str: string): SemverInfo {
       isSemver: true,
     };
   }
-  return {
-    major: 0,
-    minor: 0,
-    patch: 0,
-    prerelease: "",
-    isSemver: false,
-  };
+  return NON_SEMVER;
 }
 
-function compareTags(a: TagRefInfo, b: TagRefInfo): number {
-  const semverA = parseSemver(a.name);
-  const semverB = parseSemver(b.name);
+type IndexedTag = { tag: TagRefInfo; semver: SemverInfo };
+
+function compareIndexedTags(a: IndexedTag, b: IndexedTag): number {
+  const semverA = a.semver;
+  const semverB = b.semver;
 
   if (semverA.isSemver && semverB.isSemver) {
     if (semverA.major !== semverB.major) {
@@ -50,17 +50,11 @@ function compareTags(a: TagRefInfo, b: TagRefInfo): number {
       if (semverA.prerelease === "") return -1; // a is higher
       if (semverB.prerelease === "") return 1;  // b is higher
       // Both have prereleases, compare alphabetically descending
-      return semverB.prerelease.localeCompare(semverA.prerelease, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
+      return NATURAL_COLLATOR.compare(semverB.prerelease, semverA.prerelease);
     }
 
     // Fully identical version fields, fall back to string comparison descending
-    return b.name.localeCompare(a.name, undefined, {
-      numeric: true,
-      sensitivity: "base",
-    });
+    return NATURAL_COLLATOR.compare(b.tag.name, a.tag.name);
   }
 
   // If only one is semver, semver comes first
@@ -68,12 +62,13 @@ function compareTags(a: TagRefInfo, b: TagRefInfo): number {
   if (semverB.isSemver) return 1;
 
   // Neither is semver, compare alphabetically descending
-  return b.name.localeCompare(a.name, undefined, {
-    numeric: true,
-    sensitivity: "base",
-  });
+  return NATURAL_COLLATOR.compare(b.tag.name, a.tag.name);
 }
 
 export function sortTags(tags: TagRefInfo[]): TagRefInfo[] {
-  return [...tags].sort(compareTags);
+  if (tags.length <= 1) return tags.slice();
+  return tags
+    .map((tag) => ({ tag, semver: parseSemver(tag.name) }))
+    .sort(compareIndexedTags)
+    .map((entry) => entry.tag);
 }
